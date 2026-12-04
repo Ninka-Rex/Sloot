@@ -75,7 +75,7 @@ The first input folder needs a `tiny.txt` at its top and at least 1 MB of data.
 
 ## Archive format
 
-- Every archive starts with `SLR` and the format number, `BUILD_REV` in `sloot/src/header.rs` (now 89), the profile
+- Every archive starts with `SLR` and the format number, `BUILD_REV` in `sloot/src/header.rs` (now 90), the profile
   number and the knobs it was made with. The decoder uses those.
 - Bump `BUILD_REV` whenever decoding changes, and say so. `OLDEST_REV` is the oldest format still read.
 - Also bump the engine's own number when its predictions change: `MODEL_REV` (`model/mod.rs`), `FAST_REV`
@@ -113,6 +113,7 @@ Useful environment variables:
 | `SLOOT_NOAVX2=1` | use the plain code paths |
 | `SLOOT_NOLARGE=1`, `SLOOT_LPSTAT=1` | turn large memory pages off, or report on them |
 | `SLOOT_STATUS=<file>`, `SLOOT_PROGRESS` | write live progress |
+| `SLOOT_CONTROL=<file>` | change priority and cores while it runs (`priority=low`, `cores=p:4`; see `cpu.rs`) |
 
 ## Measuring
 

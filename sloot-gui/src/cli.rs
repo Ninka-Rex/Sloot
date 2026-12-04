@@ -317,6 +317,10 @@ pub fn command(exe: &Path, cmd: &Cmd, low_priority: bool, progress: bool) -> Com
         c.env("SLOOT_NOLARGE", "1");
     }
     c.env("SLOOT_PROGRESS", if progress { "1" } else { "0" });
+    // sloot lowers its own priority: the Windows flag below covers the start only, and elsewhere it is the only way
+    if low_priority && !cmd.env.iter().any(|(k, _)| *k == "SLOOT_PRIORITY") {
+        c.env("SLOOT_PRIORITY", "low");
+    }
     for (k, v) in &cmd.env {
         c.env(k, v);
     }
@@ -332,6 +336,86 @@ pub fn command(exe: &Path, cmd: &Cmd, low_priority: bool, progress: bool) -> Com
         let _ = low_priority;
     }
     c
+}
+
+/// Run sloot to the end on this thread, for work that must be done before something else can go on (the unpack
+/// behind a drag, done at the drop). `tick` gets the progress (0..1) about five times a second and returns false to
+/// stop the run. The error is sloot's last message.
+pub fn run_waiting(exe: &Path, cmd: &Cmd, low_priority: bool, tick: &mut dyn FnMut(f64) -> bool) -> Result<(), String> {
+    let status = std::env::temp_dir().join(format!("sloot-gui-wait-{}-{:?}.status", std::process::id(), std::thread::current().id()));
+    let mut c = command(exe, cmd, low_priority, false)
+        .env("SLOOT_STATUS", &status)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run {}: {}", exe.display(), e))?;
+    // (read on a thread of its own: a full pipe would stop sloot)
+    let err = c.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut e) = err {
+            let _ = e.read_to_string(&mut s);
+        }
+        s
+    });
+    let code = loop {
+        if let Some(code) = c.try_wait().map_err(|e| e.to_string())? {
+            break Some(code);
+        }
+        let done = std::fs::read_to_string(&status).ok().and_then(|s| status_fraction(&s)).unwrap_or(0.0);
+        if !tick(done) {
+            let _ = c.kill();
+            let _ = c.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let _ = std::fs::remove_file(&status);
+    let text = reader.join().unwrap_or_default();
+    match code {
+        None => Err("Cancelled.".into()),
+        Some(s) if s.success() => Ok(()),
+        Some(s) => Err(text.lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.strip_prefix("sloot: ").unwrap_or(l).to_string()).unwrap_or_else(|| format!("sloot stopped with {s}"))),
+    }
+}
+
+/// The share of the job done, from sloot's status line ("unpacking x  12.3%  ...").
+/// Logical processors by kind and in all, from `sloot cpus` (run once): (performance, efficiency, ultra-efficiency, all).
+pub fn cpu_kinds(exe: &Path) -> (u32, u32, u32, u32) {
+    static K: std::sync::OnceLock<(u32, u32, u32, u32)> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        let all = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+        let mut k = (0, 0, 0, all);
+        let mut c = Command::new(exe);
+        c.arg("cpus").stdin(Stdio::null()).stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x0800_0000);
+        }
+        if let Ok(o) = c.output() {
+            for w in String::from_utf8_lossy(&o.stdout).split_whitespace() {
+                let num = |p: &str| w.strip_prefix(p).and_then(|v| v.parse::<u32>().ok());
+                if let Some(n) = num("p=") {
+                    k.0 = n;
+                } else if let Some(n) = num("e=") {
+                    k.1 = n;
+                } else if let Some(n) = num("lpe=") {
+                    k.2 = n;
+                }
+            }
+            // `cpus <logical> ...`
+            if let Some(n) = String::from_utf8_lossy(&o.stdout).split_whitespace().nth(1).and_then(|v| v.parse::<u32>().ok()) {
+                k.3 = n.max(1);
+            }
+        }
+        k
+    })
+}
+
+fn status_fraction(s: &str) -> Option<f64> {
+    let line = s.lines().next()?;
+    line.split_whitespace().find_map(|w| w.strip_suffix('%')?.parse::<f64>().ok()).map(|p| (p / 100.0).clamp(0.0, 1.0))
 }
 
 // ---------- short runs whose output is read (list, info) ----------
@@ -379,8 +463,6 @@ pub enum JobTag {
     Repair(PathBuf),
     /// Changed this archive in place (comment, add, remove, ...): reload it.
     Edit(PathBuf),
-    /// Unpacked these files and folders into a temporary folder, to be dragged out of the window.
-    DragOut(Vec<PathBuf>),
 }
 
 #[derive(Clone)]
@@ -400,6 +482,9 @@ struct Shared {
     /// The stage sloot reports ("coding block 34 of 292", "unwrapping formats: ..."), also while coders run.
     phase: String,
     tail: Vec<String>,
+    /// What sloot left out of a new archive (links, pipes, devices: "sloot: skipping ..."), all of them: the tail
+    /// keeps only the last lines, and a link to a folder can hide a whole tree the user expects to be there.
+    skipped: Vec<String>,
     done: Option<Finish>,
 }
 
@@ -413,6 +498,18 @@ static NEXT_JOB: AtomicU64 = AtomicU64::new(0);
 pub struct Job {
     /// Unique per job: the id of its Working window (several jobs can run at once).
     id: u64,
+    ctx: egui::Context,
+    exe: PathBuf,
+    /// What to run, while the job waits in the queue (`pump_queue` starts it).
+    pending: Option<(Cmd, Option<(PathBuf, PathBuf)>)>,
+    /// The file sloot reads for live changes (`SLOOT_CONTROL`): priority and cores.
+    control: PathBuf,
+    /// Priority chosen in the window: 0 normal, 1 low, 2 lowest (Background runs at 2 without changing it).
+    pub prio: u8,
+    /// Cores chosen in the window: `all`, `p`, `e`, `lpe`, or `all:N`.
+    pub cores: String,
+    /// No Working window: it waited in the queue. The Jobs window and the status bar show it.
+    pub hidden: bool,
     /// Jobs already on screen when this one started: its window opens that many steps down and right of the others.
     pub stack: usize,
     pub title: String,
@@ -440,6 +537,138 @@ pub struct Job {
 /// it stays live and clickable while the main window is minimized (an immediate viewport is drawn inside the main
 /// window's frame, and a minimized main window gets almost none).
 pub type JobRef = Arc<Mutex<Job>>;
+
+/// Every job started, for the tray icon's tooltip (it is updated while the windows are hidden, when the app draws no
+/// frames).
+static LIVE: Mutex<Vec<std::sync::Weak<Mutex<Job>>>> = Mutex::new(Vec::new());
+
+pub fn track(j: &JobRef) {
+    let mut l = lock(&LIVE);
+    l.retain(|w| w.strong_count() > 0);
+    l.push(Arc::downgrade(j));
+}
+
+/// Jobs that may run at once (0 = no limit); the rest wait in the queue. Set from the app's settings.
+static AT_ONCE: AtomicU64 = AtomicU64::new(1);
+
+pub fn set_at_once(n: u32) {
+    AT_ONCE.store(n as u64, Ordering::Relaxed);
+}
+
+fn live_jobs() -> Vec<JobRef> {
+    lock(&LIVE).iter().filter_map(|w| w.upgrade()).collect()
+}
+
+/// Whether a job added now would wait.
+pub fn queue_full() -> bool {
+    let n = AT_ONCE.load(Ordering::Relaxed) as usize;
+    n > 0 && live_jobs().iter().filter(|j| j.try_lock().map_or(true, |j| j.running())).count() >= n
+}
+
+/// Start waiting jobs, oldest first, while fewer than the limit run. Called by the app every frame and by each job
+/// as it ends (the app draws no frames while it is in the tray, and the queue must go on).
+pub fn pump_queue() {
+    // one caller at a time (the window and a finishing job's thread both call it): two could each count the same
+    // free place and start a job in it
+    static PUMP: Mutex<()> = Mutex::new(());
+    let _one = PUMP.lock().unwrap_or_else(|e| e.into_inner());
+    let n = AT_ONCE.load(Ordering::Relaxed) as usize;
+    let jobs = live_jobs();
+    let mut running = jobs.iter().filter(|j| job_lock(j).running()).count();
+    for j in &jobs {
+        if n > 0 && running >= n {
+            break;
+        }
+        let mut j = job_lock(j);
+        if j.waiting() {
+            j.launch();
+            running += 1;
+        }
+    }
+}
+
+/// sloot writes a big new archive under a temporary name next to it until it is whole
+/// (`<name>.<number>.sloot-tmp`, see `temp_for` in sloot's `src/archive/cli.rs`): a stopped job leaves it. (Before,
+/// this looked for `<name>.sloot-part`, a name sloot no longer used, and the partial archive stayed.)
+fn remove_sloot_temps(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().map(|n| n.to_string_lossy().into_owned())) else { return };
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let prefix = format!("{name}.");
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with(&prefix) && n.ends_with(".sloot-tmp") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// The tray icon's tooltip: one line per running job ("Creating a.sloot  42%  |  about 6 min left").
+pub fn tray_tip() -> String {
+    let jobs = live_jobs();
+    let mut waiting = 0;
+    let mut running: Vec<(String, String)> = Vec::new();
+    for j in &jobs {
+        let Ok(mut j) = j.try_lock() else { continue };
+        if j.waiting() {
+            waiting += 1;
+        } else if j.finish().is_none() {
+            let rest = j.brief_rest().1;
+            running.push((j.title.clone(), rest));
+        }
+    }
+    if running.is_empty() && waiting == 0 {
+        return "sloot-gui (click to show)".to_string();
+    }
+    fit_tip(&running, waiting, TIP_MAX)
+}
+
+/// The most a tray tooltip holds (Windows: 128 UTF-16 units with the closing zero).
+const TIP_MAX: usize = 127;
+
+/// The tooltip's lines within `max` characters: each running job's progress and time left are kept whole and the
+/// titles shortened to fit ("Creating a very lo...  42%  |  about 6 min left"); jobs that still do not fit are
+/// counted on the last line with those waiting.
+fn fit_tip(running: &[(String, String)], waiting: usize, max: usize) -> String {
+    let len = |s: &str| s.encode_utf16().count();
+    let cut = |s: &str, n: usize| -> String {
+        if len(s) <= n {
+            return s.to_string();
+        }
+        let mut o = String::new();
+        for ch in s.chars() {
+            if len(&o) + ch.len_utf16() + 3 > n {
+                break;
+            }
+            o.push(ch);
+        }
+        o + "..."
+    };
+    // as many jobs as fit with a title of 12 characters or more, the rest counted
+    for shown in (0..=running.len()).rev() {
+        let (more, wait) = (running.len() - shown, waiting);
+        let tail = match (more, wait) {
+            (0, 0) => String::new(),
+            (0, w) => format!("{w} more waiting"),
+            (m, 0) => format!("{m} more running"),
+            (m, w) => format!("{m} more running, {w} waiting"),
+        };
+        let lines = shown + usize::from(!tail.is_empty());
+        let fixed: usize = running[..shown].iter().map(|r| len(&r.1)).sum::<usize>() + len(&tail) + lines.saturating_sub(1);
+        if fixed > max {
+            continue;
+        }
+        let room = if shown == 0 { 0 } else { (max - fixed) / shown };
+        if shown > 0 && room < 12 && running[..shown].iter().any(|r| len(&r.0) > room) {
+            continue;
+        }
+        let mut out: Vec<String> = running[..shown].iter().map(|(t, r)| format!("{}{r}", cut(t, room))).collect();
+        if !tail.is_empty() {
+            out.push(tail);
+        }
+        return out.join("\n");
+    }
+    format!("{} running, {} waiting", running.len(), waiting)
+}
 
 pub fn job_lock(j: &JobRef) -> MutexGuard<'_, Job> {
     lock(j)
@@ -681,6 +910,25 @@ fn summary(line: &str) -> String {
 }
 
 /// A status line of the live reporter that did not parse: spinner, space, text.
+/// The note under a finished job about what was not stored: links (a link to a folder leaves out everything in it)
+/// and special files.
+fn left_out(skipped: &[String]) -> String {
+    let names: Vec<&str> = skipped
+        .iter()
+        .take(3)
+        .map(|s| {
+            let s = s.strip_prefix("link ").unwrap_or(s).trim_end_matches(" (not a regular file)");
+            s.rsplit(['/', '\\']).next().unwrap_or(s)
+        })
+        .collect();
+    let more = if skipped.len() > 3 { format!(" and {} more", skipped.len() - 3) } else { String::new() };
+    format!(
+        "\nNot stored: {} ({}{more}). Links and shortcuts to other folders are not followed: copy what they point to if you need it in the archive.",
+        if skipped.len() == 1 { "1 link or special file".to_string() } else { format!("{} links or special files", grouped(skipped.len() as u64)) },
+        names.join(", ")
+    )
+}
+
 fn looks_like_status(line: &str) -> bool {
     let b = line.as_bytes();
     b.len() > 2 && matches!(b[0], b'|' | b'/' | b'-' | b'\\') && b[1] == b' '
@@ -715,6 +963,9 @@ fn pump(err: &mut impl Read, shared: &Mutex<Shared>, ctx: &egui::Context) {
                 sh.activity = act;
                 sh.phase = parse_phase(s);
             } else if !looks_like_status(s) {
+                if let Some(what) = s.strip_prefix("sloot: skipping ") {
+                    sh.skipped.push(what.to_string());
+                }
                 sh.tail.push(s.to_string());
                 if sh.tail.len() > 40 {
                     sh.tail.remove(0);
@@ -726,17 +977,70 @@ fn pump(err: &mut impl Read, shared: &Mutex<Shared>, ctx: &egui::Context) {
 }
 
 impl Job {
-    /// Run `exe` with `cmd` in a background thread. With `part = Some((partial, final))` the program writes
-    /// `partial`, which is renamed to `final` on success and deleted otherwise.
-    pub fn start(ctx: &egui::Context, title: String, tag: JobTag, exe: PathBuf, cmd: Cmd, low_priority: bool, part: Option<(PathBuf, PathBuf)>) -> Job {
-        let shared = Arc::new(Mutex::new(Shared::default()));
-        let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let (sh, ch, ca, ctx) = (shared.clone(), child.clone(), cancelled.clone(), ctx.clone());
+    /// A job that runs `exe` with `cmd` in a background thread once `pump_queue` starts it. With
+    /// `part = Some((partial, final))` the program writes `partial`, which is renamed to `final` on success and
+    /// deleted otherwise.
+    pub fn new(ctx: &egui::Context, title: String, tag: JobTag, exe: PathBuf, cmd: Cmd, low_priority: bool, part: Option<(PathBuf, PathBuf)>) -> Job {
+        let id = NEXT_JOB.fetch_add(1, Ordering::Relaxed);
+        let env = |k: &str| cmd.env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str().to_string());
+        let prio = match env("SLOOT_PRIORITY").as_deref() {
+            Some("idle") => 2,
+            Some("low") => 1,
+            _ => low_priority as u8,
+        };
+        let cores = env("SLOOT_CORES").unwrap_or_else(|| "all".into());
+        Job {
+            id,
+            ctx: ctx.clone(),
+            exe,
+            pending: Some((cmd, part)),
+            control: std::env::temp_dir().join(format!("sloot-gui-{}-job{}.txt", std::process::id(), id)),
+            prio,
+            cores,
+            hidden: false,
+            stack: 0,
+            title,
+            tag,
+            handled: false,
+            shared: Arc::new(Mutex::new(Shared::default())),
+            child: Arc::new(Mutex::new(None)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+            low_priority,
+            background: false,
+            paused_at: None,
+            paused_for: Duration::ZERO,
+            eta: None,
+            eta_due: 0.0,
+            pos: None,
+            close_req: false,
+        }
+    }
+
+    /// Waiting in the queue.
+    pub fn waiting(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Started and not finished.
+    pub fn running(&self) -> bool {
+        self.pending.is_none() && self.finish().is_none()
+    }
+
+    /// Start it now (from the queue, or "Start now").
+    pub fn launch(&mut self) {
+        let Some((cmd, part)) = self.pending.take() else { return };
+        self.started = Instant::now();
+        self.write_control();
+        let (sh, ch, ca, ctx) = (self.shared.clone(), self.child.clone(), self.cancelled.clone(), self.ctx.clone());
+        let (exe, low_priority, control) = (self.exe.clone(), self.low_priority, self.control.clone());
+        let no_password = cmd.env.iter().any(|(k, v)| *k == "SLOOT_PASSWORD" && v.as_str() == NO_PASSWORD);
         std::thread::spawn(move || {
             let t0 = Instant::now();
             let status = (|| -> Result<std::process::ExitStatus, String> {
-                let mut c = command(&exe, &cmd, low_priority, true)
+                let mut c = command(&exe, &cmd, low_priority, true);
+                c.env("SLOOT_CONTROL", &control);
+                let mut c = c
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped())
                     .spawn()
@@ -768,10 +1072,7 @@ impl Job {
                     }
                 } else {
                     let _ = std::fs::remove_file(partial);
-                    // sloot writes a big new archive under this name until it is whole: a cancelled job leaves it
-                    let mut whole = partial.clone().into_os_string();
-                    whole.push(".sloot-part");
-                    let _ = std::fs::remove_file(whole);
+                    remove_sloot_temps(partial);
                 }
             }
             let tail = lock(&sh).tail.clone();
@@ -781,35 +1082,53 @@ impl Job {
             } else if let Some(e) = rename_err {
                 e
             } else if ok {
-                last.map_or_else(|| "Done".into(), |l| summary(&l))
+                let mut m = last.map_or_else(|| "Done".into(), |l| summary(&l));
+                let skipped = lock(&sh).skipped.clone();
+                if !skipped.is_empty() {
+                    m += &left_out(&skipped);
+                }
+                m
             } else {
                 match &status {
                     Err(e) => e.clone(),
+                    // (no password was typed: the archive is encrypted, not the password wrong)
+                    Ok(_) if no_password && last.as_deref().is_some_and(|l| l.contains("wrong password")) => {
+                        "This archive is encrypted. Open it, type its password, then extract it.".to_string()
+                    }
                     Ok(s) => last.map(|l| l.strip_prefix("sloot: ").unwrap_or(&l).to_string()).unwrap_or_else(|| format!("sloot stopped with {}", s)),
                 }
             };
             lock(&sh).done = Some(Finish { ok, cancelled: was_cancelled, message, tail, secs: t0.elapsed().as_secs_f64() });
+            let _ = std::fs::remove_file(&control);
             ctx.request_repaint();
+            // the next job in the queue
+            pump_queue();
         });
-        Job {
-            id: NEXT_JOB.fetch_add(1, Ordering::Relaxed),
-            stack: 0,
-            title,
-            tag,
-            handled: false,
-            shared,
-            child,
-            cancelled,
-            started: Instant::now(),
-            low_priority,
-            background: false,
-            paused_at: None,
-            paused_for: Duration::ZERO,
-            eta: None,
-            eta_due: 0.0,
-            pos: None,
-            close_req: false,
+    }
+
+    /// The priority sloot runs at now: Background runs at the lowest.
+    fn effective_prio(&self) -> u8 {
+        if self.background { 2 } else { self.prio }
+    }
+
+    /// Tell sloot the priority and cores (it reads the file twice a second; see sloot's cpu.rs). The priority is
+    /// also set from here, for sloot programs older than the file.
+    fn write_control(&self) {
+        let p = ["normal", "low", "idle"][self.effective_prio().min(2) as usize];
+        let _ = std::fs::write(&self.control, format!("priority={p}\ncores={}\n", self.cores));
+        if let Some(c) = lock(&self.child).as_ref() {
+            crate::procctl::priority(c, self.effective_prio());
         }
+    }
+
+    pub fn set_prio(&mut self, p: u8) {
+        self.prio = p.min(2);
+        self.write_control();
+    }
+
+    pub fn set_cores(&mut self, c: &str) {
+        self.cores = c.to_string();
+        self.write_control();
     }
 
     /// Seconds of work so far (pauses left out).
@@ -844,16 +1163,28 @@ impl Job {
     /// Hide the window and drop the process to idle priority, or bring both back.
     pub fn set_background(&mut self, on: bool) {
         self.background = on;
-        if let Some(c) = lock(&self.child).as_ref() {
-            crate::procctl::priority(c, if on { 2 } else { self.low_priority as u8 });
+        if !on {
+            self.hidden = false;
+        }
+        if self.pending.is_none() {
+            self.write_control();
         }
     }
 
     /// Progress for the status bar: (percent, short text).
     pub fn brief(&mut self) -> (f32, String) {
+        let (pct, rest) = self.brief_rest();
+        (pct, format!("{}{rest}", self.title))
+    }
+
+    /// What `brief` puts after the title: "  42%  |  about 6 min left".
+    fn brief_rest(&mut self) -> (f32, String) {
         let pct = lock(&self.shared).pct;
+        if self.waiting() {
+            return (0.0, "  |  waiting".to_string());
+        }
         let left = self.time_left();
-        let mut t = format!("{}  {:.0}%", self.title, pct);
+        let mut t = format!("  {:.0}%", pct);
         if self.paused() {
             t += "  |  paused";
         } else if let Some(l) = left {
@@ -890,7 +1221,13 @@ impl Job {
         lock(&self.shared).done.clone()
     }
 
-    pub fn cancel(&self) {
+    pub fn cancel(&mut self) {
+        // not started: it leaves the queue
+        if self.pending.take().is_some() {
+            lock(&self.shared).done = Some(Finish { ok: false, cancelled: true, message: "Cancelled.".into(), tail: Vec::new(), secs: 0.0 });
+            self.ctx.request_repaint();
+            return;
+        }
         self.cancelled.store(true, Ordering::SeqCst);
         if let Some(c) = lock(&self.child).as_mut() {
             let _ = c.kill();
@@ -900,6 +1237,13 @@ impl Job {
     /// The Working window: its own window over the main one (not drawn while in the background). Returns true when
     /// the user closes it after the end.
     pub fn window(&mut self, ctx: &egui::Context, me: &JobRef) -> bool {
+        // from the queue: no window, the Jobs window and the status bar show it, its end too
+        if self.hidden {
+            if self.running() {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+            return std::mem::take(&mut self.close_req);
+        }
         if self.background {
             if self.finish().is_some() {
                 self.background = false; // the result is shown
@@ -954,6 +1298,64 @@ impl Job {
         std::mem::take(&mut self.close_req)
     }
 
+    /// The arrow by Background: priority and cores of the running job, changed on the fly.
+    fn speed_menu(&mut self, ui: &mut egui::Ui) {
+        let (p, e, lpe, all) = cpu_kinds(&self.exe);
+        let half = (all / 2).max(1);
+        let mut opts: Vec<(String, String)> = vec![("all".into(), "All cores".into())];
+        if all >= 4 {
+            opts.push((format!("all:{half}"), format!("Half ({half})")));
+        }
+        if all >= 2 {
+            opts.push(("all:1".into(), "One".into()));
+        }
+        let hybrid = [p, e, lpe].iter().filter(|&&n| n > 0).count() >= 2;
+        if hybrid {
+            for (k, n, c) in [("p", "Performance", p), ("e", "Efficiency", e), ("lpe", "Ultra-efficiency", lpe)] {
+                if c > 0 {
+                    opts.push((k.into(), format!("{n} ({c})")));
+                }
+            }
+        }
+        let (mut prio, mut cores) = (None, None);
+        ui.menu_button("⏷", |ui| {
+            // side by side, not one above the other: the progress window is short, and a popup cannot go past it
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("Priority").weak()).on_hover_text(if cfg!(windows) {
+                        "How much sloot yields to other programs"
+                    } else {
+                        "How much sloot yields to other programs. Raising it again may need administrator rights on Linux"
+                    });
+                    for (k, n) in ["Normal", "Low", "Lowest"].iter().enumerate() {
+                        if ui.radio(self.prio == k as u8, *n).clicked() {
+                            prio = Some(k as u8);
+                        }
+                    }
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("Cores").weak())
+                        .on_hover_text("Which processor cores sloot may use. It keeps the number of workers it started with: more cores than at the start do not make it faster");
+                    for (k, n) in &opts {
+                        if ui.radio(&self.cores == k, n).clicked() {
+                            cores = Some(k.clone());
+                        }
+                    }
+                });
+            });
+        })
+        .response
+        .on_hover_text("Priority and cores");
+        if let Some(k) = prio {
+            self.set_prio(k);
+        }
+        if let Some(k) = cores {
+            self.set_cores(&k);
+        }
+    }
+
     fn body(&mut self, ui: &mut egui::Ui) -> bool {
         let (pct, stats, activity, done) = {
             let s = lock(&self.shared);
@@ -1004,7 +1406,9 @@ impl Job {
                 ui.add_space(6.0);
                 // the numbers, two pairs a row
                 let (done_b, tot_b) = f.sizes.as_deref().and_then(|s| s.split_once(" of ")).map_or((None, None), |(a, b)| (bytes_of(a), bytes_of(b)));
-                let ratio = f.ratio.as_deref().and_then(|r| r.parse::<f64>().ok()).filter(|&r| r > 0.0);
+                // not shown while it reads 100 % or more (the start of a job can be data that hardly packs; the
+                // figure would only alarm)
+                let ratio = f.ratio.as_deref().and_then(|r| r.parse::<f64>().ok()).filter(|&r| r > 1.0);
                 let out = done_b.zip(ratio).map(|(d, r)| d / r);
                 let dash = || "-".to_string();
                 // two equal columns of label / value pairs, filling the width
@@ -1024,7 +1428,7 @@ impl Job {
                 let right_rows = [
                     ("Written", out.map_or_else(dash, |o| format!("~{}", dsize(o)))),
                     ("Average", f.avg.clone().map_or_else(dash, |a| a)),
-                    ("Bits/byte", f.bpb.clone().unwrap_or_else(dash)),
+                    ("Bits/byte", f.bpb.clone().filter(|b| b.parse::<f64>().is_ok_and(|b| b < 8.0)).unwrap_or_else(dash)),
                     // the warm-up's speed says nothing about the rest, so no estimate is shown during it
                     ("Time left", if paused { "paused".into() } else if warm.is_some() { "after warm-up".into() } else { left.map_or("estimating...".into(), style::human_left) }),
                 ];
@@ -1040,14 +1444,19 @@ impl Job {
                         });
                     }
                 });
-                ui.add_space(10.0);
+                ui.add_space(4.0);
                 let stopping = self.cancelled.load(Ordering::SeqCst);
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Background").on_hover_text("Hide this window and run at the lowest priority; the progress stays in the main window's status bar").clicked() {
-                            self.set_background(true);
-                        }
+                        // Background and its arrow (priority and cores), side by side as one control
+                        ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing.x = 1.0;
+                            if ui.button("Background").on_hover_text("Hide this window and run at the lowest priority; the progress stays in the main window's status bar").clicked() {
+                                self.set_background(true);
+                            }
+                            self.speed_menu(ui);
+                        });
                         #[cfg(any(windows, target_os = "linux"))]
                         if crate::tray::available() && ui.button("Hide to tray").on_hover_text("Hide sloot-gui in the notification area by the clock; the job keeps running").clicked() && !crate::tray::hide() {
                             // no tray to hide in: out of the way all the same
@@ -1090,8 +1499,9 @@ impl Job {
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if f.ok
-                            && let JobTag::Extract(dir) = &self.tag
+                        // (also after a failure: sloot writes what it can and names what it could not)
+                        if let JobTag::Extract(dir) = &self.tag
+                            && (f.ok || (!f.cancelled && dir.is_dir()))
                             && ui.button("Show folder").clicked()
                         {
                             open_folder(dir);
@@ -1109,8 +1519,81 @@ impl Job {
 
 #[cfg(test)]
 mod tests {
+    use super::fit_tip;
+
+    /// A stopped job's partial archive is deleted, and nothing else.
+    #[test]
+    fn stopped_jobs_leave_no_partial_archive() {
+        let dir = std::env::temp_dir().join(format!("sloot-gui-tmp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let keep = ["a.sloot", "a.sloot.part.txt", "b.sloot.part.1f.sloot-tmp", "a.sloot.part"];
+        for n in keep.iter().chain(&["a.sloot.part.3a9f01.sloot-tmp"]) {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        std::fs::remove_file(dir.join("a.sloot.part")).unwrap(); // (the app deletes this one itself)
+        super::remove_sloot_temps(&dir.join("a.sloot.part"));
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["a.sloot", "a.sloot.part.txt", "b.sloot.part.1f.sloot-tmp"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The tray tooltip stays within its limit and keeps every shown job's progress and time left.
+    #[test]
+    fn tray_tip_fits() {
+        let r = |t: &str| (t.to_string(), "  42%  |  about 6 min left".to_string());
+        assert_eq!(fit_tip(&[r("Creating a.sloot")], 0, 127), "Creating a.sloot  42%  |  about 6 min left");
+        assert_eq!(fit_tip(&[r("Creating a.sloot")], 2, 127), "Creating a.sloot  42%  |  about 6 min left\n2 more waiting");
+        let long = format!("Creating {}.sloot", "x".repeat(150));
+        let t = fit_tip(&[r(&long)], 3, 127);
+        assert!(t.encode_utf16().count() <= 127, "{t}");
+        assert!(t.contains("...  42%  |  about 6 min left\n3 more waiting"), "{t}");
+        let many: Vec<_> = (0..8).map(|k| r(&format!("Extracting archive number {k}.sloot"))).collect();
+        let t = fit_tip(&many, 5, 127);
+        assert!(t.encode_utf16().count() <= 127, "{t}");
+        assert!(t.ends_with("waiting") && t.contains("more running"), "{t}");
+        assert!(t.lines().filter(|l| l.contains("about 6 min left")).count() >= 1, "{t}");
+    }
     /// The profile strings and the runtime knob list are copies of sloot's (knobs.rs); a copy out of step made
     /// fast / normal archives unrecognisable (exp 180). Compared with sloot's source, which ships beside this crate.
+
+    #[test]
+    fn left_out_note() {
+        let s = vec!["link \\\\?\\C:\\a\\junc".to_string(), "/dev/x/fifo (not a regular file)".to_string()];
+        let n = left_out(&s);
+        assert!(n.contains("Not stored: 2 links or special files (junc, fifo)"), "{n}");
+    }
+
+    #[test]
+    fn queue_runs_without_frames() {
+        // a program that does not exist: each job fails at once, and the next one starts from the job's own thread
+        // (no UI frames, as while the app is in the tray)
+        let ctx = egui::Context::default();
+        set_at_once(1);
+        let exe = PathBuf::from("no-such-sloot-program-for-the-test");
+        let mk = || {
+            let j: JobRef = Arc::new(Mutex::new(Job::new(&ctx, "t".into(), JobTag::Test, exe.clone(), Cmd { args: vec![], env: vec![] }, false, None)));
+            track(&j);
+            j
+        };
+        let (a, b, c, d) = (mk(), mk(), mk(), mk());
+        // the third is taken out of the queue before it starts
+        job_lock(&c).cancel();
+        pump_queue();
+        let t0 = Instant::now();
+        while [&a, &b, &d].iter().any(|j| job_lock(j).finish().is_none()) {
+            assert!(t0.elapsed() < Duration::from_secs(20), "the queue stalled");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for j in [&a, &b, &d] {
+            let f = job_lock(j).finish().unwrap();
+            assert!(!f.ok && !f.cancelled && f.message.contains("cannot run"), "{}", f.message);
+        }
+        let f = job_lock(&c).finish().unwrap();
+        assert!(f.cancelled);
+        assert!(!job_lock(&c).running() && !job_lock(&c).waiting());
+    }
 
     #[test]
     fn edit_commands() {
@@ -1197,6 +1680,12 @@ mod tests {
         assert_eq!(p, 59.8);
         assert_eq!(s, "59.8%  1.20 MB/2.00 MB  238.6 KB/s  ratio 4.240  0:05 elapsed, ETA 0:04");
         assert_eq!(a, "fast 1.87MB 60%");
+    }
+
+    #[test]
+    fn fraction_of_a_status_line() {
+        assert_eq!(status_fraction("unpacking a.sloot  block 2 of 9  12.5%  1.20 MB/9.60 MB  3.0 MB/s"), Some(0.125));
+        assert_eq!(status_fraction("unpacking a.sloot  reading index"), None);
     }
 
     #[test]

@@ -11,7 +11,10 @@
 //! H = "SLRR" ver:1 pct_x10:u16 S:u32 N:u32 M:u32 protected_len:u64 crc32(crc table):u32 crc32(H before this):u32
 //! ```
 //! The record goes last, so updating the archive means: cut the record off, append, write a new record.
-//! Damage that shifts bytes (inserted / deleted bytes) is not handled, only bytes that changed.
+//! Bytes inserted or deleted before the record (a bad copy, a transfer that changed line ends) move it: a record that
+//! ends exactly at the end of the file is taken where it is, and each data shard is looked for by its CRC near where
+//! it should be (`realign`); only the shards an insertion or deletion falls into are then rebuilt from parity.
+//! Before, one inserted byte made the whole record unusable ("no recovery record found").
 
 use crate::container::crc32;
 
@@ -27,6 +30,8 @@ pub struct Info {
     pub m: usize,
     pub plen: usize,
     pub crcs: Vec<u32>,
+    /// Where the record starts in the file: `plen`, unless bytes were inserted or deleted before it.
+    pub at: usize,
 }
 
 impl Info {
@@ -35,9 +40,19 @@ impl Info {
         2 * (HLEN + 4 * (self.n + self.m)) + self.m * self.shard + 12
     }
     fn parity_at(&self) -> usize {
-        self.plen + HLEN + 4 * (self.n + self.m)
+        self.at + HLEN + 4 * (self.n + self.m)
+    }
+    /// From the first header copy to the second.
+    fn copy_gap(&self) -> usize {
+        HLEN + 4 * (self.n + self.m) + self.m * self.shard
     }
 }
+
+/// How far past 0 and the total shift `realign` looks for a shard.
+const SEARCH: i64 = 4096;
+
+/// Largest shift (bytes inserted or deleted before the record, in all) that `find` accepts.
+const MAX_SHIFT: usize = 1 << 20;
 
 fn header(i: &Info) -> Vec<u8> {
     let mut h = Vec::with_capacity(HLEN);
@@ -68,12 +83,17 @@ fn parse_at(f: &[u8], p: usize) -> Option<Info> {
     if shard == 0 || n == 0 || m == 0 || n + m > 65536 || plen > f.len() {
         return None;
     }
+    // the sizes follow from the protected length (`geometry`, unchanged since the format began): a crafted header
+    // with a matching checksum cannot ask for shards of gigabytes
+    if (shard, n, m) != geometry(plen, pct_x10) {
+        return None;
+    }
     let t = f.get(p + HLEN..p + HLEN + 4 * (n + m))?;
     if crc32(t) != u32_at(27) as u32 {
         return None;
     }
     let crcs = t.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-    Some(Info { pct_x10, shard, n, m, plen, crcs })
+    Some(Info { pct_x10, shard, n, m, plen, crcs, at: p })
 }
 
 fn geometry(plen: usize, pct_x10: u32) -> (usize, usize, usize) {
@@ -98,7 +118,7 @@ pub fn build(f: &[u8], pct_x10: u32) -> Vec<u8> {
     let shards: Vec<Vec<u8>> = (0..n).map(|k| data_shard(f, k, shard, plen)).collect();
     let parity = reed_solomon_simd::encode(n, m, &shards).expect("recovery record encoding");
     let crcs: Vec<u32> = shards.iter().chain(parity.iter()).map(|s| crc32(s)).collect();
-    let info = Info { pct_x10, shard, n, m, plen, crcs };
+    let info = Info { pct_x10, shard, n, m, plen, crcs, at: plen };
     let h = header(&info);
     let t: Vec<u8> = info.crcs.iter().flat_map(|c| c.to_le_bytes()).collect();
     let mut o = Vec::with_capacity(info.len());
@@ -122,7 +142,8 @@ pub fn find(f: &[u8]) -> Option<Info> {
         let body = u64::from_le_bytes(f[f.len() - 12..f.len() - 4].try_into().unwrap()) as usize;
         if let Some(st) = (f.len() - 12).checked_sub(body) {
             if let Some(i) = parse_at(f, st) {
-                if i.plen == st {
+                // (shifted: the record is whole and ends the file, so it is this archive's own)
+                if i.plen == st || i.plen.abs_diff(st) <= MAX_SHIFT {
                     return Some(i);
                 }
             }
@@ -136,8 +157,14 @@ pub fn find(f: &[u8]) -> Option<Info> {
         if let Some(i) = parse_at(f, p) {
             // only where this record's own two header copies sit: a .sloot file with a recovery record, stored as it is
             // inside this archive, was taken for the archive's own record and nothing could be opened
-            if p == i.plen || p == i.plen + HLEN + 4 * (i.n + i.m) + i.m * i.shard {
-                return Some(i);
+            if p == i.plen || p == i.plen + i.copy_gap() {
+                return Some(Info { at: i.plen, ..i });
+            }
+            // shifted by inserted or deleted bytes: only a record that ends exactly at the end of the file (a stored
+            // archive's record has this archive's own bytes after it)
+            let at = if p + i.len() == f.len() { Some(p) } else { (p + HLEN + 4 * (i.n + i.m) + 12 == f.len()).then(|| p.checked_sub(i.copy_gap())).flatten() };
+            if let Some(at) = at.filter(|a| a.abs_diff(i.plen) <= MAX_SHIFT) {
+                return Some(Info { at, ..i });
             }
         }
         end = p + 3;
@@ -151,6 +178,68 @@ pub fn find(f: &[u8]) -> Option<Info> {
 pub struct Report {
     pub bad_data: usize,
     pub bad_parity: usize,
+    /// The record's own header copies, CRC table or tail were damaged (they are rewritten with the record).
+    pub bad_frame: bool,
+    /// Bytes inserted (+) or deleted (-) before the record, in all.
+    pub shift: i64,
+}
+
+/// Are the record's header copies, CRC tables and tail as they should be, and nothing after it?
+fn frame_intact(f: &[u8], i: &Info) -> bool {
+    let mut hf = header(i);
+    hf.extend(i.crcs.iter().flat_map(|c| c.to_le_bytes()));
+    let second = i.at + i.copy_gap();
+    let mut tail = ((i.len() - 12) as u64).to_le_bytes().to_vec();
+    tail.extend_from_slice(TAIL);
+    f.len() == i.at + i.len()
+        && f.get(i.at..i.at + hf.len()) == Some(&hf[..])
+        && f.get(second..second + hf.len()) == Some(&hf[..])
+        && f.get(f.len() - 12..) == Some(&tail[..])
+}
+
+/// The protected bytes when the record sits at `i.at` != `i.plen` (bytes were inserted or deleted before it): each
+/// data shard is taken from where its CRC matches, near where it should be (the shift found so far first, then
+/// every shift from 4 KB below the smaller of 0 and the total to 4 KB above the larger: between an insertion and a
+/// later deletion the shift can be past both). Shards found nowhere stay zero, and are rebuilt from parity.
+fn realign(f: &[u8], i: &Info) -> Vec<u8> {
+    let (s, plen) = (i.shard, i.plen);
+    let total = i.at as i64 - plen as i64;
+    let mut out = vec![0u8; plen];
+    let mut cur = 0i64;
+    let mut cand: Vec<i64> = (total.min(0) - SEARCH..=total.max(0) + SEARCH).collect();
+    // (a bound on the searching: about 16 times the archive in CRC work, a few seconds a GB)
+    let mut budget = (plen as u64).saturating_mul(16).max(1 << 30);
+    let mut pad = vec![0u8; s];
+    for k in 0..i.n {
+        let a = k * s;
+        let len = s.min(plen - a);
+        let mut matches = |d: i64| -> bool {
+            let st = a as i64 + d;
+            if st < 0 || st as usize + len > i.at {
+                return false;
+            }
+            let b = &f[st as usize..st as usize + len];
+            if len == s {
+                crc32(b) == i.crcs[k]
+            } else {
+                pad[..len].copy_from_slice(b);
+                pad[len..].fill(0);
+                crc32(&pad) == i.crcs[k]
+            }
+        };
+        let mut found = [cur, total, 0].into_iter().find(|&d| matches(d));
+        if found.is_none() && budget > 0 {
+            cand.sort_by_key(|&d| (d - cur).abs());
+            budget = budget.saturating_sub((cand.len() * s) as u64);
+            found = cand.iter().copied().find(|&d| matches(d));
+        }
+        if let Some(d) = found {
+            cur = d;
+            let st = (a as i64 + d) as usize;
+            out[a..a + len].copy_from_slice(&f[st..st + len]);
+        }
+    }
+    out
 }
 
 /// Damaged shards (data, parity) per the CRC table.
@@ -166,10 +255,29 @@ pub fn check(f: &[u8], i: &Info) -> (Vec<usize>, Vec<usize>) {
     (bad_d, bad_p)
 }
 
-/// Rebuild the protected bytes of `f` in place. Returns what was damaged; an error if it is too much.
-pub fn repair(f: &mut [u8], i: &Info) -> Result<Report, String> {
-    let (bad_d, bad_p) = check(f, i);
-    let rep = Report { bad_data: bad_d.len(), bad_parity: bad_p.len() };
+/// Rebuild the protected bytes of `f` in place. Returns what was damaged; an error if it is too much. When bytes were
+/// inserted or deleted before the record, `f` is laid out again first (the protected bytes, then the record), and
+/// `i.at` follows.
+pub fn repair(f: &mut Vec<u8>, i: &mut Info) -> Result<Report, String> {
+    let shift = i.at as i64 - i.plen as i64;
+    if shift != 0 {
+        let mut g = realign(f, i);
+        g.extend_from_slice(&f[i.at..(i.at + i.len()).min(f.len())]);
+        *f = g;
+        i.at = i.plen;
+    }
+    let (mut bad_d, bad_p) = check(f, i);
+    // too much damage where everything sits in place: bytes may have been inserted and as many deleted
+    if shift == 0 && bad_d.len() > i.m - bad_p.len() {
+        let mut g = realign(f, i);
+        g.extend_from_slice(&f[i.plen..]);
+        let (d2, _) = check(&g, i);
+        if d2.len() < bad_d.len() {
+            *f = g;
+            bad_d = d2;
+        }
+    }
+    let rep = Report { bad_data: bad_d.len(), bad_parity: bad_p.len(), bad_frame: !frame_intact(f, i), shift };
     if bad_d.is_empty() {
         return Ok(rep);
     }
@@ -194,13 +302,30 @@ pub fn repair(f: &mut [u8], i: &Info) -> Result<Report, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A header whose sizes do not follow from the protected length is not taken, even with matching checksums.
+    #[test]
+    fn crafted_sizes_are_refused() {
+        let data = vec![7u8; 100];
+        let mut f = data.clone();
+        f.extend_from_slice(&build(&data, 50));
+        assert!(find(&f).is_some());
+        let i = Info { pct_x10: 50, shard: 0xFFFF_FFC0, n: 1, m: 1, plen: 100, crcs: vec![0, 0], at: 100 };
+        let mut g = data.clone();
+        g.extend_from_slice(&header(&i));
+        g.extend_from_slice(&[0u8; 8]);
+        g.extend_from_slice(&[0u8; 64]);
+        assert!(parse_at(&g, 100).is_none());
+        assert!(find(&g).is_none());
+    }
+
     #[test]
     fn damage_and_repair() {
         let mut f: Vec<u8> = (0..300_000u32).map(|x| (x.wrapping_mul(2654435761) >> 13) as u8).collect();
         let orig = f.clone();
         let rec = build(&f, 50);
         f.extend_from_slice(&rec);
-        let i = find(&f).unwrap();
+        let mut i = find(&f).unwrap();
         assert_eq!(i.plen, orig.len());
         // a burst in the data and one in the parity
         for b in &mut f[1000..3000] {
@@ -208,7 +333,7 @@ mod tests {
         }
         let pa = i.parity_at();
         f[pa + 10] ^= 1;
-        let r = repair(&mut f, &i).unwrap();
+        let r = repair(&mut f, &mut i).unwrap();
         assert!(r.bad_data >= 1 && r.bad_parity == 1);
         assert_eq!(&f[..orig.len()], &orig[..]);
         // tail gone: the header copy is found by search
@@ -218,6 +343,50 @@ mod tests {
         // ... also with the first header copy gone
         f[orig.len()] ^= 0xFF;
         assert_eq!(find(&f).unwrap().plen, orig.len());
+    }
+
+    /// Bytes inserted or deleted before the record (and the start cut off) are repaired; damage to the record's own
+    /// frame is reported.
+    #[test]
+    fn shifted_bytes_are_repaired() {
+        let orig: Vec<u8> = (0..400_000u32).map(|x| (x.wrapping_mul(2654435761) >> 11) as u8).collect();
+        let mut whole = orig.clone();
+        whole.extend_from_slice(&build(&orig, 50));
+        let n = orig.len();
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("insert 1", [&whole[..n / 3], &[9u8][..], &whole[n / 3..]].concat()),
+            ("delete 1", [&whole[..n / 3], &whole[n / 3 + 1..]].concat()),
+            ("insert 3 and delete 1", [&whole[..n / 5], &[1u8, 2, 3][..], &whole[n / 5..n / 2], &whole[n / 2 + 1..]].concat()),
+            ("start cut", whole[10..].to_vec()),
+            ("insert 2000", [&whole[..n / 2], &vec![0u8; 2000][..], &whole[n / 2..]].concat()),
+            ("insert 100, delete 3000 later", [&whole[..n / 5], &[5u8; 100][..], &whole[n / 5..n / 2], &whole[n / 2 + 3000..]].concat()),
+        ];
+        for (what, mut f) in cases {
+            let mut i = find(&f).unwrap_or_else(|| panic!("{what}: record not found"));
+            let r = repair(&mut f, &mut i).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(r.shift != 0 && r.bad_data >= 1, "{what}");
+            assert_eq!(&f[..n], &orig[..], "{what}");
+            assert_eq!(f.len(), whole.len(), "{what}");
+        }
+        // as many bytes inserted as deleted: nothing moved at the record, the shards in between are found anyway
+        {
+            let mut f = [&whole[..n / 5], &[1u8, 2][..], &whole[n / 5..n / 2], &whole[n / 2 + 2..]].concat();
+            let mut i = find(&f).unwrap();
+            let r = repair(&mut f, &mut i).unwrap();
+            assert!(r.shift == 0 && r.bad_data >= 1);
+            assert_eq!(&f[..n], &orig[..], "net zero");
+            assert_eq!(f.len(), whole.len(), "net zero");
+        }
+        // the second header copy damaged: the data is fine, the frame is not
+        let mut f = whole.clone();
+        let l = f.len();
+        f[l - 20] ^= 1;
+        let mut i = find(&f).unwrap();
+        let r = repair(&mut f, &mut i).unwrap();
+        assert!(r.bad_data == 0 && r.bad_parity == 0 && r.bad_frame);
+        let mut f = whole.clone();
+        let mut i = find(&f).unwrap();
+        assert!(!repair(&mut f, &mut i).unwrap().bad_frame);
     }
 
     #[test]

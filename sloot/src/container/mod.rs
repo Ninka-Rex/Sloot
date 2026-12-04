@@ -47,6 +47,9 @@ pub const M_LZMA: u64 = 13;
 /// Fast-engine staggered fork (exp 182, `fast::stag_compress`): a big text stream coded by members that start from
 /// copies of one model taken as it codes the first piece. Params / payload: see `fast::stag_compress`.
 pub const M_FSTAG: u64 = 16;
+/// Quick sample coder (exp 224, `pix.rs`): image pixels and audio residuals of the fastest profile.
+/// Params / payload: see `pix.rs`.
+pub const M_PIX: u64 = 17;
 mod decode;
 pub use decode::{decode_stream, leaves};
 
@@ -488,7 +491,7 @@ pub(crate) fn encode_stream_h(data: &[u8], depth: u32, hint: Option<(u32, u8)>) 
     let derived = depth & DERIVED != 0;
     let depth = depth & !DERIVED;
     // derivable fields (checksums, offset tables, ...) are blanked first; everything below sees the blanked copy
-    if !derived && hint.is_none() && depth < MAX_DEPTH && !crate::knobs::cfg().lz.is_some_and(|l| l.code_only) {
+    if !derived && hint.is_none() && depth < MAX_DEPTH {
         let dv = crate::derive::analyse(data);
         if let Some((plain, recon)) = dv {
             crate::progress::resized(data.len() as u64, plain.len() as u64);
@@ -583,7 +586,7 @@ let s = crate::knobs::cfg();
     let lz = s.lz.map_or(0, |l| l.level);
     let brotli = s.lz.and_then(|l| l.brotli);
     let lz_here = s.lz.is_some_and(|l| {
-        !data.is_empty() && (hint.is_none() || matches!(hint, Some((_, 0xE0..=0xE2))) && l.x86)
+        !data.is_empty() && (hint.is_none() || matches!(hint, Some((_, 0xE0..=0xE2))) && l.x86 || l.brotli.is_some())
     });
     let mut piece = FAST_PIECE;
     // already-compressed data: two 64 KB samples that do not shrink mean the stream is stored (not with brotli: it is quick on packed data and its four samples could all land in packed files of a mixed block, storing
@@ -750,21 +753,54 @@ let s = crate::knobs::cfg();
         return Stream { method: M_SPLIT, params: vec![], raw_len: data.len() as u64, crc, payload };
     }
 // brotli instead of sloot's LZ (fastest, exp 105; window 16 MB, pieces of 4 MB coded on every core)
+    // fastest: pixels and audio residuals to the sample coder, other typed streams to brotli / LZMA2 below; fast:
+    // audio residuals (`pix::takes`)
+    if let (true, Some(p)) = (crate::pix::takes(hint), crate::pix::params_for(hint, data.len())) {
+        // fastest: drawn images (screenshots, diagrams: flat areas and repeats) are also coded by LZMA2 at the same
+        // time, and the smaller kept (exp 235: screenshots 78.5 -> 75 %, dev -0.24 points, same total time)
+        // (up to 32 MB: LZMA2 runs on one core)
+        let drawn = p[1] == 0 && brotli.is_some() && data.len() <= 32 << 20 && drawn_image(data, p[6] as usize);
+        let (px, lzm) = std::thread::scope(|sc| {
+            let h = drawn.then(|| sc.spawn(|| crate::progress::quiet(|| lzma_pack(data, 3))));
+            (crate::pix::compress(&p, data), h.map(|h| h.join().unwrap()))
+        });
+        if let Some((lp, lb)) = lzm {
+            if lb.len() < data.len() && px.as_ref().map_or(true, |x| lb.len() < x.len()) {
+                return Stream { method: M_LZMA, params: lp, raw_len: data.len() as u64, crc, payload: lb };
+            }
+        }
+        if let Ok(payload) = px {
+            if payload.len() < data.len() {
+                return Stream { method: M_PIX, params: p, raw_len: data.len() as u64, crc, payload };
+            }
+        }
+        return Stream { method: M_STORED, params: vec![], raw_len: data.len() as u64, crc, payload: data.to_vec() };
+    }
     if let (true, Some(bq)) = (lz_here, brotli) {
         let pp = 4 << 20;
-        // binary and machine-code streams go to LZMA2 instead (executables -4.8 %, binary -1 % against brotli 6), text
-        // stays with brotli
+        // binary and machine-code streams go to LZMA2 instead (executables -4.8 %, binary -1 % against brotli 6)
         let preset = s.lz.and_then(|l| l.lzma_code).filter(|_| lzma_suits(data));
         let one = |d: &[u8]| -> Stream {
-            let (method, params, payload) = if let Some(preset) = preset { let (p, b) = lzma_pack(d, preset); (M_LZMA, p, b) } else { (M_BROT, vec![bq as u8], brotli_pack(d, bq)) };
+            // text goes to PPMd (exp 234: dev -1.0 points, pack +0.5 s, unpack +0.9 s); the rest of what is not
+            // binary to brotli
+            let (method, params, payload) = if let Some(preset) = preset {
+                let (p, b) = lzma_pack(d, preset);
+                (M_LZMA, p, b)
+            } else if hint.is_none() && text_like(d) {
+                let (p, b) = crate::ppm::compress(d, FASTEST_PPM_ORDER);
+                (M_PPM, p, b)
+            } else {
+                (M_BROT, vec![bq as u8], brotli_pack(d, bq))
+            };
             if payload.len() < d.len() {
                 Stream { method, params, raw_len: d.len() as u64, crc: crc32(d), payload }
             } else {
                 Stream { method: M_STORED, params: vec![], raw_len: d.len() as u64, crc: crc32(d), payload: d.to_vec() }
             }
         };
-        // LZMA2 is about 3x slower than brotli 6: its pieces are 1 MB so a binary stream uses every core
-        let pp = if preset.is_some() { 1 << 20 } else { pp };
+        // LZMA2 is slower than brotli 6: its pieces are 2 MB so a binary stream uses every core (exp 233: 1 MB
+        // pieces lost 0.15 points on dev, 4 MB took 0.7 s more for 0.2)
+        let pp = if preset.is_some() { 2 << 20 } else { pp };
         if data.len() <= pp + pp / 2 {
             return one(data);
         }
@@ -1284,10 +1320,29 @@ pub fn lzma_unpack(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<u8>,
     Ok(out)
 }
 
-/// Fastest profile, exp 105: binary data LZMA2 models better than brotli. Up to four 64 KB samples: mostly
-/// non-printable (text, source and tars of them stay with brotli) and order-0 entropy under 7.2 bits (packed data -
-/// JPEG, deflate, FLAC - gains next to nothing from LZMA and is its slow path). Knobs `lzxp` (printable share x1000,
-/// default 850) and `lzxe` (entropy x1000, default 7200).
+/// An image (`bpp` bytes a pixel) where half the pixels or more equal the one before: drawn, not photographed (exp
+/// 235, dev: photos 3-44 %, screenshots 42-97 %).
+fn drawn_image(d: &[u8], bpp: usize) -> bool {
+    let n = d.len() / bpp.max(1);
+    let same = d.chunks_exact(bpp.max(1)).zip(d.chunks_exact(bpp.max(1)).skip(1)).filter(|(a, b)| a == b).count();
+    n > 0 && same * 2 >= n
+}
+
+/// PPMd order of fastest's text pieces (exp 234, dev: order 6 53.28 %, 8 52.98 %, 10 52.83 %, 12 52.76 % but
+/// +0.4 s).
+const FASTEST_PPM_ORDER: u8 = 10;
+
+/// A piece that reads as text: nine in ten of its first 64 KB are printable ASCII, tabs, line ends or the lead bytes
+/// of UTF-8 characters. (Pieces of packed or binary data that pass to PPMd made fastest 40 % slower, exp 234.)
+fn text_like(d: &[u8]) -> bool {
+    let w = &d[..d.len().min(1 << 16)];
+    let n = w.iter().filter(|&&b| (32..127).contains(&b) || b == 9 || b == 10 || b == 13 || b >= 0xC0).count();
+    !w.is_empty() && n * 10 >= w.len() * 9
+}
+
+/// Fastest profile, exp 105: binary data LZMA2 models better than brotli. Up to four 64 KB samples: under 85 %
+/// printable (text, source and tars of them go to PPMd or brotli) and order-0 entropy under 7.2 bits (packed data -
+/// JPEG, deflate, FLAC - gains next to nothing from LZMA and is its slow path; exp 236 tried other limits).
 fn lzma_suits(d: &[u8]) -> bool {
     const W: usize = 65536;
     let starts: Vec<usize> = if d.len() <= W { vec![0] } else { (0..4).map(|i| i * (d.len() - W) / 3).collect() };
@@ -1321,4 +1376,24 @@ fn lzma_beats_fast(d: &[u8], preset: u32) -> bool {
         });
     }
     (l as f64) < f as f64 * 1.0
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn drawn_images_are_told_from_photos() {
+        let flat: Vec<u8> = (0..30000u32).flat_map(|i| { let c = (i / 100) as u8; [c, c, c] }).collect();
+        assert!(super::drawn_image(&flat, 3));
+        let noisy: Vec<u8> = (0..90000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+        assert!(!super::drawn_image(&noisy, 3));
+        assert!(!super::drawn_image(&[], 3));
+    }
+
+    #[test]
+    fn text_is_told_from_binary() {
+        assert!(super::text_like("A line of plain text.\r\n\tAnd another: déjà vu.\n".repeat(100).as_bytes()));
+        let bin: Vec<u8> = (0..70000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+        assert!(!super::text_like(&bin));
+        assert!(!super::text_like(&[]));
+    }
 }

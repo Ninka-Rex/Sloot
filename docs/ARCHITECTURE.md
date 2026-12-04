@@ -22,7 +22,7 @@ flowchart TB
     U1 -. "look inside again" .-> D
     U1 & U2 & U3 --> S3["<b>4. Streams by kind</b><br/>every transform is undone and compared:<br/>not identical = not used"]
     S3 --> P{"<b>5. Profile</b>"}
-    P --> E1["<b>fastest</b><br/>brotli, LZMA2"]
+    P --> E1["<b>fastest</b><br/>PPMd, brotli, LZMA2, samples"]
     P --> E2["<b>fast, normal</b><br/>LZ, PPMd or BWT"]
     P --> E3["<b>medium, high</b><br/>light context mixing"]
     P --> E4["<b>ultra</b><br/>full context mixing"]
@@ -38,7 +38,7 @@ rezip, and the file is identical to the byte.
 
 | Profile | What codes the data |
 |---|---|
-| fastest | brotli for text, LZMA2 for binary data, in pieces on every core. Containers stay wrapped |
+| fastest | PPMd for text, brotli for the rest of what is not binary, LZMA2 for binary data, the sample coder for pixels and audio, in pieces on every core. Containers are unpacked, except LZMA, bzip2 and FLAC (slow to rebuild for little gain), and JPEG / MP3 stay as they are |
 | fast | LZ, PPMd or BWT, chosen per stream from samples. No JPEG or MP3 recompression |
 | normal | the same, with JPEG and MP3 recompression |
 | medium | fast engine (`fast/`), light level; BWT for big text |
@@ -98,10 +98,14 @@ archive= "SLT" 2 | block records | index | index_pos:u64 index_len:u64 crc32:u32
   index. Every change writes a complete new file beside the old one and renames it into place, so an interrupted
   change leaves the old archive, and there is no earlier state inside a file. The cost: a change needs free space
   for a copy of the archive.
+- **One change at a time.** A command that changes an archive holds a lock (a file under the temporary folder, one
+  per archive path; readers are not held up); a second one waits. Before the rename, the archive must still be the
+  one that was read, so a change from elsewhere (another user, another machine) is refused instead of lost.
 - **Delete.** `rm` takes files out of the index; their data stays until `compact`. `rm --purge` removes it at once.
   `compact` and `rm --purge` recompress blocks that are only partly in use, and check them by decoding.
 - **Unpack and test** work in rounds sized by memory: decode the blocks the next files need, write those files,
-  drop blocks nothing else uses. A damaged block stops the run, with earlier files already written.
+  drop blocks nothing else uses. A damaged block costs only the files in it: the rest are written, the damaged
+  ones are named and nothing is written under their names. A file is written whole or not at all.
 - **Metadata.** Times, attributes or mode bits (restored on the same kind of system; never set-user-id or
   set-group-id), a CRC-32 per file, a comment. `--acl` stores and restores NTFS permissions.
 - **Encryption** (`-e`: aes256, chacha, twofish, serpent, camellia, threefish, cascade). Argon2id turns the
@@ -111,7 +115,9 @@ archive= "SLT" 2 | block records | index | index_pos:u64 index_len:u64 crc32:u32
   repeated inside the index and compared. Passwords and keys are wiped from memory after use; copies the system
   keeps of a command line or environment variable are out of reach. 256-bit keys.
 - **Recovery record** (`--rr=<percent>`). Reed-Solomon over shards of the file, with a CRC per shard to find damage.
-  `sloot repair` fixes the file and keeps the old one. Inserted or missing bytes are not handled.
+  `sloot repair` fixes the file and keeps the old one. Bytes inserted or missing before the record (up to 1 MB in
+  all) are handled when the record still ends the file: each shard is found again by its CRC near its place, and
+  only the shards the change falls into are rebuilt. Damage to the record's own header copies is found and rewritten.
 - **Batches.** Large inputs are read and compressed in batches, so memory follows the batch size.
 - **Self-extracting** (`a --sfx`): the program with the archive appended. It cannot be changed afterwards.
 - **Limits.** Changing an archive and building a recovery record read the whole archive into memory. Links are
@@ -134,7 +140,7 @@ parser mistake costs compression, not data.
 | Databases, model files, fonts | `sqlite`, `hdf5`, `gguf`, `type1` |
 
 Whole-file transforms (MediaWiki dump, tar, the word dictionary, .NET tables) run first; the scan of their result
-does the rest. `fastest` only rewrites machine code. A `.sloot` file is never opened up.
+does the rest. `fastest` skips the formats that are slow to rebuild (LZMA, bzip2, FLAC). A `.sloot` file is never opened up.
 
 Typed parts carry a hint so the right model is picked: image rows, x86 or ARM64 code, JPEG coefficients, MP3
 values, audio residuals.
@@ -156,6 +162,19 @@ Minecraft, git and others).
 - **PPMd** predicts the next byte from the last few. Used for text where it beats LZ on samples.
 - **BWT** sorts text so that bytes with the same surroundings sit together, then codes the result with a small
   context-mixing coder. Used for large text.
+
+### Sample coder (`pix.rs`)
+
+`fastest`, and audio in `fast` (its fast engine has no audio contexts; the sample coder is as small there and
+several times quicker, exp 227). Pixels are predicted from their neighbours (the median edge detector of LOCO-I, per channel) and
+audio comes as the residuals of the LMS predictor; the errors are coded bit by bit with small adaptive contexts
+(local gradient, the errors next to it). In colour images the second channel's prediction is corrected by the
+first channel's error, and the third's by the mean of the first two's. Images also have a match model: the last place the previous three pixels
+were seen predicts the next pixel, and where that differs from the neighbour prediction one adaptive bit says
+whether it is right (text and icons in screenshots repeat). Streams are cut into bands of whole rows or samples,
+coded on every core: tens of MB/s a core, against a few for the fast engine, for about the same size on audio and
+some 20 % more on flat images. The unwrapping estimate uses the coder without its match model (exp 225: with it,
+the estimate unwrapped more for almost nothing, at 2 s of 9 on dev).
 
 ### Fast engine (`sloot/src/fast/`)
 

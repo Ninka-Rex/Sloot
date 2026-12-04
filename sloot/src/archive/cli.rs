@@ -237,16 +237,19 @@ fn load(path: &Path) -> Result<Loaded, String> {
         file = file[off..file.len() - 16].to_vec();
         SFX_LOADED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    let rr = recovery::find(&file);
+    let mut rr = recovery::find(&file);
     let mut repaired = false;
-    let end = match &rr {
+    let end = match &mut rr {
         Some(i) => {
             let r = recovery::repair(&mut file, i)?;
+            if r.shift != 0 {
+                eprintln!("sloot: {} before the recovery record; the archive was put back in place from it", shifted(r.shift));
+            }
             if r.bad_data > 0 {
                 eprintln!("sloot: {} damaged shards rebuilt from the recovery record (in memory; `sloot repair` fixes the file)", r.bad_data);
                 repaired = true;
-            } else if r.bad_parity > 0 {
-                eprintln!("sloot: the recovery record itself has {} damaged shards (`sloot repair` rewrites it)", r.bad_parity);
+            } else if r.bad_parity > 0 || r.bad_frame || r.shift != 0 {
+                eprintln!("sloot: the recovery record itself is damaged (`sloot repair` rewrites it)");
                 repaired = true;
             }
             i.plen
@@ -325,16 +328,30 @@ fn create(out: &Path, inputs: &[String], f: &Flags) -> Result<(), String> {
             return Err("--sfx makes a new archive: the output file exists".into());
         }
     }
+    // Asking for encryption and not getting it must not pass quietly: before, `-e` on an unencrypted archive only
+    // warned and `--password` without `-e` was ignored, and the files went in readable by anyone.
     let key = match &old {
         Some(l) => {
+            let enc = super::crypt_params(l.arc())?.is_some();
+            if !enc && (f.encrypt.is_some() || f.password.is_some()) {
+                return Err(format!(
+                    "{} is not encrypted, so the files would be added unencrypted. Encrypt it first (sloot encrypt {}), or leave out {}",
+                    name_of(out),
+                    out.display(),
+                    if f.encrypt.is_some() { "-e" } else { "--password" }
+                ));
+            }
             if f.encrypt.is_some() {
-                let enc = super::crypt_params(l.arc())?.is_some();
-                eprintln!("sloot: -e applies to new archives only; this one {} encrypted", if enc { "stays" } else { "stays NOT" });
+                eprintln!("sloot: -e applies to new archives only; this one stays encrypted as it is");
             }
             key_for(l, f)?
         }
         None => match f.encrypt {
             Some(c) => Some(crypt::Key::derive(&crypt::Params::new(c, f.kdf.unwrap_or(crypt::kdf_preset("normal").unwrap()), f.show_names), &password(f, true)?)?),
+            None if f.password.is_some() || f.show_names || f.kdf.is_some() => {
+                let what = if f.password.is_some() { "--password" } else if f.show_names { "--show-names" } else { "--kdf" };
+                return Err(format!("{what} does not encrypt by itself: add -e to encrypt the new archive"));
+            }
             None => None,
         },
     };
@@ -384,7 +401,7 @@ fn create(out: &Path, inputs: &[String], f: &Flags) -> Result<(), String> {
         let from = old.as_ref().zip(old_ix);
         let r = batched(&part, &list, first, from, &opt, rr).and_then(|st| {
             let n = std::fs::metadata(&part).map_err(|e| format!("{}: {e}", part.display()))?.len() as usize;
-            std::fs::rename(&part, out).map_err(|e| format!("{}: {e} (the archive was not changed)", out.display()))?;
+            swap_in(&part, out)?;
             Ok((st, n))
         });
         if r.is_err() {
@@ -702,7 +719,10 @@ fn extract(inp: &Path, out: &Path, f: &Flags, test: bool) -> Result<(), String> 
         progress::phase("");
         match test {
             true => super::test(l.arc(), &ix, key.as_ref()),
-            false => super::extract(l.arc(), &ix, out, key.as_ref(), f.acl, &f.only, &f.from),
+            false => {
+                super::set_source(inp);
+                super::extract(l.arc(), &ix, out, key.as_ref(), f.acl, &f.only, &f.from)
+            }
         }
     });
     rep.stop();
@@ -890,6 +910,63 @@ fn temp_for(path: &Path) -> Result<(std::fs::File, PathBuf), String> {
 }
 
 /// Write `data` as the new content of `path`: a temp file next to it, flushed, then renamed over it.
+/// The archive this process changes, and its size and time when the lock was taken (None: there was no file).
+static CHANGING: std::sync::Mutex<Option<(PathBuf, Option<(u64, std::time::SystemTime)>)>> = std::sync::Mutex::new(None);
+
+fn stamp(p: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// One sloot at a time changes an archive. Two that added files to the same archive at once both said "added", and
+/// the second one's archive replaced the first's: its files were gone. The lock is a file under the temporary
+/// folder named after the archive's full path (a lock on the archive itself would stop others from reading it); a
+/// second sloot waits for the first. Without a lock (no temporary folder) the check in
+/// `replace_file` still refuses to replace an archive that changed meanwhile.
+fn lock_for_change(path: &Path) -> Option<std::fs::File> {
+    let held = lock_path(path).and_then(|lp| {
+        let f = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(lp).ok()?;
+        match f.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                eprintln!("sloot: another sloot is changing {}: waiting for it to finish", name_of(path));
+                f.lock().ok()?;
+            }
+            Err(_) => return None,
+        }
+        let _ = f.set_modified(std::time::SystemTime::now());
+        Some(f)
+    });
+    *CHANGING.lock().unwrap() = Some((path.to_path_buf(), stamp(path)));
+    held
+}
+
+/// The lock file of an archive (its folder is made): one per full path, without regard to case on Windows.
+fn lock_path(path: &Path) -> Option<PathBuf> {
+    let full = std::fs::canonicalize(path).ok().or_else(|| {
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        Some(std::fs::canonicalize(dir).ok()?.join(path.file_name()?))
+    })?;
+    let key = full.to_string_lossy();
+    let key = if cfg!(windows) { key.to_lowercase() } else { key.into_owned() };
+    let h = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+    let dir = std::env::temp_dir().join("sloot-locks");
+    std::fs::create_dir_all(&dir).ok()?;
+    // one empty file per archive ever changed: those untouched for a day that nobody holds are removed (a lock that
+    // is taken touches its file)
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600);
+    for e in std::fs::read_dir(&dir).ok()?.flatten() {
+        if e.metadata().ok().and_then(|m| m.modified().ok()).is_some_and(|t| t < old) {
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(e.path()) {
+                if f.try_lock().is_ok() {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+    Some(dir.join(format!("{h:016x}.lock")))
+}
+
 fn replace_file(path: &Path, data: &[u8], verify: impl FnOnce(&[u8]) -> Result<(), String>) -> Result<(), String> {
     use std::io::{Read, Write};
     let (file, tmp) = temp_for(path)?;
@@ -922,10 +999,28 @@ fn replace_file(path: &Path, data: &[u8], verify: impl FnOnce(&[u8]) -> Result<(
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("{e} (the archive was not changed)"));
     }
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
+    swap_in(&tmp, path)
+}
+
+/// `tmp` (whole and checked) takes `path`'s place, if the archive is still the one this run read (another program
+/// may have changed it, see `lock_for_change`); after it, this run's own result is the one expected. `tmp` is
+/// deleted on failure.
+fn swap_in(tmp: &Path, path: &Path) -> Result<(), String> {
+    let mut changing = CHANGING.lock().unwrap();
+    if let Some((p, was)) = changing.as_mut().filter(|(p, _)| p == path) {
+        if stamp(p) != *was {
+            let _ = std::fs::remove_file(tmp);
+            return Err(format!("{} was changed by another program while sloot worked on it: nothing was written; run the command again", name_of(path)));
+        }
+    }
+    std::fs::rename(tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(tmp);
         format!("{}: {e} (the archive was not changed)", path.display())
-    })
+    })?;
+    if let Some((_, was)) = changing.as_mut().filter(|(p, _)| p == path) {
+        *was = stamp(path);
+    }
+    Ok(())
 }
 
 /// Parse an `rr` percentage argument (0..100) into tenths of a percent.
@@ -938,10 +1033,17 @@ fn parse_pct(s: &str) -> Result<u32, String> {
 }
 
 /// `sloot rr`: replace the recovery record (the archive bytes stay as they are).
-fn set_rr(inp: &Path, pct: &str) -> Result<(), String> {
+fn set_rr(inp: &Path, pct: &str, f: &Flags) -> Result<(), String> {
     let pct_x10 = parse_pct(pct)?;
     let l = load(inp)?;
     l.writable()?;
+    // An encrypted archive: adding a record needs no password (it cannot change what the owner gets back), but
+    // removing one weakens the archive and needs it, and a password that is given must be the right one (the app
+    // reopens the archive with it afterwards)
+    let given = f.password.is_some() || std::env::var("SLOOT_PASSWORD").is_ok_and(|p| !p.is_empty());
+    if super::crypt_params(l.arc())?.is_some() && (pct_x10 == 0 || given) {
+        l.index(key_for(&l, f)?.as_ref())?;
+    }
     let mut full = l.file[..l.end].to_vec();
     if pct_x10 > 0 {
         let r = recovery::build(&full, pct_x10);
@@ -954,9 +1056,9 @@ fn set_rr(inp: &Path, pct: &str) -> Result<(), String> {
         }
         match recovery::find(b) {
             Some(i) => {
-                let mut c = b.to_vec();
-                let r = recovery::repair(&mut c, &i)?;
-                if pct_x10 == 0 || r.bad_data + r.bad_parity > 0 || i.plen != end {
+                let (mut c, mut i) = (b.to_vec(), i);
+                let r = recovery::repair(&mut c, &mut i)?;
+                if pct_x10 == 0 || r.bad_data + r.bad_parity > 0 || r.bad_frame || r.shift != 0 || i.plen != end {
                     return Err("the new recovery record does not check out".into());
                 }
             }
@@ -1048,9 +1150,9 @@ fn repair(inp: &Path) -> Result<(), String> {
     if sfx_body(&file).is_some() {
         return Err("self-extracting archives are repaired in memory when unpacked; `repair` works on .sloot files".into());
     }
-    let i = recovery::find(&file).ok_or("no recovery record found (or it is damaged beyond use)")?;
-    let r = recovery::repair(&mut file, &i)?;
-    if r.bad_data == 0 && r.bad_parity == 0 && file.len() == i.plen + i.len() {
+    let mut i = recovery::find(&file).ok_or("no recovery record found (or it is damaged beyond use)")?;
+    let r = recovery::repair(&mut file, &mut i)?;
+    if r.bad_data == 0 && r.bad_parity == 0 && !r.bad_frame && r.shift == 0 {
         eprintln!("no damage found");
         return Ok(());
     }
@@ -1065,8 +1167,19 @@ fn repair(inp: &Path) -> Result<(), String> {
         .ok_or("too many .sloot-bak files next to the archive")?;
     std::fs::copy(inp, &bak).map_err(|e| format!("{}: {e}", bak.display()))?;
     replace_file(inp, &file, |_| Ok(()))?;
-    eprintln!("repaired: {} damaged data shards rebuilt, {} damaged parity shards rewritten (old file kept as {})", r.bad_data, r.bad_parity, bak.display());
+    let moved = match r.shift {
+        0 => String::new(),
+        d => format!("{} found and the rest moved back into place, ", shifted(d)),
+    };
+    let frame = if r.bad_frame && r.bad_parity == 0 { ", the record's own header and end rewritten" } else { "" };
+    eprintln!("repaired: {moved}{} damaged data shards rebuilt, {} damaged parity shards rewritten{frame} (old file kept as {})", r.bad_data, r.bad_parity, bak.display());
     Ok(())
+}
+
+/// "3 extra bytes", "1 missing byte": bytes inserted (+) or deleted (-) before a recovery record.
+fn shifted(d: i64) -> String {
+    let n = d.unsigned_abs();
+    format!("{n} {} byte{}", if d > 0 { "extra" } else { "missing" }, if n == 1 { "" } else { "s" })
 }
 
 /// Run an archive command (`args[0]` is the command). None: not an archive command.
@@ -1153,6 +1266,8 @@ pub fn run(args: &[String]) -> Option<Result<(), String>> {
         }
     }
     let p = |i: usize| Path::new(&r[i]);
+    // (held until the command is done)
+    let _lock = if matches!(cmd, "a" | "rm" | "compact" | "comment" | "repair" | "rr" | "encrypt" | "decrypt") && !r.is_empty() { lock_for_change(p(0)) } else { None };
     let res = match (cmd, r.len()) {
         ("a", n) if n >= 2 => create(p(0), &r[1..], &f),
         ("x", 1 | 2) => extract(p(0), Path::new(r.get(1).map(|s| s.as_str()).unwrap_or(".")), &f, false),
@@ -1165,7 +1280,7 @@ pub fn run(args: &[String]) -> Option<Result<(), String>> {
         // the text from --comment-file=<file> (long comments do not fit a command line)
         ("comment", 1) if f.comment.is_some() => comment(p(0), &f.comment.clone().unwrap_or_default(), &f),
         ("repair", 1) => repair(p(0)),
-        ("rr", 2) => set_rr(p(0), &r[1]),
+        ("rr", 2) => set_rr(p(0), &r[1], &f),
         ("encrypt", 1) => recrypt(p(0), &f, true),
         ("decrypt", 1) => recrypt(p(0), &f, false),
         _ => Err(format!("wrong arguments for `{cmd}`; see `sloot` for usage")),
@@ -1176,6 +1291,61 @@ pub fn run(args: &[String]) -> Option<Result<(), String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests that set `CHANGING` (one process-wide value) run one at a time.
+    static CHANGING_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A new self-extracting archive written in batches gets its program (before, the batched write did not update
+    /// what `replace_file` expects, and it refused: "changed by another program", leaving a plain archive).
+    #[test]
+    fn batched_sfx() {
+        let _one = CHANGING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("sloot-sfx-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        for n in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.join("in").join(n), n.repeat(1000)).unwrap();
+        }
+        let out = dir.join("s.exe");
+        TEST_BATCH.with(|b| b.set(1));
+        let held = lock_for_change(&out);
+        let f = Flags { sfx: true, ..Flags::default() };
+        let r = create(&out, &[dir.join("in").to_string_lossy().into_owned()], &f);
+        TEST_BATCH.with(|b| b.set(0));
+        drop(held);
+        *CHANGING.lock().unwrap() = None;
+        r.unwrap();
+        let b = std::fs::read(&out).unwrap();
+        assert_eq!(&b[b.len() - 8..], SFX_TAG);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_change_at_a_time() {
+        let _one = CHANGING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("sloot-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let arc = dir.join("x.sloot");
+        std::fs::write(&arc, b"old").unwrap();
+        let held = lock_for_change(&arc).expect("a lock");
+        // another sloot (another handle) cannot take it, under any spelling of the path
+        let other = std::fs::OpenOptions::new().write(true).open(lock_path(&dir.join(".").join("x.sloot")).unwrap()).unwrap();
+        assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        if cfg!(windows) {
+            assert_eq!(lock_path(&dir.join("X.SLOOT")), lock_path(&arc));
+        }
+        // an archive that changed after the lock was taken is not replaced
+        std::fs::write(&arc, b"changed by someone else").unwrap();
+        let e = replace_file(&arc, b"new", |_| Ok(())).unwrap_err();
+        assert!(e.contains("changed by another program"), "{e}");
+        assert_eq!(std::fs::read(&arc).unwrap(), b"changed by someone else");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "a temporary file was left");
+        drop(held);
+        assert!(other.try_lock().is_ok());
+        *CHANGING.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn every_coder_is_named_once() {

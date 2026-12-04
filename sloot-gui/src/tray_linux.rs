@@ -29,7 +29,8 @@ fn hidden() -> MutexGuard<'static, Option<(Handle<Item>, Vec<Window>)>> {
     HIDDEN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-struct Item;
+/// The tray item; its text is the tooltip (the jobs' progress, see `tip_updates`).
+struct Item(String);
 
 impl ksni::Tray for Item {
     fn id(&self) -> String {
@@ -53,7 +54,7 @@ impl ksni::Tray for Item {
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
-        ksni::ToolTip { title: "sloot-gui".into(), description: "Click to show. Jobs keep running.".into(), ..Default::default() }
+        ksni::ToolTip { title: "sloot-gui".into(), description: self.0.clone(), ..Default::default() }
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
@@ -158,7 +159,7 @@ pub fn hide() -> bool {
     let root = c.setup().roots[screen].root;
     let Some(windows) = own_windows(&c, root).filter(|w| !w.is_empty()) else { return false };
     // the icon first: if there is no tray to take it, the windows stay
-    let Ok(handle) = Item.spawn() else { return false };
+    let Ok(handle) = Item(crate::cli::tray_tip()).spawn() else { return false };
     if withdraw(&c, root, &windows).is_none() {
         let _ = handle.shutdown();
         return false;
@@ -166,7 +167,32 @@ pub fn hide() -> bool {
     if let Some((old, _)) = hidden().replace((handle, windows)) {
         let _ = old.shutdown();
     }
+    tip_updates();
     true
+}
+
+/// While hidden, the item's tooltip follows the jobs' progress (every two seconds, from a thread of its own: hidden
+/// windows get no frames).
+fn tip_updates() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let tip = crate::cli::tray_tip();
+            // (the handle is cloned out: `update` waits for the tray's thread, which may want this lock)
+            let Some(h) = hidden().as_ref().map(|h| h.0.clone()) else { break };
+            h.update(|i: &mut Item| {
+                if i.0 != tip {
+                    i.0 = tip.clone();
+                }
+            });
+        }
+        RUNNING.store(false, Ordering::SeqCst);
+    });
 }
 
 /// Bring back the windows `hide` took away and remove the tray icon.

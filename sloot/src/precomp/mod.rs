@@ -172,8 +172,58 @@ pub fn rebuild_all(items: &[(&[u8], &[u8])]) -> Vec<Result<Vec<u8>, ()>> {
     out.into_inner().unwrap()
 }
 
+/// Rebuilds already done while packing (exp 228): the hash of a segment's plain and recon bytes -> the hash and length
+/// of what they rebuilt. A stream is rebuilt when it is found (to accept it) and again in the whole-file check after
+/// unwrapping; the check looks its streams up here and compares the remembered hash with the file's own bytes at that
+/// spot (`implode_check`), and rebuilds only where that fails. Rebuilding is a fixed function of plain and recon, so
+/// this is the same check without doing the work twice (about 1 s of 9 for fastest on dev). Off while unpacking.
+static REBUILT: std::sync::Mutex<Option<std::collections::HashMap<[u8; 32], ([u8; 16], usize)>>> = std::sync::Mutex::new(None);
+
+/// Remember rebuilds from now on (packing).
+pub fn remember_rebuilds() {
+    REBUILT.lock().unwrap().get_or_insert_with(Default::default);
+}
+
+fn rebuilt_key(plain: &[u8], recon: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update((plain.len() as u64).to_le_bytes());
+    h.update(plain);
+    h.update(recon);
+    h.finalize().into()
+}
+
+/// SHA-256 cut to 128 bits: data cannot be built to match a different rebuild.
+pub fn rebuilt_hash(d: &[u8]) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(d)[..16].try_into().unwrap()
+}
+
+/// What `plain` and `recon` rebuilt before (its hash and length), if they were rebuilt while packing.
+pub fn rebuilt_before(plain: &[u8], recon: &[u8]) -> Option<([u8; 16], usize)> {
+    if REBUILT.lock().unwrap().is_none() {
+        return None;
+    }
+    let k = rebuilt_key(plain, recon);
+    REBUILT.lock().unwrap().as_ref().and_then(|m| m.get(&k).copied())
+}
+
 /// Rebuild the original bytes of one segment.
 pub fn rebuild(plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
+    let out = rebuild_once(plain, recon)?;
+    if REBUILT.lock().unwrap().is_some() {
+        let (k, h) = (rebuilt_key(plain, recon), rebuilt_hash(&out));
+        if let Some(m) = REBUILT.lock().unwrap().as_mut() {
+            if m.len() >= 1 << 20 {
+                m.clear(); // (a bound on memory: only a lookup is lost)
+            }
+            m.insert(k, (h, out.len()));
+        }
+    }
+    Ok(out)
+}
+
+fn rebuild_once(plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
     let kind = *recon.first().ok_or(())?;
     match kind {
         // outlined-text content stream: coordinates back to absolute, then the wrapped segment's own rebuild
@@ -355,9 +405,17 @@ fn memo_clear() {
 fn worth_expanding_est(raw: &[u8], plain: &[u8], recon: &[u8], hint: Option<(u32, u8)>) -> bool {
     use crate::model::Params;
     let fast = crate::knobs::cfg().fast;
-    // (the LZ profiles can look at more: their estimate runs at tens of MB/s)
+    // (the LZ profiles can look at more: their estimate runs at tens of MB/s. Pixels for the sample coder are judged
+    // on 1 MB, not 256 KB (exp 231): the top rows of a screenshot (a title bar) said a 16 MB image was not worth
+    // unpacking, and fastest left PNGs as they were that fast codes to a third; dev 54.99 -> 54.88 %, same time.
+    // Pixels for the fast engine (fast, normal) stay at 256 KB: 1 MB was -0.09 points for 6 % more time.)
     let lz = crate::knobs::cfg().lz.map_or(0, |l| l.level);
-    let cap: usize = if fast > 0 { 256 << 10 } else if lz > 0 && hint.is_none() { 16 << 20 } else if lz > 0 { 256 << 10 } else { 1 << 20 };
+    let cap: usize = match () {
+        _ if fast > 0 => 256 << 10,
+        _ if lz > 0 && hint.is_none() => 16 << 20,
+        _ if lz > 0 && !crate::pix::takes(hint) => 256 << 10,
+        _ => 1 << 20,
+    };
     let f = (cap as f64 / plain.len().max(1) as f64).min(1.0);
     let unit = hint.map(|(s, _)| s.max(1) as usize).unwrap_or(1);
     let pl = ((plain.len() as f64 * f) as usize / unit * unit).max(unit.min(plain.len()));
@@ -368,6 +426,12 @@ fn worth_expanding_est(raw: &[u8], plain: &[u8], recon: &[u8], hint: Option<(u32
     let c_est = |d: &[u8], img: Option<(u32, u8)>| -> f64 {
         if d.is_empty() {
             return 0.0;
+        }
+        // what goes to the sample coder (tens of MB/s) is estimated by it too
+        if let Some(p) = crate::pix::params_for(img, d.len()).filter(|_| crate::pix::takes(img)) {
+            if let Ok(v) = crate::pix::compress(&crate::pix::for_estimate(p), d) {
+                return v.len() as f64 * 8.0;
+            }
         }
         if fast > 0 || lz > 0 {
             // speed / LZ profiles: estimated by the engine that will code it (pixels go to the fast engine in both)
@@ -441,15 +505,6 @@ pub fn find_r(data: &[u8], report: bool) -> Vec<Seg> {
         }
         v
     };
-    // fastest profiles (knob xlite): machine code only - nothing is inflated, no whole-file transform is tried
-    let lite = crate::knobs::cfg().lz.is_some_and(|l| l.code_only);
-    if lite {
-        let mut code = pe_code_ranges(data);
-        if code.is_empty() {
-            code = crate::precomp::raster::elf_code_ranges(data);
-        }
-        return whole(if code.is_empty() { Vec::new() } else { scan_all(data, &code, false) });
-    }
     // transforms of the whole file; the nested scan of the plain does the rest: MediaWiki dump (kind 22), tar
     // archive (36), class-coded word dictionary (19, large texts; knob dictionary), .NET metadata tables (18, in place)
     type Whole = fn(&[u8]) -> Option<(Vec<u8>, Vec<u8>)>;
@@ -552,7 +607,6 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
     let mut i = start;
     let mut code: Vec<(usize, usize, u32, u8)> = ranges.iter().rev().copied().filter(|r| r.0 >= start).collect();
     let mut told = start;
-    let lite = crate::knobs::cfg().lz.is_some_and(|l| l.code_only);
     let (want_jpeg, want_mp3) = (crate::knobs::cfg().jpeg, crate::knobs::cfg().mp3);
     let mut pending_lzma: Vec<crate::precomp::sevenz::LzmaSeg> = Vec::new();
     while i + 8 <= n && (i < stop || !pending_lzma.is_empty()) {
@@ -621,14 +675,10 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
                 }
             }
         }
-        if lite {
-            // straight to the next code range
-            i = code.last().map(|r| r.0).unwrap_or(n).max(i + 1);
-            continue;
-        }
         let w = &data[i..];
+        let slow = crate::knobs::cfg().slow_formats;
         // Standalone .lzma at offset 0 (kind 40)
-        if i == 0 {
+        if i == 0 && slow {
             if let Some(seg) = crate::precomp::sevenz::scan_lzma_whole(data) {
                 if let Some((plain, recon)) = crate::precomp::relzma::describe(&data[seg.off..seg.off + seg.clen], seg.spec) {
                     LAST.with(|l| l.set((1, 1, 0, 0)));
@@ -640,7 +690,7 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
             }
         }
         // 7z archive or .xz stream (kind 40): queue each inner LZMA1/LZMA2 payload so container framing stays in main
-        if (w[0] == 0x37 && w[1] == 0x7a && w[2] == 0xbc && w[3] == 0xaf && w[4] == 0x27 && w[5] == 0x1c) || (w[0] == 0xfd && w[1] == 0x37 && w[2] == 0x7a && w[3] == 0x58 && w[4] == 0x5a && w[5] == 0x00) {
+        if slow && ((w[0] == 0x37 && w[1] == 0x7a && w[2] == 0xbc && w[3] == 0xaf && w[4] == 0x27 && w[5] == 0x1c) || (w[0] == 0xfd && w[1] == 0x37 && w[2] == 0x7a && w[3] == 0x58 && w[4] == 0x5a && w[5] == 0x00)) {
             let found = if w[0] == 0x37 { crate::precomp::sevenz::scan_7z(w) } else { crate::precomp::sevenz::scan_xz(w) };
             if let Some((_, segs)) = found {
                 for seg in segs {
@@ -657,7 +707,7 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
             }
         }
         // bzip2 stream from the reference encoder (kind 29): the analysis re-encodes and compares
-        if w[0] == b'B' && w[1] == b'Z' && w[2] == b'h' {
+        if slow && w[0] == b'B' && w[1] == b'Z' && w[2] == b'h' {
             if let Some((used, plain, recon)) = crate::precomp::bz2::analyse(w) {
                 out.push(Seg { pos: i, clen: used, plain, recon, hint: None });
                 i += used;
@@ -829,7 +879,7 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
                 continue;
             }
         }
-        if i == 0 && w.starts_with(b"fLaC") {
+        if i == 0 && w.starts_with(b"fLaC") && crate::knobs::cfg().slow_formats {
             if let Some(e) = crate::precomp::flac::try_flac(data, i, out) {
                 i = e;
                 continue;

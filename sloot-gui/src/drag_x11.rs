@@ -29,6 +29,7 @@ struct Atoms {
     selection: u32,
     copy: u32,
     uri_list: u32,
+    pid: u32,
 }
 
 fn atoms(c: &impl Connection) -> Result<Atoms, String> {
@@ -45,6 +46,7 @@ fn atoms(c: &impl Connection) -> Result<Atoms, String> {
         selection: get("XdndSelection")?,
         copy: get("XdndActionCopy")?,
         uri_list: get("text/uri-list")?,
+        pid: get("_NET_WM_PID")?,
     })
 }
 
@@ -67,6 +69,10 @@ fn aware(c: &impl Connection, a: &Atoms, w: Window) -> Option<Target> {
     let proxy = prop_u32(c, w, a.proxy, AtomEnum::WINDOW).filter(|&p| prop_u32(c, p, a.proxy, AtomEnum::WINDOW) == Some(p));
     let probe = proxy.unwrap_or(w);
     let v = prop_u32(c, probe, a.aware, AtomEnum::ATOM)?;
+    // this app's own window takes nothing it drags out
+    if prop_u32(c, w, a.pid, AtomEnum::CARDINAL) == Some(std::process::id()) {
+        return None;
+    }
     (v >= 3).then_some(Target { window: w, send_to: probe, version: v.min(VERSION) })
 }
 
@@ -97,7 +103,7 @@ fn send(c: &impl Connection, to: &Target, ty: u32, data: [u32; 5]) -> Result<(),
     c.flush().map_err(|e| e.to_string())
 }
 
-pub fn drag_files(files: &[PathBuf]) -> Result<Outcome, String> {
+pub fn drag_files(files: &[PathBuf], prepare: super::Prepare) -> Result<Outcome, String> {
     let (c, screen) = x11rb::connect(None).map_err(|e| format!("no X11 display for the drag ({e}); use Extract"))?;
     let root = c.setup().roots[screen].root;
     let a = atoms(&c)?;
@@ -175,6 +181,11 @@ pub fn drag_files(files: &[PathBuf]) -> Result<Outcome, String> {
             // button up: drop if the target took the offer (a target that has not answered yet gets a moment)
             match target {
                 Some(t) if accepted => {
+                    // the files are made now, before the target is told to take them
+                    if let Err(e) = prepare(&mut |_| true) {
+                        send(&c, &t, a.leave, [src, 0, 0, 0, 0])?;
+                        break Err(e);
+                    }
                     send(&c, &t, a.drop, [src, 0, x11rb::CURRENT_TIME, 0, 0])?;
                     dropped_at = Some(Instant::now());
                     continue;

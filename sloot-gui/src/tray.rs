@@ -148,6 +148,7 @@ fn to_tray() -> bool {
             let _ = ShowWindow(hwnd(h), SW_HIDE);
         }
         *hidden = list;
+        tip_updates();
         if !NOTIFIED.swap(true, Ordering::Relaxed) {
             let mut d = icon_data();
             d.uFlags = NIF_INFO;
@@ -160,6 +161,31 @@ fn to_tray() -> bool {
     true
 }
 
+/// While the icon is there, its tooltip shows the jobs' progress, refreshed every two seconds (from a thread of its
+/// own: hidden windows get no frames). The tray copies the text, so this needs no other thread's help.
+fn tip_updates() {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let mut last = String::new();
+        while !HIDDEN.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            let tip = crate::cli::tray_tip();
+            if tip != last {
+                let mut d = icon_data();
+                d.uFlags = NIF_TIP;
+                put(&mut d.szTip, &tip);
+                // SAFETY: modifies our own icon; the call copies the data
+                let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
+                last = tip;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        RUNNING.store(false, Ordering::SeqCst);
+    });
+}
+
 /// Copy `s` into a fixed UTF-16 field, cut to fit with the closing 0.
 fn put(dst: &mut [u16], s: &str) {
     let n = dst.len() - 1;
@@ -170,7 +196,7 @@ fn put(dst: &mut [u16], s: &str) {
 
 fn icon_data() -> NOTIFYICONDATAW {
     let mut d = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd(OWNER.load(Ordering::Relaxed)), uID: 1, ..Default::default() };
-    put(&mut d.szTip, "sloot-gui (click to show)");
+    put(&mut d.szTip, &crate::cli::tray_tip());
     d
 }
 

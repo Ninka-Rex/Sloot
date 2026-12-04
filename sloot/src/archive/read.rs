@@ -239,14 +239,20 @@ fn batch_budget() -> u64 {
 
 /// Files are rebuilt in rounds: the blocks the next files need are decoded, those files are written, and a block is
 /// dropped once no later file uses it. So memory follows `budget` (plus what duplicates keep alive), not the size of
-/// the archive. A damaged block stops the run there, with the files before it already written.
+/// the archive. A damaged block costs only the files that need it: the others are still written, and the run ends
+/// with an error that names the files that could not be rebuilt.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn unpack(b: &[u8], ix: &Index, out: Option<&Path>, key: Option<&Key>, acl: bool, only: &[String], from: &str, budget: u64) -> Result<(usize, usize, u64), String> {
     let from = from.trim_matches('/');
     // the entries asked for (`only`), and the ones that must be rebuilt for them (sources of computed files)
     let sel: Vec<&str> = only.iter().map(|o| o.trim_end_matches('/')).filter(|o| !o.is_empty()).collect();
-    let wanted: Vec<bool> = ix.entries.iter().map(|e| sel.is_empty() || sel.iter().any(|o| e.path == *o || e.path.strip_prefix(o).is_some_and(|r| r.starts_with('/')))).collect();
-    if let Some(o) = sel.iter().find(|o| !ix.entries.iter().any(|e| e.path == **o || e.path.strip_prefix(**o).is_some_and(|r| r.starts_with('/')))) {
+    // (paths compared as `rm` compares them: without case on Windows)
+    let keys: Vec<String> = sel.iter().map(|o| super::name_key(o)).collect();
+    let ekeys: Vec<String> = if keys.is_empty() { Vec::new() } else { ix.entries.iter().map(|e| super::name_key(&e.path)).collect() };
+    let under = |p: &str, o: &str| p == o || p.strip_prefix(o).is_some_and(|r| r.starts_with('/'));
+    let wanted: Vec<bool> = (0..ix.entries.len()).map(|k| keys.is_empty() || keys.iter().any(|o| under(&ekeys[k], o))).collect();
+    if let Some(k) = keys.iter().position(|o| !ekeys.iter().any(|p| under(p, o))) {
+        let o = sel[k];
         return Err(format!("{o}: not in the archive"));
     }
     let mut need = wanted.clone();
@@ -314,14 +320,39 @@ pub(super) fn unpack(b: &[u8], ix: &Index, out: Option<&Path>, key: Option<&Key>
     let mut dest: Vec<Option<PathBuf>> = vec![None; ix.entries.len()];
     let mut dirs = Vec::new();
     if let Some(out) = out {
-        std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+        if out.is_file() {
+            return Err(format!("{}: this is a file; give a folder to unpack into", super::shown(out)));
+        }
+        std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", super::shown(out)))?;
     }
+    // Windows drops trailing dots and spaces from a folder's name ("dest. " is made as "dest"), but the files would
+    // still be aimed at the name as given: they go into the folder that was made
+    let made;
+    let out = match out.map(|o| (o, std::fs::canonicalize(o))) {
+        Some((o, Ok(c))) if c.file_name() != o.file_name() && o.file_name().is_some() => {
+            made = c;
+            Some(made.as_path())
+        }
+        _ => out,
+    };
+    // what could not be written: named at the end; the rest is still written
+    let mut unwritten: Vec<String> = Vec::new();
     for (&k, rel) in picked.iter().zip(&on_disk) {
         let e = &ix.entries[k];
         let p = rel.split('/').fold(out.unwrap_or(Path::new(".")).to_path_buf(), |p, c| p.join(c));
         if e.dir {
             if out.is_some() {
-                std::fs::create_dir_all(&p).map_err(|er| format!("{}: {er}", p.display()))?;
+                // a folder that cannot be made (a file of that name is in the way) is named and left out, with the
+                // files in it; it used to stop the run before any file was written
+                if let Err(er) = std::fs::create_dir_all(&p) {
+                    let (msg, stop) = write_error(&p, er);
+                    if stop {
+                        return Err(msg);
+                    }
+                    eprintln!("sloot: {msg}");
+                    unwritten.push(format!("{}/", e.path));
+                    continue;
+                }
                 dirs.push((p, e));
             }
             nd += 1;
@@ -329,13 +360,19 @@ pub(super) fn unpack(b: &[u8], ix: &Index, out: Option<&Path>, key: Option<&Key>
             dest[k] = Some(p);
         }
     }
-    let mut write = |k: usize, d: &[u8]| -> Result<(), String> {
+    // a file that cannot be written (open in another program, not allowed) is named and left out; a full disk stops
+    // the run (true), the next files would fail the same way
+    let mut write = |k: usize, d: &[u8]| -> Result<(), (String, bool)> {
         let (e, Some(p)) = (&ix.entries[k], &dest[k]) else { return Ok(()) }; // a source that was not asked for
+        let fail = write_error;
         if out.is_some() {
             if let Some(parent) = p.parent() {
-                std::fs::create_dir_all(parent).map_err(|er| format!("{}: {er}", parent.display()))?;
+                std::fs::create_dir_all(parent).map_err(|er| fail(parent, er))?;
             }
-            write_over(p, d).map_err(|er| format!("{}: {er}", p.display()))?;
+            if is_source(p) {
+                return Err((format!("{}: this is the archive being unpacked, so it was not written over", super::shown(p)), false));
+            }
+            write_over(p, d).map_err(|er| fail(p, er))?;
             sysmeta::set_times(p, e.mtime_ms, e.ctime_ms, false);
             finish_meta(ix, p, e, acl);
         }
@@ -377,6 +414,9 @@ pub(super) fn unpack(b: &[u8], ix: &Index, out: Option<&Path>, key: Option<&Key>
         Ok(d)
     };
     let mut held: Vec<Option<Vec<u8>>> = (0..ix.blocks.len()).map(|_| None).collect();
+    // blocks that failed to decode (their error), and the files lost with them
+    let mut broken: Vec<Option<String>> = vec![None; ix.blocks.len()];
+    let mut lost: Vec<String> = Vec::new();
     let mut queued = vec![false; ix.blocks.len()];
     let mut at = 0;
     while at < order.len() {
@@ -396,13 +436,22 @@ pub(super) fn unpack(b: &[u8], ix: &Index, out: Option<&Path>, key: Option<&Key>
         }
         let lens: Vec<u64> = new.iter().map(|&k| ix.blocks[k].raw).collect();
         for (&k, d) in new.iter().zip(par_blocks(ix.light, &lens, &|| {}, |i| decode(new[i]))) {
-            held[k] = Some(d?);
+            match d {
+                Ok(d) => held[k] = Some(d),
+                Err(e) => {
+                    eprintln!("sloot: {e}");
+                    broken[k] = Some(e);
+                }
+            }
         }
         let batch = &order[at..end];
         // rebuilt in parallel (re-deflating zip / PNG members is the slow part); one worker per physical core
         // whatever the engine (exp 180: an ultra archive's main-model block count, 3, was used here)
         let files: Vec<Result<Cow<[u8]>, String>> = par_map(batch.len(), jobs_for(true), |i| {
             let e = &ix.entries[batch[i]];
+            if e.extents.iter().any(|x| broken[x.0 as usize].is_some()) {
+                return Err(format!("{}: its data is in a damaged block", e.path));
+            }
             let slice = |&(blk, off, len): &(u64, u64, u64)| match &held[blk as usize] {
                 Some(d) => &d[off as usize..(off + len) as usize],
                 None => unreachable!("a file's blocks are held while it is rebuilt"),
@@ -423,15 +472,45 @@ pub(super) fn unpack(b: &[u8], ix: &Index, out: Option<&Path>, key: Option<&Key>
             Ok(d)
         });
         for (&k, d) in batch.iter().zip(files) {
-            let d = d?;
-            write(k, &d)?;
+            let d = match d {
+                Ok(d) => d,
+                // the file is left out (nothing is written under its name); the rest go on
+                Err(e) => {
+                    if !e.ends_with("in a damaged block") {
+                        eprintln!("sloot: {e}");
+                    }
+                    lost.push(ix.entries[k].path.clone());
+                    if let Some(members) = derived.get(&k) {
+                        lost.extend(members.iter().map(|&(m, _)| ix.entries[m].path.clone()));
+                    }
+                    continue;
+                }
+            };
+            match write(k, &d) {
+                Ok(()) => {}
+                Err((er, true)) => return Err(er),
+                Err((er, false)) => {
+                    eprintln!("sloot: {er}");
+                    unwritten.push(ix.entries[k].path.clone());
+                }
+            }
             let Some(members) = derived.get(&k) else { continue };
             let pk = crate::derive::git::index_pack(&d);
             for &(m, kind) in members {
                 let e = &ix.entries[m];
                 match pk.as_ref().and_then(|pk| crate::derive::git::build(kind, pk)) {
-                    Some(v) if v.len() as u64 == e.size && crc32(&v) == e.crc => write(m, &v)?,
-                    _ => return Err(format!("{}: rebuild from {} failed", e.path, ix.entries[k].path)),
+                    Some(v) if v.len() as u64 == e.size && crc32(&v) == e.crc => match write(m, &v) {
+                        Ok(()) => {}
+                        Err((er, true)) => return Err(er),
+                        Err((er, false)) => {
+                            eprintln!("sloot: {er}");
+                            unwritten.push(e.path.clone());
+                        }
+                    },
+                    _ => {
+                        eprintln!("sloot: {}: rebuild from {} failed", e.path, ix.entries[k].path);
+                        lost.push(e.path.clone());
+                    }
                 }
             }
         }
@@ -450,18 +529,106 @@ pub(super) fn unpack(b: &[u8], ix: &Index, out: Option<&Path>, key: Option<&Key>
         sysmeta::set_times(p, e.mtime_ms, e.ctime_ms, true);
         finish_meta(ix, p, e, acl);
     }
+    if !lost.is_empty() || !unwritten.is_empty() {
+        return Err(lost_message(&lost, &unwritten, nf, out.is_some()));
+    }
     Ok((nf, nd, bytes))
 }
 
-/// Write a file, over a read-only or hidden one too.
-fn write_over(p: &Path, d: &[u8]) -> std::io::Result<()> {
-    std::fs::write(p, d).or_else(|e| {
-        if e.kind() == std::io::ErrorKind::PermissionDenied && p.is_file() && sysmeta::make_writable(p) {
-            std::fs::write(p, d)
-        } else {
-            Err(e)
+/// The archive being unpacked (`set_source`): a file in it with the archive's own name, unpacked next to it, used to
+/// replace the archive without a word (it is read whole first), and with it every file a damaged block or a later
+/// error had left out.
+static SOURCE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Remember the archive `x` reads, so that no file is written over it.
+pub fn set_source(p: &Path) {
+    *SOURCE.lock().unwrap() = std::fs::canonicalize(p).ok();
+}
+
+/// Is `p` the archive being unpacked? (Only a file of the same name is looked up on disk.)
+fn is_source(p: &Path) -> bool {
+    let g = SOURCE.lock().unwrap();
+    let Some(src) = g.as_ref() else { return false };
+    let same_name = match (p.file_name(), src.file_name()) {
+        (Some(a), Some(b)) => a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase(),
+        _ => false,
+    };
+    same_name && std::fs::canonicalize(p).is_ok_and(|c| &c == src)
+}
+
+/// The message for a file or folder that could not be written at `at`, and whether the run must stop (a full disk or
+/// quota: the next ones would fail the same way).
+fn write_error(at: &Path, er: std::io::Error) -> (String, bool) {
+    // what is in the way says more than the system's words ("Access is denied", "file already exists")
+    let hint = match std::fs::metadata(at) {
+        Ok(m) if m.is_dir() && er.kind() != std::io::ErrorKind::AlreadyExists => " (a folder of that name is in the way)",
+        Ok(m) if m.is_file() && er.kind() == std::io::ErrorKind::AlreadyExists => " (a file of that name is in the way)",
+        // (Windows: a file open in another program cannot be replaced, and says only "Access is denied")
+        _ if cfg!(windows) && er.kind() == std::io::ErrorKind::PermissionDenied => " (is it open in another program?)",
+        _ => "",
+    };
+    (format!("{}: {er}{hint}", super::shown(at)), matches!(er.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded))
+}
+
+/// The error after a run that left files out: those lost to damaged data, those that could not be written, and how
+/// many were fine.
+fn lost_message(lost: &[String], unwritten: &[String], good: usize, wrote: bool) -> String {
+    let n = |k: usize| if k == 1 { "1 file".to_string() } else { format!("{k} files") };
+    let names = |v: &[String]| {
+        let mut t = v.iter().take(5).map(String::as_str).collect::<Vec<_>>().join(", ");
+        if v.len() > 5 {
+            t += &format!(" and {} more", v.len() - 5);
         }
-    })
+        t
+    };
+    let mut parts = Vec::new();
+    if !lost.is_empty() {
+        parts.push(format!("{} could not be rebuilt from damaged data ({})", n(lost.len()), names(lost)));
+    }
+    if !unwritten.is_empty() {
+        // (a folder that could not be made is named with a trailing `/`)
+        let folders = unwritten.iter().filter(|u| u.ends_with('/')).count();
+        let files = unwritten.len() - folders;
+        let what = match (folders, files) {
+            (0, f) => n(f),
+            (d, 0) => if d == 1 { "1 folder".to_string() } else { format!("{d} folders") },
+            (d, f) => format!("{} and {}", if d == 1 { "1 folder".to_string() } else { format!("{d} folders") }, n(f)),
+        };
+        parts.push(format!("{what} could not be written ({})", names(unwritten)));
+    }
+    let fine = if wrote { format!("{} {} unpacked", n(good), if good == 1 { "was" } else { "were" }) } else { format!("{} {} fine", n(good), if good == 1 { "is" } else { "are" }) };
+    let repair = if lost.is_empty() { "" } else { ". If the archive has a recovery record, `sloot repair` can restore the damaged ones" };
+    format!("{}; {fine}{repair}", parts.join("; "))
+}
+
+/// Write a file whole or not at all, over a read-only or hidden one too. A write that fails (a full disk, a removed
+/// drive) or a run that is stopped (Cancel in the app ends the process) used to leave a cut-off file under the real
+/// name, which looks like the file, and when it replaced one the old file was gone already. Now the bytes go to a
+/// file beside it, which is renamed to the real name once it is complete (a stopped run leaves `.sloot-*.part`).
+/// A new file under 1 MB is written directly, in one call: renaming each one doubled the time to unpack 20000
+/// small files (the virus scanner looks at them again), and so short a write is hardly ever cut off.
+fn write_over(p: &Path, d: &[u8]) -> std::io::Result<()> {
+    if d.len() < 1 << 20 && std::fs::symlink_metadata(p).is_err() {
+        return std::fs::write(p, d).inspect_err(|_| {
+            let _ = std::fs::remove_file(p);
+        });
+    }
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let tmp = p.with_file_name(format!(".sloot-{}-{}.part", std::process::id(), N.fetch_add(1, Relaxed)));
+    let r = std::fs::write(&tmp, d).and_then(|_| {
+        std::fs::rename(&tmp, p).or_else(|e| {
+            // a read-only file is replaced as before
+            if e.kind() == std::io::ErrorKind::PermissionDenied && p.is_file() && sysmeta::make_writable(p) {
+                std::fs::rename(&tmp, p)
+            } else {
+                Err(e)
+            }
+        })
+    });
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
 }
 
 pub(super) fn finish_meta(ix: &Index, p: &Path, e: &Entry, acl: bool) {
@@ -476,6 +643,67 @@ pub(super) fn finish_meta(ix: &Index, p: &Path, e: &Entry, acl: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_left_out_is_named() {
+        let v = |n: usize| (0..n).map(|i| format!("f{i}")).collect::<Vec<_>>();
+        assert_eq!(
+            lost_message(&v(1), &[], 7, true),
+            "1 file could not be rebuilt from damaged data (f0); 7 files were unpacked. If the archive has a recovery record, `sloot repair` can restore the damaged ones"
+        );
+        assert_eq!(lost_message(&[], &v(2), 1, true), "2 files could not be written (f0, f1); 1 file was unpacked");
+        let d = vec!["src/sub/".to_string(), "src/sub/b.txt".to_string()];
+        assert_eq!(lost_message(&[], &d, 2, true), "1 folder and 1 file could not be written (src/sub/, src/sub/b.txt); 2 files were unpacked");
+        assert_eq!(lost_message(&v(7), &[], 0, false).split(';').next().unwrap(), "7 files could not be rebuilt from damaged data (f0, f1, f2, f3, f4 and 2 more)");
+        assert!(lost_message(&v(1), &[], 3, false).contains("; 3 files are fine."));
+    }
+
+    /// A file in an archive with the archive's own name, unpacked next to it, does not replace the archive.
+    #[test]
+    fn the_archive_is_not_written_over() {
+        let dir = std::env::temp_dir().join(format!("sloot-source-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let arc = dir.join("c.sloot");
+        std::fs::write(&arc, b"archive").unwrap();
+        std::fs::write(dir.join("sub").join("c.sloot"), b"other").unwrap();
+        set_source(&arc);
+        assert!(is_source(&arc));
+        assert!(is_source(&dir.join("sub").join("..").join("c.sloot")));
+        assert!(!is_source(&dir.join("sub").join("c.sloot")));
+        assert!(!is_source(&dir.join("d.sloot")));
+        *SOURCE.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_are_written_whole() {
+        let dir = std::env::temp_dir().join(format!("sloot-write-over-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("f.txt");
+        write_over(&p, b"first").unwrap();
+        write_over(&p, b"second, longer").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"second, longer");
+        // a read-only file is replaced
+        let mut perm = std::fs::metadata(&p).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&p, perm).unwrap();
+        write_over(&p, b"third").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"third");
+        // a folder in the way: an error, the folder stays, nothing left beside it
+        let q = dir.join("sub");
+        std::fs::create_dir(&q).unwrap();
+        assert!(write_over(&q, b"x").is_err());
+        assert!(q.is_dir());
+        let names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        let mut perm = std::fs::metadata(&p).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        let _ = std::fs::set_permissions(&p, perm);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn archive_paths_never_leave_the_output_folder() {

@@ -6,6 +6,8 @@
 //! The worker count (`knobs::threads`) follows the cores allowed, so `e` on an 8-E-core chip runs 8 workers.
 //! Archives do not depend on any of this.
 //!
+//! While it runs, `SLOOT_CONTROL=<file>` changes both (the app's Priority and Cores menus): see `watch_control`.
+//!
 //! Cores are told apart by Windows' efficiency class (higher = faster; Core Ultra: 0 LP-E, 1 E, 2 P) or, on Linux,
 //! by /sys/devices/cpu_core, cpu_atom and cpu_lowpower; where the kernel lists the low-power cores among the others
 //! (Core Ultra), they are the efficiency cores without an L3 cache. `sloot cpus` prints what was found.
@@ -84,6 +86,76 @@ pub fn apply() {
         let mask = pick(layout(), &cores);
         if mask != 0 && set_affinity(mask) {
             let _ = CAP.set(mask.count_ones() as usize);
+            RESTRICTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// `SLOOT_CONTROL=<file>`: the file is read every half second while sloot runs. Lines `priority=normal|low|idle`
+/// and `cores=all|p|e|lpe`, optionally with `:N` (at most N logical processors of that kind), apply to every
+/// thread. The worker count stays what it was at the start: more cores than that do not make more workers.
+pub fn watch_control() {
+    let Some(path) = std::env::var_os("SLOOT_CONTROL").filter(|v| !v.is_empty()) else { return };
+    let all = sys::all_mask();
+    std::thread::spawn(move || {
+        let mut last = String::new();
+        for k in 0u64.. {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let Ok(s) = std::fs::read_to_string(&path) else { continue };
+            // applied again every few seconds too: on Linux each thread has its own settings, and threads started
+            // since inherit them from whichever thread made them
+            if s != last || k % 6 == 0 {
+                control(&s, layout(), all);
+                last = s;
+            }
+        }
+    });
+}
+
+/// The affinity mask a `cores=` value asks for: `all` = every processor; a kind this chip lacks = every processor.
+fn cores_mask(v: &str, l: Layout, all: u64) -> u64 {
+    let (word, n) = v.split_once(':').map_or((v, 0usize), |(w, n)| (w, n.trim().parse().unwrap_or(0)));
+    let word = word.trim().to_ascii_lowercase();
+    let mut m = if word == "all" { all } else { pick(l, &word) };
+    if m == 0 {
+        m = all;
+    }
+    if n > 0 {
+        let mut keep = 0u64;
+        for i in 0..64 {
+            if keep.count_ones() as usize == n {
+                break;
+            }
+            keep |= m & (1 << i);
+        }
+        m = keep;
+    }
+    m
+}
+
+/// A `cores=` line has narrowed the processors this run uses.
+static RESTRICTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn control(s: &str, l: Layout, all: u64) {
+    for line in s.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        match k.trim() {
+            "priority" => sys::set_priority_all(match v.trim() {
+                "idle" => 2,
+                "low" => 1,
+                _ => 0,
+            }),
+            "cores" => {
+                let m = cores_mask(v, l, all);
+                // "every core" is applied only to undo a restriction made earlier in this run: the masks have 64
+                // bits, so on a machine with more logical processors (Windows: more than one processor group) it
+                // would confine the run to the first 64, and the app sends it at every start
+                if m != 0 && (m != all || RESTRICTED.load(std::sync::atomic::Ordering::Relaxed)) {
+                    sys::set_affinity_all(m);
+                    RESTRICTED.store(m != all, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -105,6 +177,7 @@ mod sys {
         fn GetCurrentProcess() -> isize;
         fn SetPriorityClass(h: isize, class: u32) -> i32;
         fn SetProcessAffinityMask(h: isize, mask: usize) -> i32;
+        fn GetProcessAffinityMask(h: isize, process: *mut usize, system: *mut usize) -> i32;
         fn GetSystemCpuSetInformation(info: *mut u8, len: u32, returned: *mut u32, process: isize, flags: u32) -> i32;
     }
 
@@ -118,6 +191,31 @@ mod sys {
     pub fn set_affinity(mask: u64) -> bool {
         // SAFETY: plain call with this process' own handle
         unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask as usize) != 0 }
+    }
+
+    /// The process' priority class (it covers every thread): 0 normal, 1 below normal, 2 idle.
+    pub fn set_priority_all(level: u8) {
+        let class = [0x20, 0x4000, 0x40][level.min(2) as usize];
+        // SAFETY: plain call with this process' own handle
+        unsafe {
+            SetPriorityClass(GetCurrentProcess(), class);
+        }
+    }
+
+    /// The process affinity mask covers every thread.
+    pub fn set_affinity_all(mask: u64) {
+        set_affinity(mask);
+    }
+
+    /// Every processor of the system (group 0).
+    pub fn all_mask() -> u64 {
+        let (mut p, mut s) = (0usize, 0usize);
+        // SAFETY: two out-pointers to locals
+        if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut p, &mut s) } != 0 && s != 0 {
+            s as u64
+        } else {
+            0
+        }
     }
 
     /// Distinct physical cores (CoreIndex) of processor group 0; 0 if unknown.
@@ -210,6 +308,39 @@ mod sys {
         fn sched_setaffinity(pid: i32, size: usize, mask: *const u8) -> i32;
     }
 
+    /// The threads of this process (Linux keeps priority and affinity per thread).
+    fn threads() -> Vec<u32> {
+        let Ok(dir) = std::fs::read_dir("/proc/self/task") else { return Vec::new() };
+        dir.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
+    }
+
+    /// 0 normal (nice 0), 1 low (10), 2 idle (19). Going back up needs the right to (CAP_SYS_NICE or RLIMIT_NICE):
+    /// without it the threads stay where they are.
+    pub fn set_priority_all(level: u8) {
+        let nice = [0, 10, 19][level.min(2) as usize];
+        for t in threads() {
+            // SAFETY: PRIO_PROCESS (0) with a thread id of this process
+            unsafe {
+                setpriority(0, t, nice);
+            }
+        }
+    }
+
+    pub fn set_affinity_all(mask: u64) {
+        let bytes = mask.to_le_bytes();
+        for t in threads() {
+            // SAFETY: an 8-byte mask, a thread id of this process
+            unsafe {
+                sched_setaffinity(t as i32, 8, bytes.as_ptr());
+            }
+        }
+    }
+
+    /// The online processors (the first 64).
+    pub fn all_mask() -> u64 {
+        std::fs::read_to_string("/sys/devices/system/cpu/online").map(|s| ranges(&s)).unwrap_or(0)
+    }
+
     pub fn set_priority(idle: bool) {
         unsafe {
             setpriority(0, 0, if idle { 19 } else { 10 });
@@ -275,6 +406,11 @@ mod sys {
     pub fn set_affinity(_mask: u64) -> bool {
         false
     }
+    pub fn set_priority_all(_level: u8) {}
+    pub fn set_affinity_all(_mask: u64) {}
+    pub fn all_mask() -> u64 {
+        0
+    }
     pub fn physical() -> usize {
         0
     }
@@ -322,6 +458,20 @@ pub fn no_eco_qos() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_masks() {
+        let l = Layout { p: 0b1111, e: 0b11 << 4, lpe: 0 };
+        let all = 0b11_1111;
+        assert_eq!(cores_mask("all", l, all), all);
+        assert_eq!(cores_mask("p", l, all), 0b1111);
+        assert_eq!(cores_mask("p:2", l, all), 0b11);
+        assert_eq!(cores_mask("e:1", l, all), 0b1 << 4);
+        assert_eq!(cores_mask("lpe", l, all), all); // no LP-E cores: every core
+        assert_eq!(cores_mask("all:3", l, all), 0b111);
+        assert_eq!(cores_mask("p", Layout { p: 0, e: 0, lpe: 0 }, all), all); // one kind of core
+        assert_eq!(cores_mask("junk:x", l, all), all);
+    }
 
     #[test]
     fn picking() {

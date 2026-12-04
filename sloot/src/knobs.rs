@@ -20,8 +20,6 @@ pub struct Lz {
     pub lzma_code: Option<u32>,
     /// Machine code goes to the LZ coder (otherwise to the fast engine).
     pub x86: bool,
-    /// Machine code is the only thing that gets transformed; nothing inside files is unpacked.
-    pub code_only: bool,
     /// Text goes to PPMd or BWT where that beats LZ.
     pub ppm: bool,
     /// Find repeats anywhere earlier in a block.
@@ -88,6 +86,11 @@ pub struct Settings {
     pub unpack_limit: usize,
     /// A second prediction stage for audio samples.
     pub audio_refine: bool,
+    /// Unwrap formats that cost much time to re-create for little gain: LZMA (7z, xz, .lzma), bzip2, FLAC. Off in
+    /// fastest (exp 224: a 9 MB 7z took 5 s on one core and saved nothing; FLAC 0.14 MB of 19 MB for 1 s).
+    pub slow_formats: bool,
+    /// Audio predictor stages (precomp/lms.rs): 0 all three (2048, 256 and 16 taps), 1 without the 2048-tap one.
+    pub audio_taps: u8,
 
     // other coders
     /// Binary data goes to LZMA2 at this preset where that suits it, in pieces of `lzma_piece_mb`.
@@ -132,7 +135,7 @@ pub struct Settings {
     pub ppm_mixer: bool,
 }
 
-const NORMAL_LZ: Lz = Lz { level: 2, brotli: None, lzma_code: None, x86: false, code_only: false, ppm: true, long_range: true, solid_by_name: true };
+const NORMAL_LZ: Lz = Lz { level: 2, brotli: None, lzma_code: None, x86: false, ppm: true, long_range: true, solid_by_name: true };
 
 impl Settings {
     pub fn profile(index: usize) -> Settings {
@@ -152,6 +155,8 @@ impl Settings {
             dictionary_sample_mb: 0,
             unpack_limit: 0,
             audio_refine: true,
+            slow_formats: true,
+            audio_taps: 0,
             lzma_binary: None,
             lzma_piece_mb: 16,
             bwt_from_kb: 0,
@@ -183,12 +188,17 @@ impl Settings {
             ..base.clone()
         };
         match PROFILES[index] {
-            // brotli for text and LZMA2 for binary data, in pieces on every core
+            // PPMd for text (exp 234), brotli for the rest, LZMA2 (preset 5, exp 233) for binary data, pixels and
+            // audio to the sample coder (pix.rs), in pieces on every core. Files are unpacked (exp 224: dev 62.5 % -> 55.4 %, 3 s -> 9 s), except
+            // the formats that are slow to re-create for little gain; JPEG and MP3 stay as they are.
             "fastest" => Settings {
-                lz: Some(Lz { level: 1, brotli: Some(6), lzma_code: Some(1), x86: true, code_only: true, ppm: false, long_range: false, solid_by_name: false }),
-                unpack: false,
+                lz: Some(Lz { level: 1, brotli: Some(6), lzma_code: Some(5), x86: true, ppm: false, long_range: false, solid_by_name: false }),
+                jpeg: false,
+                mp3: false,
                 block_mb: 1024,
                 audio_refine: false,
+                slow_formats: false,
+                audio_taps: 1,
                 ..base
             },
             // normal without JPEG and MP3 recompression (most of its time for a few percent of its size)
@@ -243,7 +253,7 @@ impl Settings {
             "jpeg" => self.jpeg = v != 0,
             "mp3" => self.mp3 = v != 0,
             "dictionary" => self.dictionary = v != 0,
-            "unpack" => self.unpack = v != 0 && self.lz.is_none_or(|l| !l.code_only),
+            "unpack" => self.unpack = v != 0,
             "memory_limit" => self.memory_limit_mb = n,
             "solid" if n == 0 => {
                 self.solid = false;
@@ -439,8 +449,8 @@ mod tests {
         let c = config(5, "tables=1024,mixer_layer=1,split=0").unwrap().s;
         assert_eq!(c.model_table_bits(), 24);
         assert!(!c.split && c.mixer_layer);
-        // fastest never looks inside files
-        assert!(!config(0, "unpack=1").unwrap().s.unpack);
+        // fastest looks inside files (exp 224), and the knob turns it off
+        assert!(config(0, "").unwrap().s.unpack && !config(0, "unpack=0").unwrap().s.unpack);
         assert_eq!(config(4, "solid=64").unwrap().s.alone_kb, 64 << 10);
     }
 }

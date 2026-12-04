@@ -112,6 +112,8 @@ pub struct Settings {
     pub threads: u32,
     /// Priority of jobs that are not new archives (a new archive has its own, in its form).
     pub low_priority: bool,
+    /// Jobs that run at once (0 = no limit); the others wait in the queue (key `jobs_at_once`).
+    pub at_once: u32,
     /// Windows: the minimize button hides the windows to the notification area (tray) instead of the taskbar. Off
     /// unless chosen (key `tray_min`; the old `tray` key was on by default without the user picking it, so it is ignored).
     pub tray: bool,
@@ -143,6 +145,7 @@ impl Default for Settings {
             knobs: p.knobs,
             threads: 0,
             low_priority: true,
+            at_once: 1,
             tray: false,
             large_pages: true,
             cipher: p.cipher,
@@ -224,6 +227,9 @@ impl Settings {
         if let Some(b) = v.get("low_priority").and_then(Value::bool) {
             self.low_priority = b;
         }
+        if let Some(n) = v.get("jobs_at_once").and_then(Value::num) {
+            self.at_once = n.clamp(0.0, 64.0) as u32;
+        }
         if let Some(b) = v.get("tray_min").and_then(Value::bool) {
             self.tray = b;
         }
@@ -267,6 +273,7 @@ impl Settings {
             ("sloot_path".into(), Value::s(&self.sloot_path)),
             ("theme".into(), Value::s(self.theme.key())),
             ("low_priority".into(), Value::Bool(self.low_priority)),
+            ("jobs_at_once".into(), Value::Num(self.at_once as f64)),
             ("tray_min".into(), Value::Bool(self.tray)),
             ("large_pages".into(), Value::Bool(self.large_pages)),
             ("last_dir".into(), Value::s(&self.last_dir)),

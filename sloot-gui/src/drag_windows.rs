@@ -2,6 +2,7 @@
 #![allow(unsafe_code)]
 
 use super::Outcome;
+use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -95,34 +96,117 @@ impl IDataObject_Impl for Files_Impl {
     }
 }
 
+/// What the drop needs: the unpack (run once, at the drop) and its outcome.
+struct Pending<'a> {
+    prepare: super::Prepare<'a>,
+    error: Option<String>,
+}
+
 #[implement(IDropSource)]
-struct Source;
+struct Source {
+    /// The effect the target under the pointer last offered (none: nothing would be dropped).
+    effect: Cell<u32>,
+    /// (a raw pointer: COM objects must be 'static; it outlives the drag, see `drag_files`)
+    pending: RefCell<*mut Pending<'static>>,
+}
+
+/// Whether the window under the pointer belongs to this process (a drop back onto the app takes nothing).
+fn over_own_window() -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowThreadProcessId, WindowFromPoint};
+    let mut p = POINT::default();
+    // SAFETY: plain calls with valid out parameters
+    unsafe {
+        if GetCursorPos(&mut p).is_err() {
+            return false;
+        }
+        let w = WindowFromPoint(p);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(w, Some(&mut pid));
+        pid == std::process::id()
+    }
+}
+
+/// The standard Windows progress window (it runs on a thread of its own, so it keeps drawing while this thread
+/// waits for the unpack).
+fn with_progress_window(prepare: super::Prepare) -> std::result::Result<(), String> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::{IProgressDialog, PROGDLG_AUTOTIME, PROGDLG_NORMAL};
+    // CLSID_ProgressDialog
+    const PROGRESS_DIALOG: windows::core::GUID = windows::core::GUID::from_u128(0xF8383852_FCD3_11d1_A6B9_006097DF5BD4);
+    use windows::core::HSTRING;
+    // SAFETY: COM calls on this (OLE-initialised) thread
+    let dlg: Option<IProgressDialog> = unsafe { CoCreateInstance(&PROGRESS_DIALOG, None, CLSCTX_INPROC_SERVER).ok() };
+    if let Some(d) = &dlg {
+        unsafe {
+            let _ = d.SetTitle(&HSTRING::from("sloot-gui"));
+            let _ = d.SetLine(1, &HSTRING::from("Unpacking the dropped files"), false, None);
+            let _ = d.StartProgressDialog(None, None, PROGDLG_NORMAL | PROGDLG_AUTOTIME, None);
+        }
+    }
+    let r = prepare(&mut |f| {
+        let Some(d) = &dlg else { return true };
+        // SAFETY: as above
+        unsafe {
+            let _ = d.SetProgress64((f * 10000.0) as u64, 10000);
+            !d.HasUserCancelled().as_bool()
+        }
+    });
+    if let Some(d) = &dlg {
+        unsafe {
+            let _ = d.StopProgressDialog();
+        }
+    }
+    r
+}
 
 impl IDropSource_Impl for Source_Impl {
     fn QueryContinueDrag(&self, esc: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
         if esc.as_bool() {
-            DRAGDROP_S_CANCEL
-        } else if keys.0 & MK_LBUTTON.0 == 0 {
-            // button up: drop here (also when it was let go before the files were ready)
-            DRAGDROP_S_DROP
-        } else {
-            S_OK
+            return DRAGDROP_S_CANCEL;
+        }
+        if keys.0 & MK_LBUTTON.0 != 0 {
+            return S_OK;
+        }
+        // button up: unpack now, then let the target have the files (nothing is unpacked for a drop that would
+        // take nothing, or onto this app)
+        if self.effect.get() == 0 || over_own_window() {
+            return DRAGDROP_S_CANCEL;
+        }
+        let p = *self.pending.borrow();
+        // SAFETY: points at `drag_files`' local, which lives until DoDragDrop returns
+        let pending = unsafe { &mut *p };
+        match with_progress_window(&mut *pending.prepare) {
+            Ok(()) => DRAGDROP_S_DROP,
+            Err(e) => {
+                pending.error = Some(e);
+                DRAGDROP_S_CANCEL
+            }
         }
     }
-    fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
+    fn GiveFeedback(&self, effect: DROPEFFECT) -> HRESULT {
+        self.effect.set(effect.0);
         DRAGDROP_S_USEDEFAULTCURSORS
     }
 }
 
-pub fn drag_files(files: &[PathBuf]) -> std::result::Result<Outcome, String> {
+pub fn drag_files(files: &[PathBuf], prepare: super::Prepare) -> std::result::Result<Outcome, String> {
+    let mut pending = Pending { prepare, error: None };
+    // SAFETY: only the lifetime is erased; the Source is dropped (with `source` below) before `pending` goes
+    let raw: *mut Pending<'static> = (&mut pending as *mut Pending<'_>).cast();
     let data: IDataObject = Files { hdrop: hdrop_bytes(files) }.into();
-    let source: IDropSource = Source.into();
+    let source: IDropSource = Source { effect: Cell::new(0), pending: RefCell::new(raw) }.into();
     let mut effect = DROPEFFECT(0);
     // SAFETY: OLE on the window's (UI) thread; winit has already initialised it there (then this is a no-op)
     let hr = unsafe {
         let _ = OleInitialize(None);
         DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect)
     };
+    drop(source);
+    drop(data);
+    if let Some(e) = pending.error {
+        return Err(e);
+    }
     if hr == DRAGDROP_S_DROP {
         Ok(Outcome::Dropped)
     } else if hr == DRAGDROP_S_CANCEL {

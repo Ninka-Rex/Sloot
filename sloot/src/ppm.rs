@@ -47,7 +47,8 @@ pub fn compress(data: &[u8], order: u8) -> (Vec<u8>, Vec<u8>) {
 pub fn decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<u8>, String> {
     let mem = match params {
         [PPM_REV, _, lo, hi] => match u32::from(*lo) | u32::from(*hi) << 8 {
-            mb @ 1..=4000 => mb << 20,
+            // (never more than `mem_mb` gives: a crafted record must not ask for gigabytes per piece)
+            mb @ 1..=256 => mb << 20,
             _ => return Err("unknown PPM parameters".into()),
         },
         _ => return Err(format!("PPM stream revision {:?} (this build: {PPM_REV}): unpack it with the sloot build that made it", params.first())),
@@ -57,12 +58,14 @@ pub fn decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<u8>, 
     }
     let pg = crate::progress::task(format!("text {}", crate::progress::short(len as u64)), len as u64);
     let mut d = ppmd_rust::Ppmd7Decoder::new(payload, params[1] as u32, mem).map_err(|_| "unknown PPM parameters".to_string())?;
-    let mut out = vec![0u8; len];
-    let mut done = 0;
-    for c in out.chunks_mut(1 << 16) {
-        d.read_exact(c).map_err(|_| "damaged PPM stream".to_string())?;
-        done += c.len();
-        pg.set(done as u64);
+    // grown as it is decoded: a crafted length runs into the end of the data, not into a huge allocation
+    let mut out = Vec::with_capacity(crate::container::cap(len as u64));
+    let mut buf = [0u8; 1 << 16];
+    while out.len() < len {
+        let n = (len - out.len()).min(buf.len());
+        d.read_exact(&mut buf[..n]).map_err(|_| "damaged PPM stream".to_string())?;
+        out.extend_from_slice(&buf[..n]);
+        pg.set(out.len() as u64);
     }
     Ok(out)
 }
@@ -70,6 +73,19 @@ pub fn decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<u8>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record claiming far more than its data holds fails without allocating that much; so does one asking for
+    /// more model memory than sloot ever writes.
+    #[test]
+    fn crafted_sizes_are_refused() {
+        let (p, c) = compress(b"some text, some text, some text", 6);
+        let t = std::time::Instant::now();
+        assert!(decompress(&p, &c, 1 << 40).is_err());
+        assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+        let mut big = p.clone();
+        big[2..4].copy_from_slice(&4000u16.to_le_bytes());
+        assert!(decompress(&big, &c, 31).is_err());
+    }
 
     #[test]
     fn round_trip() {

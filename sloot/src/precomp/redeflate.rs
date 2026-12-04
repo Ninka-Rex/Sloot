@@ -120,8 +120,8 @@ impl<'a> Emu<'a> {
 
     #[inline(always)]
     fn hash(&self, p: usize) -> usize {
-        let d = self.d;
-        (((d[p] as usize) << (2 * self.shift)) ^ ((d[p + 1] as usize) << self.shift) ^ d[p + 2] as usize) & self.hmask
+        let b = &self.d[p..p + 3];
+        (((b[0] as usize) << (2 * self.shift)) ^ ((b[1] as usize) << self.shift) ^ b[2] as usize) & self.hmask
     }
 
     /// Insert position p (all positions in [ins, p] are inserted first); returns the chain head before p.
@@ -164,7 +164,14 @@ impl<'a> Emu<'a> {
         loop {
             let m = cur as usize;
             let b = best as usize;
-            if at(m + b) == at(strstart + b) && at(m + b - 1) == at(strstart + b - 1) && at(m) == at(strstart) && at(m + 1) == at(strstart + 1) {
+            // (inside: m + b < strstart + 258 <= n, so plain loads of two bytes do; the same test)
+            let maybe = if inside {
+                let w = |i: usize| u16::from_le_bytes([d[i], d[i + 1]]);
+                w(m + b - 1) == w(strstart + b - 1) && w(m) == w(strstart)
+            } else {
+                at(m + b) == at(strstart + b) && at(m + b - 1) == at(strstart + b - 1) && at(m) == at(strstart) && at(m + 1) == at(strstart + 1)
+            };
+            if maybe {
                 let mut len = 2usize;
                 if inside {
                     let (x, y) = (&d[m..m + 258], &d[strstart..strstart + 258]);

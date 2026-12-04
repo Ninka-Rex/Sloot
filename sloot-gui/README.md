@@ -20,8 +20,9 @@ Wayland, OpenGL) are required. The UI uses egui / eframe 0.37 and rfd.
 * **The `sloot` program**, found in this order: next to `sloot-gui` (`sloot[.exe]`, else the highest
   `sloot-rev<N>[.exe]`), the path set under Tools > Settings, then `PATH`. A clear message is shown if it is missing.
   An archive made by build N is read with `sloot-rev<N>[.exe]` next to the GUI when that file exists; the build number is read from the archive's first bytes.
-* **Archives** end in `.sloot` (the only extension the project uses). Drag and drop one onto the window to open it;
-  drop other files or folders to start a new archive with them.
+* **Archives** end in `.sloot` (the only extension the project uses). Drag and drop one onto the window to open it,
+  several to extract each into a folder of its own name; drop other files or folders to start a new archive with
+  them.
 
 ## What it does
 
@@ -37,9 +38,15 @@ Wayland, OpenGL) are required. The UI uses egui / eframe 0.37 and rfd.
   or folder to extract just that (`--only`), or drag it out of the window into a file manager.
 * **Tools > Benchmark**: a Compression tab (speed and ratio of every profile on generated data) and an Encryption
   tab (speed of every cipher on one core, `sloot cryptbench`).
+* **Jobs**: every create, extract, test or change is a job in one queue. Tools > Jobs... lists them, sets how many
+  run side by side (default 1; each already uses every core) and starts, pauses, shows or cancels each. While a job
+  runs, the arrow by its window's Background button sets its priority (normal, low, idle) and the cores it uses
+  (all, half, one; P, E or low-power E cores on hybrid CPUs); sloot applies the change within a second
+  (`SLOOT_CONTROL`).
 * **Hide to tray** (File menu, the progress window, and the quit question): Windows notification area; on Linux a
-  StatusNotifierItem (KDE, and desktops with an AppIndicator extension; needs X11 or XWayland). The option to send
-  the minimize button there is Windows only.
+  StatusNotifierItem (KDE, and desktops with an AppIndicator extension; needs X11 or XWayland). Hovering over the
+  icon shows each running job's progress and time left. The option to send the minimize button there is Windows
+  only.
 * **Tools > Settings**: sloot path, job priority, theme, large pages. Settings live in
   `%APPDATA%\sloot-gui\settings.json` or `~/.config/sloot-gui/settings.json`. No password is ever stored.
 

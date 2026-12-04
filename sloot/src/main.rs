@@ -23,6 +23,7 @@ mod model;
 mod onefile;
 mod ppm;
 mod ppmi;
+mod pix;
 mod precomp;
 mod progress;
 
@@ -91,6 +92,7 @@ fn usage_error() -> ! {
 fn main() {
     cpu::no_eco_qos();
     cpu::apply();
+    cpu::watch_control();
     let mut a: Vec<String> = std::env::args().collect();
     match a.get(1).map(|s| s.as_str()) {
         Some("--version" | "-V" | "version") => return println!("{}", title()),

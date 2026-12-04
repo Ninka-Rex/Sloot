@@ -4,6 +4,9 @@ use super::*;
 
 /// PCM <-> LMS-cascade residuals (audio::Chan), residual stored mod 2^bits, most-significant byte first.
 /// `fwd`: d = little-endian PCM; else d = residual bytes. Trailing partial frame kept verbatim.
+/// Each channel's predictor sees only its own samples, so the channels run side by side (2 to 16 of them, 1 MB and
+/// more) and their bytes are interleaved after: the same output, about half the time for stereo (exp 230: this was
+/// the one stretch of unwrapping and of unpacking that ran on a single core).
 pub fn pcm_lms(d: &[u8], ch: usize, bps: usize, fwd: bool) -> Option<Vec<u8>> {
     if ch == 0 || !(2..=3).contains(&bps) {
         return None;
@@ -13,10 +16,10 @@ pub fn pcm_lms(d: &[u8], ch: usize, bps: usize, fwd: bool) -> Option<Vec<u8>> {
     let bits = 8 * bps as u32;
     let mask = (1u32 << bits) - 1;
     let sext = |u: u32| ((u << (32 - bits)) as i32) >> (32 - bits);
-    let mut o = Vec::with_capacity(d.len());
-    let mut chans: Vec<crate::precomp::lms::Chan> = (0..ch).map(|_| crate::precomp::lms::Chan::new(bits)).collect();
-    for f in 0..n {
-        for (c, pr) in chans.iter_mut().enumerate() {
+    // one channel's bytes (at c * bps in every frame), frame after frame
+    let one = |c: usize, mut pr: crate::precomp::lms::Chan| -> Vec<u8> {
+        let mut o = Vec::with_capacity(n * bps);
+        for f in 0..n {
             let q = f * fr + c * bps;
             let p = pr.predict() as i32 as u32;
             if fwd {
@@ -43,6 +46,23 @@ pub fn pcm_lms(d: &[u8], ch: usize, bps: usize, fwd: bool) -> Option<Vec<u8>> {
                 }
                 pr.update(sext(u));
             }
+        }
+        o
+    };
+    let chans: Vec<crate::precomp::lms::Chan> = (0..ch).map(|_| crate::precomp::lms::Chan::new(bits)).collect();
+    let parts: Vec<Vec<u8>> = if (2..=16).contains(&ch) && d.len() >= 1 << 20 && crate::knobs::threads() > 1 {
+        let one = &one;
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = chans.into_iter().enumerate().map(|(c, pr)| sc.spawn(move || one(c, pr))).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    } else {
+        chans.into_iter().enumerate().map(|(c, pr)| one(c, pr)).collect()
+    };
+    let mut o = Vec::with_capacity(d.len());
+    for f in 0..n {
+        for p in &parts {
+            o.extend_from_slice(&p[f * bps..(f + 1) * bps]);
         }
     }
     o.extend_from_slice(&d[n * fr..]);
@@ -87,4 +107,33 @@ pub(crate) fn try_wav(data: &[u8], i: usize, out: &mut Vec<Seg>) -> Option<usize
         q = q.checked_add(8)?.checked_add(sz)?.checked_add(sz & 1)?;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// exp 230: channels coded side by side give back the samples (stereo 16-bit and 3-channel 24-bit, over 1 MB so
+    /// the threads are used, with a trailing partial frame).
+    #[test]
+    fn channels_side_by_side_round_trip() {
+        for (ch, bps) in [(2usize, 2usize), (3, 3)] {
+            let frames = (1 << 20) / (ch * bps) + 1000;
+            let mut d = Vec::with_capacity(frames * ch * bps + 1);
+            let mut x = 12345u32;
+            for f in 0..frames {
+                for c in 0..ch {
+                    x = x.wrapping_mul(1103515245).wrapping_add(12345);
+                    let s = ((f as f64 * (0.01 + c as f64 * 0.003)).sin() * 9000.0) as i32 + (x >> 28) as i32;
+                    for k in 0..bps {
+                        d.push((s >> (8 * k)) as u8);
+                    }
+                }
+            }
+            d.push(7);
+            let r = pcm_lms(&d, ch, bps, true).unwrap();
+            assert_eq!(r.len(), d.len());
+            assert_eq!(pcm_lms(&r, ch, bps, false).unwrap(), d);
+        }
+    }
 }

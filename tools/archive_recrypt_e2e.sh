@@ -59,6 +59,16 @@ SLOOT_PASSWORD=p1 $S t a.sloot >/dev/null 2>&1; [ $? -ne 0 ]; ok oldpw-fails
 SLOOT_PASSWORD=p2 $S l a.sloot | grep -q hello; ok comment-after-chpw
 SLOOT_PASSWORD=p2 $S decrypt a.sloot 2>&1|tail -1; check a.sloot "" dec2
 SLOOT_PASSWORD=p3 $S encrypt --kdf=fast a.sloot 2>&1|tail -1; check a.sloot p3 enc3
+# rr on an encrypted archive: adding needs no password; a wrong password, or removing without one, is refused
+for names in "" --show-names; do
+  mk; SLOOT_PASSWORD=pw1 $S encrypt -e=aes256 --kdf=fast $names a.sloot >/dev/null 2>&1
+  $S rr a.sloot 3 </dev/null >/dev/null 2>&1; ok "rr-add-without-pw$names"
+  cp a.sloot b.sloot
+  SLOOT_PASSWORD=bad $S rr a.sloot 4 >/dev/null 2>&1; [ $? -ne 0 ] && cmp -s a.sloot b.sloot; ok "rr-wrong-pw-refused$names"
+  $S rr a.sloot 0 </dev/null >/dev/null 2>&1; [ $? -ne 0 ] && cmp -s a.sloot b.sloot; ok "rr-remove-needs-pw$names"
+  SLOOT_PASSWORD=pw1 $S rr a.sloot 0 >/dev/null 2>&1; ok "rr-remove-with-pw$names"
+  check a.sloot pw1 "rr-enc$names"
+done
 # errors / atomic
 SLOOT_PASSWORD=x $S decrypt a.sloot 2>&1 | head -1; cp a.sloot b.sloot; SLOOT_PASSWORD=zz $S decrypt b.sloot 2>&1|head -1; cmp a.sloot b.sloot; ok unchanged-after-wrongpw
 ls | grep tmp; [ $? -ne 0 ]; ok no-tmp-left

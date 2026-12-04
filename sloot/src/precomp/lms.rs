@@ -201,11 +201,12 @@ pub fn bits_shift(bits: u32) -> u32 {
 impl Chan {
     pub fn new(bits: u32) -> Self {
         let sh = bits_shift(bits);
-        let st = vec![
-            SsLms::new(2048, 16, sh, 1),
-            SsLms::new(256, 13, sh, 1),
-            SsLms::new(16, 11, sh, 4),
-        ];
+        // fastest: without the 2048-tap stage, nine tenths of the time (exp 224)
+        let st = match crate::knobs::cfg().audio_taps {
+            0 => vec![SsLms::new(2048, 16, sh, 1), SsLms::new(256, 13, sh, 1), SsLms::new(16, 11, sh, 4)],
+            1 => vec![SsLms::new(256, 13, sh, 1), SsLms::new(16, 11, sh, 4)],
+            _ => vec![SsLms::new(32, 13, sh, 1), SsLms::new(16, 11, sh, 4)],
+        };
         let no = if crate::knobs::cfg().audio_refine { 8 } else { 0 };
         let ols = if no > 0 { Some(Ols::new(no, 1.0 - 100.0 / 1e6, 8)) } else { None };
         Chan { prev: 0, pre: if ols.is_some() { 0 } else { 31 }, preds: vec![0; st.len()], st, last: 0, k1: 0, pk: 0, ols, po: 0 }

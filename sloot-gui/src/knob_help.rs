@@ -24,7 +24,7 @@ pub struct KnobDef {
 const CM: &[&str] = &["ultra"];
 const TABLES: &[&str] = &["high", "ultra"];
 const FORMATS: &[&str] = &["normal", "medium", "high", "ultra", "fast"];
-const UNPACKING: &[&str] = &["fast", "normal", "medium", "high", "ultra"];
+const UNPACKING: &[&str] = &["fastest", "fast", "normal", "medium", "high", "ultra"];
 
 pub const GROUPS: &[(&str, &[KnobDef])] = &[
     (
@@ -54,9 +54,9 @@ pub const GROUPS: &[(&str, &[KnobDef])] = &[
             KnobDef {
                 name: "unpack",
                 label: "Look inside files",
-                help: "Unpack zip, Office, PNG, PDF, gzip and similar files and compress what is inside (rebuilt bit for bit when extracted). Off: such files are stored as they are, which is faster and larger. Fastest never does it.",
+                help: "Unpack zip, Office, PNG, PDF, gzip and similar files and compress what is inside (rebuilt bit for bit when extracted). Off: such files are stored as they are, which is faster and larger.",
                 kind: Kind::Flag,
-                defaults: [0, 1, 1, 1, 1, 1],
+                defaults: [1, 1, 1, 1, 1, 1],
                 profiles: UNPACKING,
             },
             KnobDef {
@@ -80,7 +80,7 @@ pub const GROUPS: &[(&str, &[KnobDef])] = &[
                 label: "Word dictionary",
                 help: "Big text files are first turned into word codes, which usually packs smaller.",
                 kind: Kind::Flag,
-                defaults: [0, 1, 1, 1, 1, 1],
+                defaults: [1, 1, 1, 1, 1, 1],
                 profiles: UNPACKING,
             },
         ],

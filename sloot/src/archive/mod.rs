@@ -70,7 +70,7 @@ pub(crate) use pool::{block_mem, jobs_for, lease, light_budget, mem_budget, mem_
 use unwrap::*;
 use read::*;
 pub(crate) use read::record_check;
-pub use read::{crypt_params, extract, index_pos, read_index, read_listing, test, trailing};
+pub use read::{crypt_params, extract, index_pos, read_index, read_listing, set_source, test, trailing};
 
 use crypt::Key;
 
@@ -210,25 +210,26 @@ fn name_key(p: &str) -> String {
 
 /// Everything under `p`, as (archive path, disk path, is folder), folders before their contents, names sorted.
 fn walk(p: &Path, rel: &str, out: &mut Vec<(String, PathBuf, bool)>) -> Result<(), String> {
-    let md = std::fs::symlink_metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let md = std::fs::symlink_metadata(p).map_err(|e| format!("{}: {e}", shown(p)))?;
     if md.file_type().is_symlink() {
-        eprintln!("sloot: skipping link {}", p.display());
+        eprintln!("sloot: skipping link {}", shown(p));
         return Ok(());
     }
     if md.is_dir() {
         out.push((rel.to_string(), p.to_path_buf(), true));
         // (a name that cannot be read is an error: it was left out of the archive without a word)
         let list = std::fs::read_dir(p).and_then(|rd| rd.map(|e| e.map(|e| e.file_name())).collect::<std::io::Result<Vec<_>>>());
-        let mut names = list.map_err(|e| format!("{}: {e}", p.display()))?;
+        let mut names = list.map_err(|e| format!("{}: {e}", shown(p)))?;
         names.sort();
         // a name that is not valid text (possible on both systems) is stored with the bad parts replaced
-        let mut taken: std::collections::HashSet<String> = names.iter().filter_map(|n| n.to_str().map(str::to_string)).collect();
+        // (compared as the archive compares paths: without case on Windows)
+        let mut taken: std::collections::HashSet<String> = names.iter().filter_map(|n| n.to_str().map(name_key)).collect();
         for n in names {
             let s = match n.to_str() {
                 Some(s) => s.to_string(),
                 None => {
                     let s = unused_name(n.to_string_lossy().into_owned(), &mut taken);
-                    eprintln!("sloot: {}: the name is not valid text; stored as {s}", p.join(&n).display());
+                    eprintln!("sloot: {}: the name is not valid text; stored as {s}", shown(&p.join(&n)));
                     s
                 }
             };
@@ -238,18 +239,20 @@ fn walk(p: &Path, rel: &str, out: &mut Vec<(String, PathBuf, bool)>) -> Result<(
         out.push((rel.to_string(), p.to_path_buf(), false));
     } else {
         // pipes, sockets and devices (Unix): reading one waits for ever or fails the whole archive
-        eprintln!("sloot: skipping {} (not a regular file)", p.display());
+        eprintln!("sloot: skipping {} (not a regular file)", shown(p));
     }
     Ok(())
 }
 
 /// `name`, or `name (2)` and so on: the first not in `taken`, which it is added to.
 fn unused_name(name: String, taken: &mut std::collections::HashSet<String>) -> String {
+    // " (2)" goes before the extension, as when unpacking (`disk_paths`)
+    let dot = name.rfind('.').filter(|&k| k > 0).unwrap_or(name.len());
     let mut s = name.clone();
     let mut k = 1;
-    while !taken.insert(s.clone()) {
+    while !taken.insert(name_key(&s)) {
         k += 1;
-        s = format!("{name} ({k})");
+        s = format!("{} ({k}){}", &name[..dot], &name[dot..]);
     }
     s
 }
@@ -487,6 +490,7 @@ struct Unit {
     key: Option<String>,     // units with the same key may share a block
     depth: u32,              // format-scan depth the block is coded at
     hint: Option<(u32, u8)>, // typed part (image geometry, JPEG, code, ...): coded alone, deduplicated whole
+    user: u64,               // bytes of the file as stored that it stands for (the live ratio only)
 }
 
 /// An archive being added to: its current index, where the new records go (`len`: the old index's position, from the
@@ -497,13 +501,29 @@ pub struct Old<'a> {
     pub fetch: &'a dyn Fn(u64, u64) -> Result<Vec<u8>, String>,
 }
 
+/// A disk path for messages: without the `\\?\` prefix the inputs get on Windows (they are made absolute that way so
+/// long paths work), which people do not write.
+pub(crate) fn shown(p: &Path) -> String {
+    let s = p.display().to_string();
+    match (s.strip_prefix(r"\\?\UNC\"), s.strip_prefix(r"\\?\")) {
+        (Some(r), _) => format!(r"\\{r}"),
+        (None, Some(r)) => r.to_string(),
+        _ => s,
+    }
+}
+
 /// Every entry below the inputs: (archive path, disk path, is folder), folders before their contents.
 pub fn listing(inputs: &[PathBuf]) -> Result<Vec<(String, PathBuf, bool)>, String> {
     let mut list = Vec::new();
     for p in inputs {
         let p = std::fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()))?;
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| format!("{}: cannot name this path in an archive", p.display()))?;
-        walk(&p, &name, &mut list)?;
+        // (on a thread of its own with a large stack: `walk` goes one call deeper per folder level, and a tree 2000
+        // levels deep overflowed the main thread's 1 MB; Windows allows paths of 32767 characters, some 16000 levels.
+        // The stack is reserved, not used, until needed)
+        std::thread::scope(|sc| {
+            std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(sc, || walk(&p, &name, &mut list)).map_err(|e| e.to_string())?.join().map_err(|_| "internal error: the folder walk failed".to_string())?
+        })?;
     }
     let mut seen = std::collections::HashSet::new();
     for (rel, _, _) in &list {
@@ -614,8 +634,8 @@ pub fn prepare(list: &[(String, PathBuf, bool)], prior: Option<&Prior>, opt: &Op
         let (rel, disk, dir) = &list[i];
         crate::progress::item(rel);
         crate::progress::phase_add(1);
-        let md = std::fs::metadata(disk).map_err(|e| format!("{}: {e}", disk.display()))?;
-        let d = if *dir { Vec::new() } else { std::fs::read(disk).map_err(|e| format!("{}: {e}", disk.display()))? };
+        let md = std::fs::metadata(disk).map_err(|e| format!("{}: {e}", shown(disk)))?;
+        let d = if *dir { Vec::new() } else { std::fs::read(disk).map_err(|e| format!("{}: {e}", shown(disk)))? };
         let c = crc32(&d);
         let sec = if opt.acl { sysmeta::security(disk) } else { None };
         Ok((md, d, c, sec))
@@ -687,6 +707,7 @@ pub fn prepare(list: &[(String, PathBuf, bool)], prior: Option<&Prior>, opt: &Op
     };
     let mut uorder: Vec<usize> = (0..data.len()).collect();
     uorder.sort_by_key(|&i| std::cmp::Reverse(cost(i)));
+    crate::precomp::remember_rebuilds(); // (exp 228: for the check below)
     let exploded_o: Vec<(Vec<u8>, Vec<Unit>)> = par_map(data.len(), wide, |k| {
         let i = uorder[k];
         if twin[i].is_some() {
@@ -697,7 +718,7 @@ pub fn prepare(list: &[(String, PathBuf, bool)], prior: Option<&Prior>, opt: &Op
         }
         let check = |recipe: &[u8], units: &[Unit]| {
             let parts: Vec<&[u8]> = units.iter().map(|u| &u.data[..]).collect();
-            implode_parts(&parts, recipe).map(|d| d == data[i]).unwrap_or(false)
+            implode_check(&parts, recipe, &data[i])
         };
         let _busy = crate::progress::item_active(&entries[i].path, data[i].len() as u64);
         let (mut recipe, mut units) = explode(&data[i], &exts[i], true);
@@ -712,7 +733,7 @@ pub fn prepare(list: &[(String, PathBuf, bool)], prior: Option<&Prior>, opt: &Op
             }
             if !check(&recipe, &units) {
                 eprintln!("sloot: {}: rebuild check failed, stored without unwrapping", entries[i].path);
-                return (Vec::new(), vec![Unit { data: data[i].clone(), key: None, depth: MAX_DEPTH, hint: None }]);
+                return (Vec::new(), vec![Unit { user: data[i].len() as u64, data: data[i].clone(), key: None, depth: MAX_DEPTH, hint: None }]);
             }
         }
         (recipe, units)
@@ -729,13 +750,24 @@ pub fn prepare(list: &[(String, PathBuf, bool)], prior: Option<&Prior>, opt: &Op
         file_units.push((units.len(), us.len()));
         units.extend(us);
     }
-    // bytes of the user's file per unwrapped byte of each unit (its file's size over its units' total): blocks are
-    // built from unwrapped units, the live ratio reports against the files as the user knows them
+    // bytes of the user's file per unwrapped byte of each unit: blocks are built from unwrapped units, the live
+    // ratio reports against the files as the user knows them. Each unit counts the bytes it came from (an inflated
+    // stream: its compressed size), not an even share: a PDF's 50 MB of images that stayed as they were, beside 16 MB
+    // of text inflated from 3 MB, read "109 %" while the images were coded.
     let mut uscale = vec![1f64; units.len()];
     for (i, &(a, n)) in file_units.iter().enumerate() {
-        let unw: usize = units[a..a + n].iter().map(|u| u.data.len()).sum();
-        for s in &mut uscale[a..a + n] {
-            *s = if unw > 0 { entries[i].size as f64 / unw as f64 } else { 1.0 };
+        let us = &units[a..a + n];
+        let unw: usize = us.iter().map(|u| u.data.len()).sum();
+        let from: u64 = us.iter().map(|u| u.user).sum();
+        for (k, s) in uscale[a..a + n].iter_mut().enumerate() {
+            let u = &us[k];
+            *s = if from > 0 && !u.data.is_empty() {
+                u.user as f64 * entries[i].size as f64 / from as f64 / u.data.len() as f64
+            } else if unw > 0 {
+                entries[i].size as f64 / unw as f64
+            } else {
+                1.0
+            };
         }
     }
 
@@ -1260,6 +1292,52 @@ pub fn is_v2(b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unused_names_keep_the_extension() {
+        let mut taken: std::collections::HashSet<String> = [name_key("a\u{fffd}b.txt")].into_iter().collect();
+        assert_eq!(unused_name("a\u{fffd}b.txt".into(), &mut taken), "a\u{fffd}b (2).txt");
+        assert_eq!(unused_name("a\u{fffd}b.txt".into(), &mut taken), "a\u{fffd}b (3).txt");
+        assert_eq!(unused_name(".x\u{fffd}".into(), &mut taken), ".x\u{fffd}");
+        if cfg!(windows) {
+            // the same name in other case is the same name on Windows
+            assert_eq!(unused_name("A\u{fffd}B.TXT".into(), &mut taken), "A\u{fffd}B (4).TXT");
+        }
+    }
+
+    #[test]
+    fn shown_paths_lose_the_long_path_prefix() {
+        assert_eq!(shown(Path::new(r"\\?\C:\a\b.txt")), r"C:\a\b.txt");
+        assert_eq!(shown(Path::new(r"\\?\UNC\srv\share\x")), r"\\srv\share\x");
+        assert_eq!(shown(Path::new("rel/x")), "rel/x");
+    }
+
+    /// exp 228: the check after unwrapping takes streams rebuilt before from the file's own bytes only where their
+    /// hash matches, so it still catches a file that differs inside a stream or around it.
+    #[test]
+    fn check_reuses_rebuilds_but_still_sees_changes() {
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::Write;
+        crate::precomp::remember_rebuilds();
+        let text: Vec<u8> = (0..4000u32).flat_map(|i| format!("line {i} of a test text, {} ", i * 7 % 13).into_bytes()).collect();
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+        z.write_all(&text).unwrap();
+        let z = z.finish().unwrap();
+        let mut data = b"head of the file ".to_vec();
+        let at = data.len();
+        data.extend_from_slice(&z);
+        data.extend_from_slice(b" and its tail");
+        let (recipe, units) = explode(&data, "bin", true);
+        assert!(!recipe.is_empty(), "the zlib stream is unwrapped");
+        let parts: Vec<&[u8]> = units.iter().map(|u| &u.data[..]).collect();
+        assert!(implode_check(&parts, &recipe, &data));
+        assert_eq!(implode_parts(&parts, &recipe).unwrap(), data);
+        for k in [at + z.len() / 2, 3, data.len() - 2] {
+            let mut bad = data.clone();
+            bad[k] ^= 1;
+            assert!(!implode_check(&parts, &recipe, &bad), "a change at {k} is seen");
+        }
+    }
 
     fn dir(p: &str) -> Entry {
         Entry { path: p.into(), dir: true, size: 0, mtime_ms: 0, attrs: 0, ctime_ms: 0, sd: 0, crc: 0, recipe: Vec::new(), extents: Vec::new() }

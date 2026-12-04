@@ -11,7 +11,7 @@ use crate::settings::{Settings, Theme};
 use crate::style;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
 
@@ -148,6 +148,7 @@ enum Act {
     EncryptDlg,
     DecryptDlg,
     Benchmark,
+    Jobs,
     About,
     Theme(Theme),
     Quit,
@@ -177,6 +178,7 @@ pub struct App {
     /// temporary file holding the comment being saved (removed when that job ends)
     comment_file: Option<PathBuf>,
     show_settings: bool,
+    show_jobs: bool,
     show_about: bool,
     #[cfg(any(windows, target_os = "linux"))]
     large_pages: crate::largepages::State,
@@ -218,6 +220,7 @@ impl App {
             props: Default::default(),
             comment_file: None,
             show_settings: false,
+            show_jobs: false,
             show_about: false,
             #[cfg(any(windows, target_os = "linux"))]
             large_pages: Default::default(),
@@ -302,15 +305,26 @@ impl App {
         self.hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
         // (a drag out of this window that ended on it drops our own temporary files: ignored)
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty() && !drag::is_ours(p)).collect());
-        if dropped.is_empty() || self.busy() {
+        if dropped.is_empty() {
             return;
         }
+        // (a job on the open archive only holds back what would change or replace that archive: new archives and
+        // extractions of other archives join the queue; before, every drop was ignored while such a job ran)
+        let busy = self.busy();
+        let archives = dropped.iter().filter(|p| archive::is_archive(p)).count();
         if let Some(n) = &mut self.new {
             n.add(dropped);
-        } else if dropped.len() == 1 && archive::is_archive(&dropped[0]) {
+        } else if archives > 1 && archives == dropped.len() {
+            self.extract_many(ctx, dropped);
+        } else if dropped.len() == 1 && archives == 1 {
+            if busy {
+                self.error = Some("A job is still working on the open archive. Drop this one again when it is done, or drop several archives to extract them.".into());
+                return;
+            }
             self.start_open(ctx, dropped[0].clone(), None);
-        } else if dropped.iter().all(|p| !archive::is_archive(p)) {
-            if self.dialog.is_none()
+        } else if archives == 0 {
+            if !busy
+                && self.dialog.is_none()
                 && let Some((_, _, _, true, needs_pw)) = self.edit_target()
             {
                 let name = self.open.as_ref().map(|o| style::file_name(&o.path)).unwrap_or_default();
@@ -319,7 +333,7 @@ impl App {
             }
             self.new = Some(NewArchive::new(&self.settings, dropped, self.exe.clone()));
         } else {
-            self.error = Some(format!("Drop one .{} archive to open it, or files and folders to archive them.", archive::EXT));
+            self.error = Some(format!("Drop one .{} archive to open it, several to extract them, or files and folders to archive them.", archive::EXT));
         }
     }
 
@@ -335,20 +349,45 @@ impl App {
 
     // ---------- jobs ----------
 
-    fn start_job(&mut self, ctx: &egui::Context, title: String, tag: JobTag, exe: PathBuf, cmd: cli::Cmd, part: Option<(PathBuf, PathBuf)>) {
-        let job = Job::start(ctx, title, tag, exe, cmd, self.settings.low_priority, part);
-        self.push_job(job);
+    /// False: refused (`push_job`).
+    fn start_job(&mut self, ctx: &egui::Context, title: String, tag: JobTag, exe: PathBuf, cmd: cli::Cmd, part: Option<(PathBuf, PathBuf)>) -> bool {
+        let job = Job::new(ctx, title, tag, exe, cmd, self.settings.low_priority, part);
+        self.push_job(job)
     }
 
-    fn push_job(&mut self, mut job: Job) {
-        job.stack = self.jobs.len();
-        self.jobs.push(std::sync::Arc::new(std::sync::Mutex::new(job)));
+    /// Into the queue: it starts at once when fewer jobs than `at_once` run; otherwise it waits without a window
+    /// (the Jobs window and the status bar show it).
+    fn push_job(&mut self, mut job: Job) -> bool {
+        // two jobs writing the same archive (making it, changing it, repairing it) would undo each other's work, each
+        // reporting success: the second is refused while the first is queued or running
+        if let Some(out) = writes(&job.tag) {
+            let clash = self.jobs.iter().any(|j| {
+                let j = cli::job_lock(j);
+                j.finish().is_none() && writes(&j.tag).is_some_and(|p| same_file(p, out))
+            });
+            if clash {
+                self.error = Some(format!("{} is already being written by another job. Try again when it is done.", style::file_name(out)));
+                return false;
+            }
+        }
+        cli::set_at_once(self.settings.at_once);
+        job.hidden = cli::queue_full();
+        job.stack = self.jobs.iter().filter(|j| !cli::job_lock(j).hidden).count();
+        let j = std::sync::Arc::new(std::sync::Mutex::new(job));
+        cli::track(&j);
+        self.jobs.push(j);
+        cli::pump_queue();
+        true
     }
 
     /// A job that works on the open archive (extract, test, edit ...) is on screen: such actions wait for it.
     /// Creating archives does not count, so a new archive can be started while another is being made.
     fn busy(&self) -> bool {
-        self.jobs.iter().any(|j| !matches!(cli::job_lock(j).tag, JobTag::Create(_)))
+        // (a finished job listed in the Jobs window holds nothing)
+        self.jobs.iter().any(|j| {
+            let j = cli::job_lock(j);
+            !matches!(j.tag, JobTag::Create(_)) && !(j.hidden && j.finish().is_some())
+        })
     }
 
     /// What the open archive needs to run an action: (path, program, password, is a folder archive).
@@ -381,6 +420,29 @@ impl App {
             cli::single_extract_cmd(&path, &out)
         };
         self.start_job(ctx, format!("Extracting {}", name), JobTag::Extract(dir), exe, cmd, None);
+    }
+
+    /// Several archives dropped: one folder is asked for, and each archive is extracted into a folder of its own name
+    /// there (a one-file archive gives one file of its name), one job each in the queue. An encrypted archive's job
+    /// stops and says so: it is opened to type the password.
+    fn extract_many(&mut self, ctx: &egui::Context, archives: Vec<PathBuf>) {
+        let Some(exe) = self.exe.clone() else {
+            self.error = Some(MISSING.into());
+            return;
+        };
+        let mut dlg = rfd::FileDialog::new().set_title(format!("Extract {} archives to", archives.len()));
+        let start = if self.settings.last_dir.is_empty() { archives[0].parent().map(|p| p.display().to_string()).unwrap_or_default() } else { self.settings.last_dir.clone() };
+        if !start.is_empty() {
+            dlg = dlg.set_directory(&start);
+        }
+        let Some(dir) = dlg.pick_folder() else { return };
+        self.settings.last_dir = dir.display().to_string();
+        self.settings.save();
+        for (a, (out, folder)) in archives.iter().zip(many_targets(&archives, &dir, |p| archive::probe(p).folder)) {
+            let cmd = if folder { cli::extract_cmd(a, &out, None) } else { cli::single_extract_cmd(a, &out) };
+            let shown = if folder { out.clone() } else { dir.clone() };
+            self.start_job(ctx, format!("Extracting {}", style::file_name(a)), JobTag::Extract(shown), exe.clone(), cmd, None);
+        }
     }
 
     /// Right click > Extract: unpack just these entries (and what is below a folder) into a folder to choose.
@@ -420,6 +482,10 @@ impl App {
             self.error = Some("Dragging out works on folder archives (sloot a); use Extract for a one-file archive.".into());
             return;
         }
+        if let Some(p) = drag::name_clash(&paths) {
+            self.error = Some(format!("{} has the same name on Windows as another dragged item (they differ only in letter case or in characters Windows does not allow). Use Extract instead.", p.trim_end_matches('/')));
+            return;
+        }
         let dir = match drag::new_temp() {
             Ok(d) => d,
             Err(e) => {
@@ -427,10 +493,18 @@ impl App {
                 return;
             }
         };
-        let files: Vec<PathBuf> = paths.iter().map(|p| p.split('/').fold(dir.clone(), |d, c| d.join(c))).collect();
-        let what = if paths.len() == 1 { paths[0].rsplit('/').next().unwrap_or("").to_string() } else { format!("{} items", paths.len()) };
+        // (named as `sloot x` writes them: on Windows some names are rewritten, and two that land on one name are not
+        // dragged)
+        let files: Vec<PathBuf> = paths.iter().map(|p| drag::disk_path(p).split('/').fold(dir.clone(), |d, c| d.join(c))).collect();
         let cmd = cli::extract_only_cmd(&path, &dir, secret_str(&pw), &paths, "");
-        self.start_job(ctx, format!("Preparing {what} to drag"), JobTag::DragOut(files), exe, cmd, None);
+        let low = self.settings.low_priority;
+        // the drag starts now; the files are unpacked when they are dropped (and not at all for a cancelled drag)
+        let r = drag::drag_files(&files, &mut |tick| cli::run_waiting(&exe, &cmd, low, tick));
+        drag::clean_later(dir);
+        if let Err(e) = r {
+            self.error = Some(e);
+        }
+        let _ = ctx;
     }
 
     fn test(&mut self, ctx: &egui::Context) {
@@ -481,8 +555,10 @@ impl App {
 
     /// Start an edit command on the open archive; the list is read again when it succeeds.
     fn run_edit(&mut self, ctx: &egui::Context, title: String, tag: JobTag, cmd: cli::Cmd, exe: PathBuf, new_pw: Option<Option<Secret>>) {
-        self.edit_pw = new_pw;
-        self.start_job(ctx, title, tag, exe, cmd, None);
+        // (the new password is kept only for a job that was queued)
+        if self.start_job(ctx, title, tag, exe, cmd, None) {
+            self.edit_pw = new_pw;
+        }
     }
 
     /// The password to use: what was typed in the dialog, else the one the archive was opened with.
@@ -575,7 +651,10 @@ impl App {
             return;
         }
         let cmd = cli::comment_cmd(&path, &file, secret_str(&pw));
-        self.start_job(ctx, format!("Saving comment of {}", style::file_name(&path)), JobTag::Edit(path.clone()), exe, cmd, None);
+        if !self.start_job(ctx, format!("Saving comment of {}", style::file_name(&path)), JobTag::Edit(path.clone()), exe, cmd, None) {
+            let _ = std::fs::remove_file(&file);
+            return; // the draft stays
+        }
         self.comment_file = Some(file);
         self.props.draft = None;
     }
@@ -586,12 +665,13 @@ impl App {
             return;
         };
         let out = n.output_path();
-        // two jobs writing the same archive would share one temporary file
+        // two jobs writing the same archive would share one temporary file (`push_job` refuses the second; checked
+        // here too so that nothing is set up for it)
         if self.jobs.iter().any(|j| {
             let j = cli::job_lock(j);
-            matches!(&j.tag, JobTag::Create(p) if *p == out) && j.finish().is_none()
+            j.finish().is_none() && writes(&j.tag).is_some_and(|p| same_file(p, &out))
         }) {
-            self.error = Some(format!("{} is already being created.", style::file_name(&out)));
+            self.error = Some(format!("{} is already being written by another job. Try again when it is done.", style::file_name(&out)));
             return;
         }
         if let Some(d) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -608,11 +688,30 @@ impl App {
         let _ = std::fs::remove_file(&part);
         let cmd = cli::create_cmd(&part, &n.inputs, &n.opts());
         let title = format!("Creating {}", style::file_name(&out));
-        let job = Job::start(ctx, title, JobTag::Create(out.clone()), exe, cmd, n.low_priority(), Some((part, out)));
+        let job = Job::new(ctx, title, JobTag::Create(out.clone()), exe, cmd, n.low_priority(), Some((part, out)));
         self.push_job(job);
     }
 
     // ---------- the frame ----------
+}
+
+/// The archive a job writes, if it writes one.
+fn writes(tag: &JobTag) -> Option<&Path> {
+    match tag {
+        JobTag::Create(p) | JobTag::Edit(p) | JobTag::Repair(p) => Some(p),
+        JobTag::Extract(_) | JobTag::Test => None,
+    }
+}
+
+/// The same file: the same path, ignoring case on Windows, or two paths that lead to the same existing file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    if a == b || cfg!(windows) && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase() {
+        return true;
+    }
+    matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+impl App {
 
     fn menu(&mut self, ui: &mut egui::Ui) -> Act {
         let mut act = Act::None;
@@ -727,6 +826,10 @@ impl App {
                     }
                 });
                 ui.menu_button("Tools", |ui| {
+                    if ui.button("Jobs...").on_hover_text("Every job: running, waiting in the queue, finished").clicked() {
+                        act = Act::Jobs;
+                        ui.close();
+                    }
                     if ui.button("Benchmark...").on_hover_text("Speed tests: every compression profile on generated data, and every encryption cipher").clicked() {
                         act = Act::Benchmark;
                         ui.close();
@@ -789,6 +892,7 @@ impl App {
             Act::EncryptDlg => self.open_dialog(Kind::Encrypt { pw2: Secret::default(), cipher: 0, show_names: false }),
             Act::DecryptDlg => self.open_dialog(Kind::Decrypt),
             Act::Settings => self.show_settings = true,
+            Act::Jobs => self.show_jobs = true,
             Act::Benchmark => {
                 if self.bench.is_none() {
                     self.bench = Some(Default::default());
@@ -808,12 +912,24 @@ impl App {
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("status").show(ui, |ui| {
-            // jobs in the background: their progress, and the way back to their windows
+            // jobs without a window (background, or from the queue): their progress and the way back to their
+            // windows; past three, the Jobs window has the rest
+            let mut shown = 0;
+            let (mut more, mut waiting) = (0, 0);
             for j in &self.jobs {
                 let mut j = cli::job_lock(j);
-                if !j.background {
+                if j.waiting() {
+                    waiting += 1;
                     continue;
                 }
+                if !(j.background || j.hidden) || j.finish().is_some() {
+                    continue;
+                }
+                if shown == 3 {
+                    more += 1;
+                    continue;
+                }
+                shown += 1;
                 let (pct, text) = j.brief();
                 ui.horizontal(|ui| {
                     if ui.button("Show").clicked() {
@@ -824,6 +940,28 @@ impl App {
                     }
                     ui.add(egui::ProgressBar::new(pct / 100.0).desired_width(120.0).desired_height(12.0));
                     ui.label(text);
+                });
+            }
+            let done = self.jobs.iter().filter(|j| {
+                let j = cli::job_lock(j);
+                j.hidden && j.finish().is_some()
+            }).count();
+            if more + waiting + done > 0 {
+                ui.horizontal(|ui| {
+                    let mut t = Vec::new();
+                    if more > 0 {
+                        t.push(format!("{more} more running"));
+                    }
+                    if waiting > 0 {
+                        t.push(format!("{waiting} waiting"));
+                    }
+                    if done > 0 {
+                        t.push(format!("{done} finished"));
+                    }
+                    if ui.button("Jobs...").clicked() {
+                        self.show_jobs = true;
+                    }
+                    ui.label(t.join(", "));
                 });
             }
             ui.horizontal(|ui| {
@@ -1076,12 +1214,11 @@ impl App {
         // the running (or just finished) jobs, each in its own window
         // (archive to open, made by a Create job: then it does not take the edit password)
         let mut open_created: Option<(PathBuf, bool)> = None;
-        let mut drag_files: Option<Vec<PathBuf>> = None;
         let mut closed: Vec<usize> = Vec::new();
         for i in 0..self.jobs.len() {
             let me = self.jobs[i].clone();
             let mut job = cli::job_lock(&me);
-            let mut close = job.window(ctx, &me);
+            let close = job.window(ctx, &me);
             if !job.handled
                 && let Some(f) = job.finish()
             {
@@ -1103,13 +1240,6 @@ impl App {
                 {
                     open_created = Some((p.clone(), create));
                 }
-                // files ready: the progress window goes, the drag starts (a failure stays on screen)
-                if f.ok
-                    && let JobTag::DragOut(files) = &tag
-                {
-                    drag_files = Some(files.clone());
-                    close = true;
-                }
             }
             if close {
                 closed.push(i);
@@ -1121,11 +1251,6 @@ impl App {
         // a new archive finished while another job works on the open one: leave the open one alone
         if matches!(open_created, Some((_, true))) && self.busy() {
             open_created = None;
-        }
-        if let Some(files) = drag_files {
-            if let Err(e) = drag::drag_files(&files) {
-                self.error = Some(e);
-            }
         }
         if let Some((p, create)) = open_created {
             // an edited archive is read again with the password it was opened with
@@ -1173,6 +1298,9 @@ impl App {
         }
         if self.show_settings {
             self.settings_window(ctx);
+        }
+        if self.show_jobs {
+            self.jobs_window(ctx);
         }
         if self.show_about {
             self.about_window(ctx);
@@ -1295,6 +1423,25 @@ struct Row {
     method: String,
     modified: String,
     kind: String,
+}
+
+/// Where each of several dropped archives is extracted, and whether it is a folder archive: `dir/<its name without
+/// .sloot>`, with ` (2)`, ` (3)` when two have the same name (from different folders).
+fn many_targets(archives: &[PathBuf], dir: &Path, is_folder: impl Fn(&Path) -> bool) -> Vec<(PathBuf, bool)> {
+    let mut taken = std::collections::HashSet::new();
+    archives
+        .iter()
+        .map(|a| {
+            let stem = a.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "output".into());
+            let mut name = stem.clone();
+            let mut n = 1;
+            while !taken.insert(name.to_lowercase()) {
+                n += 1;
+                name = format!("{stem} ({n})");
+            }
+            (dir.join(name), is_folder(a))
+        })
+        .collect()
 }
 
 fn parent(p: &str) -> &str {
@@ -1612,6 +1759,104 @@ fn table(ui: &mut egui::Ui, v: &mut View, entries: &[Entry], cols: &mut Vec<Col>
 }
 
 impl App {
+    /// Every job: running, waiting, finished. Start a waiting one now, pause, cancel, show its window, clear the
+    /// finished ones, and how many run at once.
+    fn jobs_window(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut remove: Vec<usize> = Vec::new();
+        let mut at_once = self.settings.at_once;
+        egui::Window::new("Jobs").open(&mut open).default_width(560.0).resizable(true).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Jobs at once");
+                ui.add(egui::DragValue::new(&mut at_once).range(0..=16))
+                    .on_hover_text("How many jobs run side by side; the rest wait their turn. 0 = no limit. Each job already uses every core, so 1 is usually fastest overall and needs the least memory");
+                if at_once == 0 {
+                    ui.label(egui::RichText::new("no limit").weak());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Clear finished").clicked() {
+                        for (i, j) in self.jobs.iter().enumerate() {
+                            let j = cli::job_lock(j);
+                            if j.finish().is_some() && j.handled && (j.hidden || j.background) {
+                                remove.push(i);
+                            }
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            if self.jobs.is_empty() {
+                ui.label(egui::RichText::new("No jobs.").weak());
+            }
+            egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
+                for (i, j) in self.jobs.iter().enumerate() {
+                    let mut j = cli::job_lock(j);
+                    ui.horizontal(|ui| {
+                        let fin = j.finish();
+                        match &fin {
+                            None if j.waiting() => {
+                                ui.add(egui::ProgressBar::new(0.0).desired_width(90.0).desired_height(12.0).text("waiting"));
+                            }
+                            None => {
+                                let (pct, _) = j.brief();
+                                ui.add(egui::ProgressBar::new(pct / 100.0).desired_width(90.0).desired_height(12.0).text(format!("{pct:.0}%")));
+                            }
+                            Some(f) if f.cancelled => {
+                                ui.colored_label(style::ERR, "Cancelled");
+                            }
+                            Some(f) if f.ok => {
+                                ui.colored_label(style::OK, "Done");
+                            }
+                            Some(_) => {
+                                ui.colored_label(style::ERR, "Failed");
+                            }
+                        }
+                        let text = match &fin {
+                            None => j.brief().1,
+                            Some(f) => format!("{}: {}", j.title, f.message),
+                        };
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if fin.is_some() {
+                                if (j.hidden || j.background) && ui.button("Close").clicked() {
+                                    remove.push(i);
+                                }
+                            } else {
+                                if ui.button("Cancel").clicked() {
+                                    j.cancel();
+                                }
+                                if j.waiting() {
+                                    if ui.button("Start now").on_hover_text("Start it beside the running jobs").clicked() {
+                                        j.launch();
+                                    }
+                                } else {
+                                    if ui.button(if j.paused() { "Resume" } else { "Pause" }).clicked() {
+                                        j.toggle_pause();
+                                    }
+                                    if (j.hidden || j.background) && ui.button("Show").clicked() {
+                                        j.set_background(false);
+                                    }
+                                }
+                            }
+                            ui.add(egui::Label::new(text).truncate());
+                        });
+                    });
+                }
+            });
+        });
+        if at_once != self.settings.at_once {
+            self.settings.at_once = at_once;
+            self.settings.save();
+            cli::set_at_once(at_once);
+            cli::pump_queue();
+        }
+        remove.sort_unstable();
+        remove.dedup();
+        for i in remove.into_iter().rev() {
+            self.jobs.remove(i);
+        }
+        self.show_jobs = open;
+    }
+
     /// Closing the main window while a job runs asks first: quitting stops the jobs and removes their partial archives.
     fn quit_check(&mut self, ctx: &egui::Context) {
         let running = self.jobs.iter().filter(|j| cli::job_lock(j).finish().is_none()).count();
@@ -1693,6 +1938,8 @@ impl eframe::App for App {
         #[cfg(not(any(windows, target_os = "linux")))]
         let _ = locked;
         self.quit_check(&ctx);
+        cli::set_at_once(self.settings.at_once);
+        cli::pump_queue();
         self.poll_open();
         if self.pending_test && matches!(self.open.as_ref().map(|o| &o.state), Some(State::Ready(_))) && !self.locked() {
             self.test(&ctx);
@@ -1718,6 +1965,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         #[cfg(any(windows, target_os = "linux"))]
         crate::tray::remove();
+        crate::drag::clean_mine();
         // running jobs are stopped (their partial archives are removed)
         let running: Vec<&cli::JobRef> = self.jobs.iter().filter(|j| cli::job_lock(j).finish().is_none()).collect();
         if !running.is_empty() {
@@ -1737,6 +1985,17 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Jobs that write one archive are told apart by path; case does not count on Windows.
+    #[test]
+    fn one_archive_written_by_one_job() {
+        use std::path::Path;
+        assert!(super::same_file(Path::new("/x/a.sloot"), Path::new("/x/a.sloot")));
+        assert!(!super::same_file(Path::new("/x/a.sloot"), Path::new("/x/b.sloot")));
+        assert_eq!(super::same_file(Path::new("/x/A.sloot"), Path::new("/x/a.sloot")), cfg!(windows));
+        assert!(super::writes(&crate::cli::JobTag::Edit("/x/a.sloot".into())).is_some());
+        assert!(super::writes(&crate::cli::JobTag::Test).is_none());
+    }
 
     fn e(path: &str, dir: bool, size: u64, packed: Option<u64>) -> Entry {
         Entry { path: path.into(), is_dir: dir, size, modified: String::new(), packed, crc: None, method: String::new() }
@@ -1760,6 +2019,16 @@ mod tests {
         // a search lists matches from the whole archive with full paths
         let found: Vec<String> = rows_of(&list, "", "y.t").into_iter().map(|r| r.name).collect();
         assert_eq!(found, ["a/sub/y.txt"]);
+    }
+
+    #[test]
+    fn several_archives_get_folders_of_their_own() {
+        let a: Vec<PathBuf> = ["a/x.sloot", "b/X.sloot", "c/notes.txt.sloot", "d/x.sloot"].iter().map(PathBuf::from).collect();
+        let t = many_targets(&a, Path::new("out"), |p| !p.to_string_lossy().contains("notes"));
+        let names: Vec<String> = t.iter().map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["x", "X (2)", "notes.txt", "x (3)"]);
+        assert_eq!(t.iter().map(|x| x.1).collect::<Vec<_>>(), [true, true, false, true]);
+        assert!(t.iter().all(|(p, _)| p.parent() == Some(Path::new("out"))));
     }
 
     #[test]

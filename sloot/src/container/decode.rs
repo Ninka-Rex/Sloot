@@ -155,6 +155,7 @@ pub fn leaves(s: &Stream, role: &str, out: &mut Vec<(String, String, u64, usize)
         M_LZ | M_LZFAR => out.push((role.into(), "lz".into(), s.raw_len, s.payload.len())),
         M_BROT => out.push((role.into(), "brotli".into(), s.raw_len, s.payload.len())),
         M_LZMA => out.push((role.into(), "lzma".into(), s.raw_len, s.payload.len())),
+        M_PIX => out.push((role.into(), "samples".into(), s.raw_len, s.payload.len())),
         M_FSTAG => out.push((role.into(), format!("{}x{}", fast_name(&s.params), s.params.get(7).copied().unwrap_or(0)), s.raw_len, s.payload.len())),
         M_PPM => out.push((role.into(), "ppm".into(), s.raw_len, s.payload.len())),
         M_BWT => out.push((role.into(), "bwt".into(), s.raw_len, s.payload.len())),
@@ -185,6 +186,7 @@ pub fn decode_stream(s: &Stream) -> Result<Vec<u8>, String> {
         M_LZ => crate::lz::decompress(&s.params, &s.payload, s.raw_len as usize)?,
         M_BROT => super::brotli_unpack(&s.payload, s.raw_len as usize)?,
         M_LZMA => super::lzma_unpack(&s.params, &s.payload, s.raw_len as usize)?,
+        M_PIX => crate::pix::decompress(&s.params, &s.payload, s.raw_len as usize)?,
         M_FSTAG => {
             crate::archive::with_extra(crate::fast::stag_mem_params(&s.params, s.raw_len as usize), || crate::fast::stag_decompress(&s.params, &s.payload, s.raw_len as usize))?
         }

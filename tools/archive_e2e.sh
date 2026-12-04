@@ -33,6 +33,22 @@ for i in range(2000, 2600): b[i]^=0x5A
 open(p,'wb').write(b)" "$W/d.sloot"
 "$EXE" x "$W/d.sloot" "$W/dx" 2>"$W/log" && same "$IN" "$W/dx/$name" && ok "extract of damaged archive (repaired in memory)" || bad "damaged extract: $(tail -1 "$W/log")"
 "$EXE" repair "$W/d.sloot" 2>/dev/null && cmp -s "$W/d.sloot" "$W/p.sloot" && ok "repair restores the file" || bad "repair"
+# without a recovery record: the damaged files are named and left out, the others are written and exact
+"$EXE" a -p fastest "$W/n.sloot" "$IN" 2>/dev/null
+python -c "
+import sys
+p=sys.argv[1]; b=bytearray(open(p,'rb').read())
+b[len(b)//3]^=0x5A
+open(p,'wb').write(b)" "$W/n.sloot"
+if "$EXE" x "$W/n.sloot" "$W/nx" 2>"$W/log"; then
+    bad "damaged archive without a record: extract said OK"
+elif ! grep -q "could not be rebuilt" "$W/log"; then
+    bad "damaged archive without a record: $(tail -1 "$W/log")"
+else
+    wrong=0
+    while IFS= read -r f; do cmp -s "$f" "$IN/${f#"$W/nx/$name/"}" || wrong=1; done < <(find "$W/nx/$name" -type f 2>/dev/null)
+    [ $wrong = 0 ] && ok "damaged archive without a record: the intact files are written, the damaged ones named" || bad "a written file differs"
+fi
 "$EXE" comment "$W/p.sloot" "second comment" 2>/dev/null; "$EXE" l "$W/p.sloot" 2>&1 | grep -q "second comment" && ok "comment changed" || bad "comment change"
 "$EXE" t "$W/p.sloot" 2>/dev/null && "$EXE" l "$W/p.sloot" 2>&1 | grep -q "recovery record" && ok "record kept after update" || bad "record after update"
 
@@ -76,6 +92,11 @@ echo keep >"$W/cs.sloot-compact"
 "$EXE" compact "$W/cs.sloot" 2>/dev/null && [ "$(cat "$W/cs.sloot-compact")" = keep ] && ok "compact leaves other files alone" || bad "compact touched a user file"
 ls "$W"/*.sloot-tmp >/dev/null 2>&1 && bad "temp files left" || ok "no temp files left"
 
+echo "asking for encryption and not getting it is an error"
+"$EXE" a --password=x "$W/np.sloot" "$IN" 2>/dev/null && bad "--password without -e made an archive" || { [ -e "$W/np.sloot" ] && bad "--password without -e left a file" || ok "--password without -e refused"; }
+"$EXE" a -p fastest "$W/pl.sloot" "$ADD" 2>/dev/null; cp "$W/pl.sloot" "$W/pl.before"
+"$EXE" a -e --password=x "$W/pl.sloot" "$IN" 2>/dev/null && bad "-e on an unencrypted archive added files" || { cmp -s "$W/pl.sloot" "$W/pl.before" && ok "-e on an unencrypted archive refused, archive unchanged" || bad "archive changed"; }
+
 echo "adding files keeps the archive's own settings"
 # (exp 180: "a" without -p on a normal archive coded the new files as high and lost them on the next open)
 addname=$(basename "$ADD")
@@ -94,6 +115,13 @@ echo "self-extracting"
 "$EXE" x --password=pw2 "$W/s.exe" "$W/sx" 2>/dev/null && same "$IN" "$W/sx/$name" && ok "x on sfx" || bad "x on sfx"
 mkdir -p "$W/run" && cp "$W/s.exe" "$W/run/" && (cd "$W/run" && SLOOT_PASSWORD=pw2 ./s.exe </dev/null >/dev/null 2>&1) && same "$IN" "$W/run/$name" && ok "running the sfx unpacks" || bad "running the sfx"
 "$EXE" a "$W/s.exe" "$ADD" 2>/dev/null && bad "sfx changed" || ok "sfx refuses changes"
+
+echo "unpack safety"
+echo keep > "$W/afile"
+"$EXE" x "$W/add.sloot" "$W/afile" 2>"$W/log" && bad "unpacked into a file" || { grep -q "give a folder" "$W/log" && [ "$(cat "$W/afile")" = keep ] && ok "a file as the destination is refused" || bad "file as destination: $(tail -1 "$W/log")"; }
+mkdir -p "$W/self/src" && echo older > "$W/self/src/c.sloot"
+"$EXE" a "$W/self/new.sloot" "$W/self/src" 2>/dev/null && mv "$W/self/new.sloot" "$W/self/src/c.sloot"
+"$EXE" x "$W/self/src/c.sloot" "$W/self" 2>"$W/log" && bad "archive unpacked over itself" || { "$EXE" t "$W/self/src/c.sloot" >/dev/null 2>&1 && grep -q "not written over" "$W/log" && ok "an archive is not written over by its own contents" || bad "archive written over: $(tail -1 "$W/log")"; }
 
 [ $fail = 0 ] && echo "ALL OK" || echo "SOME FAILED"
 exit $fail

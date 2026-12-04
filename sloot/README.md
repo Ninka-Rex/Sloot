@@ -39,6 +39,7 @@ src/
 │   └── sysmeta.rs     file times, attributes, NTFS permissions, password prompt
 ├── container/         mod.rs picks methods and checks them; decode.rs reverses them
 ├── lz.rs ppm.rs bwt.rs   engines of the lighter profiles
+├── pix.rs             sample coder: pixels and audio under fastest
 ├── fast/              light context mixing (medium, high)
 │   ├── mod.rs         stream format and entry points
 │   ├── model.rs contexts.rs predict.rs mixer.rs   the model
