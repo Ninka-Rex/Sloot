@@ -1,0 +1,1208 @@
+//! Finding and running the `sloot` program: command lines, environment, background jobs with progress.
+//!
+//! Conventions: the password travels in the `SLOOT_PASSWORD`
+//! environment variable (never on the command line), extra knobs in `SLOOT_KNOBS`, and `SLOOT_PROGRESS=1` makes
+//! sloot print a live status line on stderr, which `parse_progress` reads.
+
+use crate::style;
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// (name for `-p`, label), in the order of `header::PROFILES` (a test checks).
+pub const PROFILES: &[(&str, &str)] = &[
+    ("fastest", "Fastest (~5x faster than normal)"),
+    ("fast", "Fast (Normal without JPEG / MP3 recompression)"),
+    ("normal", "Normal"),
+    ("medium", "Medium (~3x slower)"),
+    ("high", "High (~11x slower)"),
+    ("ultra", "Ultra (full model, ~100x slower)"),
+];
+
+/// Knob strings are `name=value,name=value`: names sloot knows, whole numbers.
+pub fn valid_knobs(s: &str) -> bool {
+    crate::header::parse(s).is_ok()
+}
+
+/// The parts of a knob string sloot knows (saved settings from an older build may name knobs that are gone).
+pub fn known_knobs(s: &str) -> String {
+    s.split(',').filter(|kv| !kv.trim().is_empty() && valid_knobs(kv)).collect::<Vec<_>>().join(",")
+}
+
+// ---------- finding the program ----------
+
+fn gui_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
+}
+
+fn plain_name() -> String {
+    format!("sloot{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// The highest `sloot-rev<N>[.exe]` in a folder (the frozen builds the Python GUI keeps next to itself).
+fn newest_rev(dir: &Path) -> Option<PathBuf> {
+    let mut best: Option<(u32, PathBuf)> = None;
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix("sloot-rev") else { continue };
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let Ok(n) = digits.parse::<u32>() else { continue };
+        if &rest[digits.len()..] != std::env::consts::EXE_SUFFIX {
+            continue;
+        }
+        if best.as_ref().is_none_or(|b| n > b.0) {
+            best = Some((n, e.path()));
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// True if `p` is this GUI's own executable. Running it as the compressor would start another GUI, which
+/// would do the same on its first listing: a chain of windows (user report: a settings path pointing at
+/// sloot-gui.exe, then a .sloot dropped on the window).
+pub fn is_self(p: &Path) -> bool {
+    let canon = |q: &Path| std::fs::canonicalize(q).ok();
+    match (canon(p), std::env::current_exe().ok().and_then(|e| canon(&e))) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Next to the GUI first, then the path from the settings, then PATH. Never the GUI itself.
+pub fn find_exe(configured: &str) -> Option<PathBuf> {
+    find_exe_any(configured).filter(|p| !is_self(p))
+}
+
+fn find_exe_any(configured: &str) -> Option<PathBuf> {
+    if let Some(dir) = gui_dir() {
+        let p = dir.join(plain_name());
+        if p.is_file() {
+            return Some(p);
+        }
+        if let Some(p) = newest_rev(&dir) {
+            return Some(p);
+        }
+    }
+    let c = configured.trim();
+    if !c.is_empty() {
+        let p = PathBuf::from(c);
+        if p.is_file() && !is_self(&p) {
+            return Some(p);
+        }
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|d| d.join(plain_name())).find(|p| p.is_file())
+}
+
+/// The build that made an archive can be a frozen `sloot-rev<N>` next to the GUI (or next to the default program).
+pub fn exe_for(default: &Path, rev: Option<u8>) -> PathBuf {
+    if let Some(r) = rev {
+        let name = format!("sloot-rev{}{}", r, std::env::consts::EXE_SUFFIX);
+        for d in [gui_dir(), default.parent().map(Path::to_path_buf)].into_iter().flatten() {
+            let p = d.join(&name);
+            if p.is_file() {
+                return p;
+            }
+        }
+    }
+    default.to_path_buf()
+}
+
+// ---------- command lines ----------
+
+/// Given when the user has not typed a password, so sloot never stops to ask on a terminal. An unencrypted
+/// archive ignores it; an encrypted one answers "wrong password" and the GUI asks.
+pub const NO_PASSWORD: &str = "sloot-gui:no-password-given";
+
+/// A password, or another value handed to sloot with one: wiped when dropped.
+pub type Secret = zeroize::Zeroizing<String>;
+
+pub struct Cmd {
+    pub args: Vec<OsString>,
+    pub env: Vec<(&'static str, Secret)>,
+}
+
+fn pw_env(password: Option<&str>) -> Vec<(&'static str, Secret)> {
+    vec![("SLOOT_PASSWORD", password.filter(|p| !p.is_empty()).unwrap_or(NO_PASSWORD).to_string().into())]
+}
+
+fn os(s: &str) -> OsString {
+    OsString::from(s)
+}
+
+/// `sloot l`: the listing (text on stdout).
+/// `sloot l`; with `details`, `-v`: one tab-separated line per entry with packed size, CRC-32 and method
+/// (builds before 56 do not know `-v`; the caller falls back to the plain listing).
+pub fn list_cmd(archive: &Path, password: Option<&str>, details: bool) -> Cmd {
+    let mut args = vec![os("l")];
+    if details {
+        args.push(os("-v"));
+    }
+    args.extend([os("--"), archive.into()]);
+    Cmd { args, env: pw_env(password) }
+}
+
+/// `sloot info`: leaf streams of a one-file archive (TSV on stdout, `settings: ...` on stderr).
+pub fn info_cmd(archive: &Path) -> Cmd {
+    Cmd { args: vec![os("info"), archive.into()], env: Vec::new() }
+}
+
+/// `sloot info` on a folder archive (build 61 and later): every block's leaf streams, same TSV.
+pub fn folder_info_cmd(archive: &Path, password: Option<&str>) -> Cmd {
+    Cmd { args: vec![os("info"), archive.into()], env: pw_env(password) }
+}
+
+/// `sloot x`: unpack a folder archive.
+pub fn extract_cmd(archive: &Path, dest: &Path, password: Option<&str>) -> Cmd {
+    Cmd { args: vec![os("x"), os("--"), archive.into(), dest.into()], env: pw_env(password) }
+}
+
+/// `sloot x --only=<path>...`: unpack just these entries (files or folders, archive paths) into `dest`.
+/// `from`: the archive folder being browsed; the entries land directly in `dest`, not under their whole path.
+pub fn extract_only_cmd(archive: &Path, dest: &Path, password: Option<&str>, only: &[String], from: &str) -> Cmd {
+    let mut args = vec![os("x")];
+    args.extend(only.iter().map(|p| os(&format!("--only={p}"))));
+    if !from.is_empty() {
+        args.push(os(&format!("--from={from}")));
+    }
+    args.extend([os("--"), archive.into(), dest.into()]);
+    Cmd { args, env: pw_env(password) }
+}
+
+/// `sloot t`: decode everything and check every checksum.
+pub fn test_cmd(archive: &Path, password: Option<&str>) -> Cmd {
+    Cmd { args: vec![os("t"), os("--"), archive.into()], env: pw_env(password) }
+}
+
+/// `sloot repair`: rebuild damaged bytes from the recovery record, in place (the old file is kept as `<name>-bak`).
+pub fn repair_cmd(archive: &Path) -> Cmd {
+    Cmd { args: vec![os("repair"), archive.into()], env: Vec::new() }
+}
+
+/// The profile name for the profile number an archive stores.
+pub fn profile_name(index: Option<usize>) -> Option<&'static str> {
+    crate::header::PROFILES.get(index?).copied()
+}
+
+/// `sloot a [-p profile] -- <archive> <paths...>`: add to an existing archive (same path = replaced).
+pub fn add_cmd(archive: &Path, paths: &[PathBuf], profile: Option<&str>, password: Option<&str>) -> Cmd {
+    let mut args = vec![os("a")];
+    if let Some(p) = profile {
+        args.extend([os("-p"), os(p)]);
+    }
+    args.extend([os("--"), archive.into()]);
+    args.extend(paths.iter().map(|p| p.clone().into_os_string()));
+    Cmd { args, env: pw_env(password) }
+}
+
+/// `sloot rm [--purge] -- <archive> <paths...>`: remove files or folders (archive paths as `sloot l` prints them);
+/// `purge`: their data too (the archive is rewritten).
+pub fn remove_cmd(archive: &Path, paths: &[String], password: Option<&str>, purge: bool) -> Cmd {
+    let mut args = vec![os("rm")];
+    if purge {
+        args.push(os("--purge"));
+    }
+    args.extend([os("--"), archive.into()]);
+    args.extend(paths.iter().map(|p| os(p)));
+    Cmd { args, env: pw_env(password) }
+}
+
+/// `sloot rr <archive> <percent>`: add or change the recovery record (0 removes it).
+pub fn rr_cmd(archive: &Path, percent: u32, password: Option<&str>) -> Cmd {
+    Cmd { args: vec![os("rr"), archive.into(), os(&percent.to_string())], env: pw_env(password) }
+}
+
+/// `sloot encrypt [-e=cipher] [--show-names] <archive>`; the new password goes in SLOOT_PASSWORD.
+pub fn encrypt_cmd(archive: &Path, cipher: &str, show_names: bool, password: &str) -> Cmd {
+    let mut args = vec![os("encrypt"), os(&format!("-e={cipher}"))];
+    if show_names {
+        args.push(os("--show-names"));
+    }
+    args.push(archive.into());
+    Cmd { args, env: vec![("SLOOT_PASSWORD", password.to_string().into())] }
+}
+
+/// `sloot decrypt <archive>`; the password goes in SLOOT_PASSWORD.
+pub fn decrypt_cmd(archive: &Path, password: &str) -> Cmd {
+    Cmd { args: vec![os("decrypt"), archive.into()], env: vec![("SLOOT_PASSWORD", password.to_string().into())] }
+}
+
+/// `sloot comment --comment-file=<file> -- <archive>`: set the archive comment from a file ("" clears it); a long
+/// text does not fit the Windows command line.
+pub fn comment_cmd(archive: &Path, comment_file: &Path, password: Option<&str>) -> Cmd {
+    let mut flag = OsString::from("--comment-file=");
+    flag.push(comment_file);
+    Cmd { args: vec![os("comment"), flag, os("--"), archive.into()], env: pw_env(password) }
+}
+
+/// `sloot d`: decompress a one-file archive (made by `sloot c`).
+pub fn single_extract_cmd(archive: &Path, out: &Path) -> Cmd {
+    Cmd { args: vec![os("d"), archive.into(), out.into()], env: Vec::new() }
+}
+
+#[derive(Clone, Default)]
+pub struct NewOpts {
+    pub profile: String,
+    pub password: Secret,
+    /// aes256 / chacha / twofish / serpent / camellia / threefish / cascade
+    pub cipher: String,
+    pub hide_names: bool,
+    /// recovery record percent ("" = none)
+    pub rr: String,
+    pub comment: String,
+    pub knobs: String,
+    pub threads: u32,
+    /// normal / low / idle
+    pub priority: String,
+    /// all / p / e / lpe
+    pub cores: String,
+}
+
+/// `sloot a [-p profile] [-e=cipher [--show-names]] [--rr=N] [--comment=text] -- <out> <inputs...>`
+pub fn create_cmd(out: &Path, inputs: &[PathBuf], o: &NewOpts) -> Cmd {
+    let mut args = vec![os("a")];
+    if !o.profile.is_empty() {
+        args.push(os("-p"));
+        args.push(os(&o.profile));
+    }
+    let mut env = Vec::new();
+    if !o.password.is_empty() {
+        args.push(os(&format!("-e={}", o.cipher)));
+        if !o.hide_names {
+            args.push(os("--show-names"));
+        }
+        env.push(("SLOOT_PASSWORD", o.password.clone()));
+    }
+    if !o.rr.is_empty() {
+        args.push(os(&format!("--rr={}", o.rr)));
+    }
+    if !o.comment.trim().is_empty() {
+        args.push(os(&format!("--comment={}", o.comment.trim())));
+    }
+    args.push(os("--"));
+    args.push(out.into());
+    args.extend(inputs.iter().map(|p| p.clone().into_os_string()));
+    // SLOOT_KNOBS goes in front of the profile's knobs (the first occurrence of a name wins)
+    let mut knobs = o.knobs.trim().replace(' ', "");
+    if o.threads > 0 {
+        if !knobs.is_empty() {
+            knobs.push(',');
+        }
+        knobs += &format!("threads={}", o.threads);
+    }
+    if !knobs.is_empty() {
+        env.push(("SLOOT_KNOBS", knobs.into()));
+    }
+    // sloot applies these to itself (cpu.rs): priority, and which kind of core it may use
+    if matches!(o.priority.as_str(), "low" | "idle") {
+        env.push(("SLOOT_PRIORITY", o.priority.clone().into()));
+    }
+    if matches!(o.cores.as_str(), "p" | "e" | "lpe") {
+        env.push(("SLOOT_CORES", o.cores.clone().into()));
+    }
+    Cmd { args, env }
+}
+
+pub fn command(exe: &Path, cmd: &Cmd, low_priority: bool, progress: bool) -> Command {
+    // last line of defence against starting the GUI itself (see is_self): run nothing, the spawn fails
+    let exe = if is_self(exe) { Path::new("sloot-gui-refuses-to-run-itself") } else { exe };
+    let mut c = Command::new(exe);
+    c.args(&cmd.args);
+    c.env_remove("SLOOT_KNOBS").env_remove("SLOOT_PASSWORD").env_remove("SLOOT_PRIORITY").env_remove("SLOOT_CORES").env_remove("SLOOT_NOLARGE");
+    if crate::largepages::disabled() {
+        c.env("SLOOT_NOLARGE", "1");
+    }
+    c.env("SLOOT_PROGRESS", if progress { "1" } else { "0" });
+    for (k, v) in &cmd.env {
+        c.env(k, v);
+    }
+    c.stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW, and BELOW_NORMAL_PRIORITY_CLASS when asked
+        c.creation_flags(0x0800_0000 | if low_priority { 0x0000_4000 } else { 0 });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = low_priority;
+    }
+    c
+}
+
+// ---------- short runs whose output is read (list, info) ----------
+
+pub struct Captured {
+    pub ok: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub fn capture(exe: &Path, cmd: &Cmd) -> Result<Captured, String> {
+    let o = command(exe, cmd, false, false).output().map_err(|e| format!("cannot run {}: {}", exe.display(), e))?;
+    Ok(Captured {
+        ok: o.status.success(),
+        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+    })
+}
+
+/// Last non-empty line of sloot's stderr, without the "sloot: " prefix.
+pub fn last_error(stderr: &str) -> String {
+    let l = stderr.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("sloot failed");
+    l.strip_prefix("sloot: ").unwrap_or(l).to_string()
+}
+
+/// Show a folder in the file manager.
+pub fn open_folder(p: &Path) {
+    #[cfg(windows)]
+    let prog = "explorer";
+    #[cfg(not(windows))]
+    let prog = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = Command::new(prog).arg(p).spawn();
+}
+
+// ---------- long runs with progress ----------
+
+#[derive(Clone)]
+pub enum JobTag {
+    /// Created this archive.
+    Create(PathBuf),
+    /// Unpacked into this folder.
+    Extract(PathBuf),
+    Test,
+    /// Repaired this archive in place.
+    Repair(PathBuf),
+    /// Changed this archive in place (comment, add, remove, ...): reload it.
+    Edit(PathBuf),
+    /// Unpacked these files and folders into a temporary folder, to be dragged out of the window.
+    DragOut(Vec<PathBuf>),
+}
+
+#[derive(Clone)]
+pub struct Finish {
+    pub ok: bool,
+    pub cancelled: bool,
+    pub message: String,
+    pub tail: Vec<String>,
+    pub secs: f64,
+}
+
+#[derive(Default)]
+struct Shared {
+    pct: f32,
+    stats: String,
+    activity: String,
+    /// The stage sloot reports ("coding block 34 of 292", "unwrapping formats: ..."), also while coders run.
+    phase: String,
+    tail: Vec<String>,
+    done: Option<Finish>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Number of the next job: each job's Working window is a viewport of its own, keyed by it.
+static NEXT_JOB: AtomicU64 = AtomicU64::new(0);
+
+pub struct Job {
+    /// Unique per job: the id of its Working window (several jobs can run at once).
+    id: u64,
+    /// Jobs already on screen when this one started: its window opens that many steps down and right of the others.
+    pub stack: usize,
+    pub title: String,
+    pub tag: JobTag,
+    /// Set by the app once it has reacted to the end of the job.
+    pub handled: bool,
+    shared: Arc<Mutex<Shared>>,
+    child: Arc<Mutex<Option<Child>>>,
+    cancelled: Arc<AtomicBool>,
+    started: Instant,
+    low_priority: bool,
+    /// Window hidden, process at idle priority; the main window's status bar shows the progress.
+    pub background: bool,
+    paused_at: Option<Instant>,
+    paused_for: Duration,
+    /// Time left as shown: (seconds, working time when it was set); refreshed every few seconds, not every line.
+    eta: Option<(f64, f64)>,
+    eta_due: f64,
+    pos: Option<egui::Pos2>,
+    /// Close was clicked in the Working window (it runs as its own viewport; the app picks this up).
+    close_req: bool,
+}
+
+/// A job shared between the app and its Working window, which is a deferred viewport: it repaints on its own, so
+/// it stays live and clickable while the main window is minimized (an immediate viewport is drawn inside the main
+/// window's frame, and a minimized main window gets almost none).
+pub type JobRef = Arc<Mutex<Job>>;
+
+pub fn job_lock(j: &JobRef) -> MutexGuard<'_, Job> {
+    lock(j)
+}
+
+/// What the Working window shows of a progress line.
+#[derive(Default, Debug, PartialEq)]
+struct Fields {
+    sizes: Option<String>,
+    speed: Option<String>,
+    avg: Option<String>,
+    /// output bits per input byte of everything coded so far (8 / the ratio)
+    bpb: Option<String>,
+    ratio: Option<String>,
+    eta: Option<f64>,
+}
+
+/// "12.3%  1.20 MB/9.80 MB  45.1 KB/s  ratio 4.240  0:26 elapsed, ETA 3:10" -> its parts.
+fn fields(stats: &str) -> Fields {
+    let mut f = Fields::default();
+    for part in stats.split("  ").map(str::trim).filter(|p| !p.is_empty()) {
+        if let Some(r) = part.strip_prefix("ratio ") {
+            f.ratio = Some(r.to_string());
+        } else if let Some(a) = part.strip_prefix("avg ") {
+            f.avg = Some(a.to_string());
+        } else if let Some(b) = part.strip_prefix("bpb ") {
+            // "bpb 2.91 avg 3.05": bits per input byte over the last seconds, then overall (shown)
+            f.bpb = b.split_once(" avg ").map(|(_, all)| all.to_string());
+        } else if part.ends_with("/s") {
+            f.speed = Some(part.to_string());
+        } else if part.contains('/') {
+            f.sizes = Some(part.replacen('/', " of ", 1));
+        } else if let Some(i) = part.find("ETA ") {
+            f.eta = clock_secs(part[i + 4..].trim());
+        }
+    }
+    f
+}
+
+/// "3:10" / "1:02:03" -> seconds; "-" or anything else -> None.
+fn clock_secs(t: &str) -> Option<f64> {
+    let mut v = 0f64;
+    let mut n = 0;
+    for p in t.split(':') {
+        v = v * 60.0 + p.parse::<u64>().ok()? as f64;
+        n += 1;
+    }
+    (n >= 2).then_some(v)
+}
+
+/// sloot separates its activity items with a middle dot; show a comma instead.
+fn clean_sep(s: &str) -> String {
+    s.replace(char::from_u32(0xB7).unwrap(), ",").replace(" ,", ",")
+}
+
+/// "| compressing name  phase  12.3%  1.20 MB/9.80 MB  45.1 KB/s  0:26 elapsed, ETA 3:10  | cm 12%, ppm 100%"
+/// -> (12.3, "12.3%  1.20 MB/9.80 MB  45.1 KB/s  0:26 elapsed, ETA 3:10", "cm 12%, ppm 100%").
+/// With no coder running (the activity after "| " empty) the activity is the phase instead ("unwrapping formats:
+/// 1.20 GB of 3.00 GB", "finding duplicates"): on a big job those stages take minutes at 0 % and looked like a hang.
+fn parse_progress(line: &str) -> Option<(f32, String, String)> {
+    let at = line.find(" elapsed, ETA ")?;
+    let head = &line[..at];
+    let (mut start, mut pct, mut pos) = (None, 0.0f32, 0usize);
+    for tok in head.split(' ') {
+        if let Some(n) = tok.strip_suffix('%')
+            && let Ok(v) = n.parse::<f32>()
+        {
+            start = Some(pos);
+            pct = v;
+        }
+        pos += tok.len() + 1;
+    }
+    let start = start?;
+    let rest = &line[at..];
+    let (eta, act) = match rest.find("| ") {
+        Some(i) => (&rest[..i], rest[i + 2..].trim()),
+        None => (rest, ""),
+    };
+    let act = clean_sep(act);
+    // the phase: the item before the percentage, set off by two spaces (phase texts have single spaces only)
+    let phase = head[..start].trim_end().rsplit_once("  ").map_or("", |(_, p)| p.trim());
+    let act = if act.is_empty() && phase != "coding" { phase.to_string() } else { act };
+    Some((pct, format!("{}{}", &head[start..], eta).trim().to_string(), act))
+}
+
+/// The stage of a status line: the item before the percentage, set off by two spaces ("" when none).
+fn parse_phase(line: &str) -> String {
+    let Some(at) = line.find(" elapsed, ETA ") else { return String::new() };
+    let head = &line[..at];
+    let mut start = None;
+    let mut pos = 0usize;
+    for tok in head.split(' ') {
+        if tok.strip_suffix('%').is_some_and(|n| n.parse::<f32>().is_ok()) {
+            start = Some(pos);
+        }
+        pos += tok.len() + 1;
+    }
+    let Some(start) = start else { return String::new() };
+    let p = head[..start].trim_end().rsplit_once("  ").map_or("", |(_, p)| p.trim());
+    if p == "coding" { String::new() } else { clean_sep(p) }
+}
+
+/// sloot's warm-up stage, "warming up (1 thread, then 4)": the number of workers that split off afterwards
+/// ("1 thread, then N"). None outside the warm-up.
+fn warming(phase: &str) -> Option<u32> {
+    let r = phase.strip_prefix("warming up (1 thread, then ")?;
+    r.split(')').next()?.trim().parse().ok()
+}
+
+/// "2.74 GB" / "512.0 KB/s" -> bytes (sloot's units: powers of 1000).
+fn bytes_of(s: &str) -> Option<f64> {
+    let s = s.trim().trim_end_matches("/s");
+    let (v, u) = s.split_once(' ')?;
+    let v: f64 = v.parse().ok()?;
+    Some(v * match u {
+        "B" => 1.0,
+        "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        "TB" => 1e12,
+        _ => return None,
+    })
+}
+
+/// Bytes in sloot's units ("3.12 GB").
+fn dsize(n: f64) -> String {
+    if n >= 1e12 {
+        format!("{:.2} TB", n / 1e12)
+    } else if n >= 1e9 {
+        format!("{:.2} GB", n / 1e9)
+    } else if n >= 1e6 {
+        format!("{:.1} MB", n / 1e6)
+    } else if n >= 1e3 {
+        format!("{:.0} KB", n / 1e3)
+    } else {
+        format!("{n:.0} B")
+    }
+}
+
+/// "910,123,456"
+fn grouped(n: u64) -> String {
+    let s = n.to_string();
+    let mut o = String::new();
+    for (k, c) in s.chars().enumerate() {
+        if k > 0 && (s.len() - k).is_multiple_of(3) {
+            o.push(',');
+        }
+        o.push(c);
+    }
+    o
+}
+
+/// "1 file", "12 files"
+fn many(n: u64, what: &str) -> String {
+    format!("{} {what}{}", grouped(n), if n == 1 { "" } else { "s" })
+}
+
+/// "1.13 GB -> 220.0 MB (-910.0 MB)"
+fn change(from: u64, to: u64) -> String {
+    let d = if to <= from { format!("-{}", dsize((from - to) as f64)) } else { format!("+{}", dsize((to - from) as f64)) };
+    format!("{} -> {} ({d})", dsize(from as f64), dsize(to as f64))
+}
+
+/// "N files, M folders" at the start of `s`: (files, folders, what follows the word "folders").
+fn counts(s: &str) -> Option<(u64, u64, &str)> {
+    let (files, s) = s.split_once(" files, ")?;
+    let (folders, s) = s.split_once(" folders")?;
+    Some((files.parse().ok()?, folders.parse().ok()?, s))
+}
+
+/// sloot's closing line of `a`: "archived 3 files, 1 folders: 100 -> 20 bytes  ratio 5.000  1 blocks, 0 duplicate
+/// bytes skipped, AES-256  0.1 s".
+fn created_summary(line: &str) -> Option<String> {
+    let (verb, rest) = match line.strip_prefix("archived ") {
+        Some(r) => ("Archived", r),
+        None => ("Added", line.strip_prefix("added ")?),
+    };
+    let (files, folders, rest) = counts(rest)?;
+    let (raw, rest) = rest.strip_prefix(": ")?.split_once(" -> ")?;
+    let (written, rest) = rest.split_once(" bytes")?;
+    let (raw, written): (u64, u64) = (raw.parse().ok()?, written.parse().ok()?);
+    let mut parts = rest.split("  ").map(str::trim).filter(|p| !p.is_empty()).skip(1);
+    let mut extra = parts.next()?.split(", ");
+    let blocks: u64 = extra.next()?.strip_suffix(" blocks")?.parse().ok()?;
+    let dup: u64 = extra.next()?.strip_suffix(" duplicate bytes skipped")?.parse().ok()?;
+    let cipher: Vec<&str> = extra.collect();
+    let mut out = format!("{verb} {}, {}\n{}", many(files, "file"), many(folders, "folder"), change(raw, written));
+    if raw > 0 && written > 0 {
+        out += &format!("\nRatio: {:.3} ({:.1}%)", raw as f64 / written as f64, written as f64 * 100.0 / raw as f64);
+    }
+    if written < raw {
+        out += &format!("\nSaved: {} bytes", grouped(raw - written));
+    }
+    let mut last = many(blocks, "block");
+    if dup > 0 {
+        last += &format!(", {} of duplicates skipped", dsize(dup as f64));
+    }
+    if !cipher.is_empty() {
+        last += &format!(", {}", cipher.join(", "));
+    }
+    Some(out + "\n" + &last)
+}
+
+/// The closing lines of `x` and `t`: "unpacked 3 files, 1 folders, 100 bytes to out  0.1 s".
+fn read_summary(line: &str) -> Option<String> {
+    let (head, test) = match line.strip_prefix("unpacked ") {
+        Some(r) => (r, false),
+        None => (line.strip_prefix("all OK: ")?, true),
+    };
+    let head = head.rsplit_once("  ").map_or(head, |x| x.0);
+    let (files, folders, rest) = counts(head)?;
+    let (bytes, rest) = rest.strip_prefix(", ")?.split_once(" bytes")?;
+    let size = dsize(bytes.parse::<u64>().ok()? as f64);
+    let what = format!("{}, {} ({size})", many(files, "file"), many(folders, "folder"));
+    Some(match rest.strip_prefix(" to ") {
+        Some(to) if !test => format!("Unpacked {what}\nto {to}"),
+        _ => format!("All OK: {what}"),
+    })
+}
+
+/// "compacted: 100 -> 90 bytes" and the like (encrypt, decrypt, password change).
+fn resize_summary(line: &str) -> Option<String> {
+    let (verb, rest) = line.split_once(": ")?;
+    if !["compacted", "encrypted", "decrypted", "password changed"].contains(&verb) {
+        return None;
+    }
+    let (from, rest) = rest.split_once(" -> ")?;
+    let (to, rest) = rest.split_once(" bytes")?;
+    let mut name = verb.to_string();
+    name[..1].make_ascii_uppercase();
+    let cipher = rest.split("  ").next().unwrap_or("").trim_start_matches(", ");
+    let tail = if cipher.is_empty() { String::new() } else { format!("\n{cipher}") };
+    Some(format!("{name}\n{}{tail}", change(from.parse().ok()?, to.parse().ok()?)))
+}
+
+/// sloot's last line in readable form (byte counts as "1.13 GB"); any other line as it is.
+fn summary(line: &str) -> String {
+    created_summary(line).or_else(|| read_summary(line)).or_else(|| resize_summary(line)).unwrap_or_else(|| line.to_string())
+}
+
+/// A status line of the live reporter that did not parse: spinner, space, text.
+fn looks_like_status(line: &str) -> bool {
+    let b = line.as_bytes();
+    b.len() > 2 && matches!(b[0], b'|' | b'/' | b'-' | b'\\') && b[1] == b' '
+}
+
+fn pump(err: &mut impl Read, shared: &Mutex<Shared>, ctx: &egui::Context) {
+    let mut buf = [0u8; 4096];
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        let n = match err.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        for &b in &buf[..n] {
+            if b != b'\r' && b != b'\n' {
+                line.push(b);
+                continue;
+            }
+            if line.is_empty() {
+                continue;
+            }
+            let s = String::from_utf8_lossy(&line).replace("\u{1b}[2K", "");
+            line.clear();
+            let s = s.trim();
+            if s.is_empty() {
+                continue;
+            }
+            let mut sh = lock(shared);
+            if let Some((pct, stats, act)) = parse_progress(s) {
+                sh.pct = pct;
+                sh.stats = stats;
+                sh.activity = act;
+                sh.phase = parse_phase(s);
+            } else if !looks_like_status(s) {
+                sh.tail.push(s.to_string());
+                if sh.tail.len() > 40 {
+                    sh.tail.remove(0);
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+}
+
+impl Job {
+    /// Run `exe` with `cmd` in a background thread. With `part = Some((partial, final))` the program writes
+    /// `partial`, which is renamed to `final` on success and deleted otherwise.
+    pub fn start(ctx: &egui::Context, title: String, tag: JobTag, exe: PathBuf, cmd: Cmd, low_priority: bool, part: Option<(PathBuf, PathBuf)>) -> Job {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (sh, ch, ca, ctx) = (shared.clone(), child.clone(), cancelled.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let status = (|| -> Result<std::process::ExitStatus, String> {
+                let mut c = command(&exe, &cmd, low_priority, true)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| format!("cannot run {}: {}", exe.display(), e))?;
+                let stderr = c.stderr.take();
+                *lock(&ch) = Some(c);
+                if ca.load(Ordering::SeqCst)
+                    && let Some(c) = lock(&ch).as_mut()
+                {
+                    let _ = c.kill();
+                }
+                if let Some(mut e) = stderr {
+                    pump(&mut e, &sh, &ctx);
+                }
+                let taken = lock(&ch).take();
+                match taken {
+                    Some(mut c) => c.wait().map_err(|e| e.to_string()),
+                    None => Err("the sloot process was lost".into()),
+                }
+            })();
+            let was_cancelled = ca.load(Ordering::SeqCst);
+            let mut ok = matches!(&status, Ok(s) if s.success()) && !was_cancelled;
+            let mut rename_err = None;
+            if let Some((partial, fin)) = &part {
+                if ok {
+                    if let Err(e) = std::fs::rename(partial, fin) {
+                        ok = false;
+                        rename_err = Some(format!("{}: {}", fin.display(), e));
+                    }
+                } else {
+                    let _ = std::fs::remove_file(partial);
+                    // sloot writes a big new archive under this name until it is whole: a cancelled job leaves it
+                    let mut whole = partial.clone().into_os_string();
+                    whole.push(".sloot-part");
+                    let _ = std::fs::remove_file(whole);
+                }
+            }
+            let tail = lock(&sh).tail.clone();
+            let last = tail.last().cloned();
+            let message = if was_cancelled {
+                "Cancelled.".to_string()
+            } else if let Some(e) = rename_err {
+                e
+            } else if ok {
+                last.map_or_else(|| "Done".into(), |l| summary(&l))
+            } else {
+                match &status {
+                    Err(e) => e.clone(),
+                    Ok(s) => last.map(|l| l.strip_prefix("sloot: ").unwrap_or(&l).to_string()).unwrap_or_else(|| format!("sloot stopped with {}", s)),
+                }
+            };
+            lock(&sh).done = Some(Finish { ok, cancelled: was_cancelled, message, tail, secs: t0.elapsed().as_secs_f64() });
+            ctx.request_repaint();
+        });
+        Job {
+            id: NEXT_JOB.fetch_add(1, Ordering::Relaxed),
+            stack: 0,
+            title,
+            tag,
+            handled: false,
+            shared,
+            child,
+            cancelled,
+            started: Instant::now(),
+            low_priority,
+            background: false,
+            paused_at: None,
+            paused_for: Duration::ZERO,
+            eta: None,
+            eta_due: 0.0,
+            pos: None,
+            close_req: false,
+        }
+    }
+
+    /// Seconds of work so far (pauses left out).
+    fn working(&self) -> f64 {
+        let now = Instant::now();
+        let paused = self.paused_for + self.paused_at.map_or(Duration::ZERO, |p| now - p);
+        (now - self.started).saturating_sub(paused).as_secs_f64()
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused_at.is_some()
+    }
+
+    pub fn toggle_pause(&mut self) {
+        let ch = lock(&self.child);
+        let Some(c) = ch.as_ref() else { return };
+        match self.paused_at {
+            None => {
+                if crate::procctl::suspend(c) {
+                    self.paused_at = Some(Instant::now());
+                }
+            }
+            Some(p) => {
+                if crate::procctl::resume(c) {
+                    self.paused_for += p.elapsed();
+                    self.paused_at = None;
+                }
+            }
+        }
+    }
+
+    /// Hide the window and drop the process to idle priority, or bring both back.
+    pub fn set_background(&mut self, on: bool) {
+        self.background = on;
+        if let Some(c) = lock(&self.child).as_ref() {
+            crate::procctl::priority(c, if on { 2 } else { self.low_priority as u8 });
+        }
+    }
+
+    /// Progress for the status bar: (percent, short text).
+    pub fn brief(&mut self) -> (f32, String) {
+        let pct = lock(&self.shared).pct;
+        let left = self.time_left();
+        let mut t = format!("{}  {:.0}%", self.title, pct);
+        if self.paused() {
+            t += "  |  paused";
+        } else if let Some(l) = left {
+            t += &format!("  |  {}", style::human_left(l));
+        }
+        (pct, t)
+    }
+
+    /// The smoothed time left: a new estimate from sloot is taken at most every 5 s and blended with the running
+    /// count-down, so the number neither jumps nor flickers. None while it cannot be known yet.
+    fn time_left(&mut self) -> Option<f64> {
+        let (stats, pct) = {
+            let s = lock(&self.shared);
+            (s.stats.clone(), s.pct)
+        };
+        let now = self.working();
+        let shown = self.eta.map(|(v, at)| (v - (now - at)).max(0.0));
+        if now >= self.eta_due && !self.paused() {
+            self.eta_due = now + 5.0;
+            let new = fields(&stats).eta.filter(|&e| now >= 5.0 && pct > 0.0 && e < 100.0 * 86400.0);
+            self.eta = match (shown, new) {
+                (_, None) => None,
+                // sloot smooths its estimate (exp 179); a light blend here only hides the 5 s steps
+                (Some(old), Some(n)) => Some((0.6 * old + 0.4 * n, now)),
+                (_, Some(n)) => Some((n, now)),
+            };
+            return self.eta.map(|(v, _)| v);
+        }
+        shown
+    }
+
+
+    pub fn finish(&self) -> Option<Finish> {
+        lock(&self.shared).done.clone()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(c) = lock(&self.child).as_mut() {
+            let _ = c.kill();
+        }
+    }
+
+    /// The Working window: its own window over the main one (not drawn while in the background). Returns true when
+    /// the user closes it after the end.
+    pub fn window(&mut self, ctx: &egui::Context, me: &JobRef) -> bool {
+        if self.background {
+            if self.finish().is_some() {
+                self.background = false; // the result is shown
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(500));
+                return false;
+            }
+        }
+        let size = egui::vec2(440.0, 248.0);
+        if self.pos.is_none() {
+            let main = ctx.input(|i| i.viewport().outer_rect);
+            let step = egui::vec2(28.0, 28.0) * (self.stack % 8) as f32;
+            self.pos = Some(main.map_or(egui::pos2(120.0, 80.0), |r| (r.center() - size / 2.0).max(egui::pos2(0.0, 0.0))) + step);
+        }
+        let (pct, running) = {
+            let s = lock(&self.shared);
+            (s.pct, s.done.is_none() && !s.stats.is_empty())
+        };
+        let title = if running { format!("{:.0}% - {}", pct.floor(), self.title) } else { self.title.clone() };
+        let vb = egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size(size)
+            .with_resizable(false)
+            .with_maximize_button(false)
+            .with_position(self.pos.unwrap())
+            .with_icon(style::icon());
+        let me = me.clone();
+        ctx.show_viewport_deferred(egui::ViewportId::from_hash_of(("sloot-working", self.id)), vb, move |ui, _class| {
+            let mut job = lock(&me);
+            #[cfg(windows)]
+            crate::winicon::sync_new();
+            let closing = ui.ctx().input(|i| i.viewport().close_requested());
+            let mut close = false;
+            egui::CentralPanel::default().show(ui, |ui| {
+                close = job.body(ui);
+            });
+            if closing {
+                if job.finish().is_some() {
+                    close = true;
+                } else {
+                    // closing the window while it runs sends the job to the background
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    job.set_background(true);
+                }
+            }
+            if close {
+                job.close_req = true;
+                // the app removes the job on its next frame
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            }
+        });
+        std::mem::take(&mut self.close_req)
+    }
+
+    fn body(&mut self, ui: &mut egui::Ui) -> bool {
+        let (pct, stats, activity, done) = {
+            let s = lock(&self.shared);
+            (s.pct, s.stats.clone(), s.activity.clone(), s.done.clone())
+        };
+        let mut close = false;
+        ui.add_space(2.0);
+        // one line, cut with "..." (the window has a fixed size; a wrapped long name pushed the rows off the bottom)
+        ui.add(egui::Label::new(egui::RichText::new(&self.title).size(18.0).strong()).truncate()).on_hover_text(&self.title);
+        ui.add_space(6.0);
+        match done {
+            None => {
+                let started = !stats.is_empty();
+                let f = fields(&stats);
+                let left = self.time_left();
+                let paused = self.paused();
+                let phase = lock(&self.shared).phase.clone();
+                let warm = warming(&phase);
+                ui.horizontal(|ui| {
+                    let pct_text = egui::RichText::new(if started { format!("{pct:.1}%") } else { String::new() }).size(15.0).strong();
+                    let w = ui.available_width() - 58.0;
+                    let bar = egui::ProgressBar::new(if started { pct / 100.0 } else { 0.0 }).desired_height(14.0).desired_width(w);
+                    ui.add(if started { bar } else { bar.animate(true) });
+                    ui.label(pct_text);
+                });
+                ui.add_space(3.0);
+                // two lines, never blank once sloot reports: what runs (blocks by kind, or the stage), then the stage /
+                // the file it works on / what was unpacked
+                let (l1, l2) = if let Some(n) = warm {
+                    ("Warming up: 1 thread is learning the start of the text".to_string(), format!("It speeds up when {n} workers split off"))
+                } else if activity.is_empty() {
+                    (if started { String::new() } else { "Starting...".to_string() }, String::new())
+                } else if activity == phase || phase.is_empty() {
+                    match activity.split_once("; ") {
+                        Some((a, b)) => (a.to_string(), b.to_string()),
+                        None => (activity.clone(), String::new()),
+                    }
+                } else {
+                    (activity.clone(), phase.replace("; ", ", "))
+                };
+                let tip = format!("{l1}\n{l2}");
+                let mut t1 = egui::RichText::new(if l1.is_empty() { " " } else { &l1 }).small();
+                if warm.is_some() {
+                    t1 = t1.strong().color(style::accent(ui));
+                }
+                ui.add(egui::Label::new(t1).truncate()).on_hover_text(&tip);
+                ui.add(egui::Label::new(egui::RichText::new(if l2.is_empty() { " " } else { &l2 }).small().weak()).truncate()).on_hover_text(&tip);
+                ui.add_space(6.0);
+                // the numbers, two pairs a row
+                let (done_b, tot_b) = f.sizes.as_deref().and_then(|s| s.split_once(" of ")).map_or((None, None), |(a, b)| (bytes_of(a), bytes_of(b)));
+                let ratio = f.ratio.as_deref().and_then(|r| r.parse::<f64>().ok()).filter(|&r| r > 0.0);
+                let out = done_b.zip(ratio).map(|(d, r)| d / r);
+                let dash = || "-".to_string();
+                // two equal columns of label / value pairs, filling the width
+                let left_rows = [
+                    ("Processed", match (done_b, tot_b) {
+                        (Some(d), Some(t)) if t > 0.0 => format!("{} of {}", dsize(d), dsize(t)),
+                        _ => "starting...".into(),
+                    }),
+                    ("Speed", match (&f.speed, paused, warm) {
+                        (_, true, _) => "paused".into(),
+                        (Some(v), _, Some(_)) => format!("{v} (warm-up)"),
+                        (v, _, _) => v.clone().unwrap_or_else(dash),
+                    }),
+                    ("Ratio", ratio.map_or_else(dash, |r| format!("{:.1}%", 100.0 / r))),
+                    ("Elapsed", style::human(self.working())),
+                ];
+                let right_rows = [
+                    ("Written", out.map_or_else(dash, |o| format!("~{}", dsize(o)))),
+                    ("Average", f.avg.clone().map_or_else(dash, |a| a)),
+                    ("Bits/byte", f.bpb.clone().unwrap_or_else(dash)),
+                    // the warm-up's speed says nothing about the rest, so no estimate is shown during it
+                    ("Time left", if paused { "paused".into() } else if warm.is_some() { "after warm-up".into() } else { left.map_or("estimating...".into(), style::human_left) }),
+                ];
+                let id = self.id;
+                ui.columns(2, |cols| {
+                    for (k, (col, rows)) in cols.iter_mut().zip([&left_rows, &right_rows]).enumerate() {
+                        egui::Grid::new(("working-grid", id, k)).num_columns(2).spacing([8.0, 2.0]).min_row_height(14.0).show(col, |ui| {
+                            for (name, v) in rows.iter() {
+                                ui.label(egui::RichText::new(*name).weak().size(13.0));
+                                ui.add(egui::Label::new(egui::RichText::new(v).size(13.0)).truncate());
+                                ui.end_row();
+                            }
+                        });
+                    }
+                });
+                ui.add_space(10.0);
+                let stopping = self.cancelled.load(Ordering::SeqCst);
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Background").on_hover_text("Hide this window and run at the lowest priority; the progress stays in the main window's status bar").clicked() {
+                            self.set_background(true);
+                        }
+                        #[cfg(any(windows, target_os = "linux"))]
+                        if crate::tray::available() && ui.button("Hide to tray").on_hover_text("Hide sloot-gui in the notification area by the clock; the job keeps running").clicked() && !crate::tray::hide() {
+                            // no tray to hide in: out of the way all the same
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                        if ui.button(if paused { "Resume" } else { "Pause" }).clicked() {
+                            self.toggle_pause();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if stopping {
+                                ui.label("Stopping...");
+                            } else if ui.button("Cancel").clicked() {
+                                self.cancel();
+                            }
+                        });
+                    });
+                });
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            }
+            Some(f) => {
+                if f.cancelled {
+                    ui.colored_label(style::ERR, egui::RichText::new("Cancelled").size(15.0));
+                } else if f.ok {
+                    ui.colored_label(style::OK, egui::RichText::new("✔ Done").size(15.0).strong());
+                } else {
+                    ui.colored_label(style::ERR, egui::RichText::new("✖ Failed").size(15.0).strong());
+                }
+                if !f.cancelled {
+                    ui.add(egui::Label::new(&f.message).wrap());
+                }
+                // sloot's last output lines (a panic message is one or two lines; with one line it used to be hidden)
+                if !f.ok && !f.tail.is_empty() {
+                    egui::ScrollArea::vertical().max_height(64.0).auto_shrink([false, true]).show(ui, |ui| {
+                        for l in &f.tail {
+                            ui.add(egui::Label::new(egui::RichText::new(l).monospace().small()).wrap());
+                        }
+                    });
+                }
+                ui.label(egui::RichText::new(format!("Took {}", style::human(f.secs - self.paused_for.as_secs_f64()))).weak());
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if f.ok
+                            && let JobTag::Extract(dir) = &self.tag
+                            && ui.button("Show folder").clicked()
+                        {
+                            open_folder(dir);
+                        }
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+        }
+        close
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The profile strings and the runtime knob list are copies of sloot's (knobs.rs); a copy out of step made
+    /// fast / normal archives unrecognisable (exp 180). Compared with sloot's source, which ships beside this crate.
+
+    #[test]
+    fn edit_commands() {
+        let a = |c: &Cmd| c.args.iter().map(|s| s.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        let arc = Path::new("x.sloot");
+        assert_eq!(a(&add_cmd(arc, &[PathBuf::from("f"), PathBuf::from("d")], Some("high"), None)), "a -p high -- x.sloot f d");
+        assert_eq!(a(&add_cmd(arc, &[PathBuf::from("f")], None, Some("pw"))), "a -- x.sloot f");
+        assert_eq!(add_cmd(arc, &[], None, Some("pw")).env[0].1.as_str(), "pw");
+        assert_eq!(a(&remove_cmd(arc, &["a/b".into(), "c/".into()], None, false)), "rm -- x.sloot a/b c/");
+        assert_eq!(a(&remove_cmd(arc, &["a".into()], None, true)), "rm --purge -- x.sloot a");
+        assert_eq!(a(&rr_cmd(arc, 3, None)), "rr x.sloot 3");
+        assert_eq!(a(&encrypt_cmd(arc, "aes256", true, "pw")), "encrypt -e=aes256 --show-names x.sloot");
+        assert_eq!(a(&encrypt_cmd(arc, "chacha", false, "pw")), "encrypt -e=chacha x.sloot");
+        assert_eq!(a(&decrypt_cmd(arc, "pw")), "decrypt x.sloot");
+        assert_eq!(decrypt_cmd(arc, "pw").env, vec![("SLOOT_PASSWORD", Secret::from("pw".to_string()))]);
+        assert_eq!(profile_name(None), None);
+        assert_eq!(profile_name(Some(5)), Some("ultra"));
+    }
+
+    use super::*;
+
+    #[test]
+    fn progress_fields() {
+        let f = fields("59.8%  1.20 MB/2.00 MB  238.6 KB/s  ratio 4.240  0:05 elapsed, ETA 1:02:03");
+        assert_eq!(f, Fields { sizes: Some("1.20 MB of 2.00 MB".into()), speed: Some("238.6 KB/s".into()), ratio: Some("4.240".into()), eta: Some(3723.0), ..Default::default() });
+        // exp 179: the stage of a line, and sloot's sizes back as bytes
+        let l = "| archiving a.sloot  coding block 34 of 292   76.4%  59.07 MB/77.30 MB  1.12 MB/s  0:33 elapsed, ETA 0:09  | 22 blocks: 10 numbers";
+        assert_eq!(parse_phase(l), "coding block 34 of 292");
+        let l = "| archiving a.sloot  coding   5.0%  1.00 MB/20.00 MB  1.12 MB/s  0:33 elapsed, ETA 0:09  | text 2MB 5%";
+        assert_eq!(parse_phase(l), "");
+        assert_eq!(bytes_of("2.74 GB"), Some(2.74e9));
+        assert_eq!(bytes_of("512.0 KB/s"), Some(512e3));
+        assert_eq!(dsize(3.12e9), "3.12 GB");
+        // exp 179: average speed and bits per byte
+        let f = fields("59.8%  1.20 MB/2.00 MB  238.6 KB/s  avg 180.0 KB/s  bpb 2.91 avg 3.05  ratio 4.240  0:05 elapsed, ETA 1:02:03");
+        assert_eq!(f.speed.as_deref(), Some("238.6 KB/s"));
+        assert_eq!(f.avg.as_deref(), Some("180.0 KB/s"));
+        assert_eq!(f.bpb.as_deref(), Some("3.05"));
+        assert_eq!(f.sizes.as_deref(), Some("1.20 MB of 2.00 MB"));
+        assert_eq!(fields("0.0%  0 B/100.00 MB  0 B/s  0:01 elapsed, ETA -").eta, None);
+        assert_eq!(clock_secs("164577:23:48"), Some(592478628.0));
+    }
+
+    #[test]
+    fn closing_lines_are_readable() {
+        let s = summary("archived 1200 files, 8 folders: 1130000000 -> 220000000 bytes  ratio 5.136  3 blocks, 0 duplicate bytes skipped, AES-256  12.0 s");
+        assert_eq!(s, "Archived 1,200 files, 8 folders\n1.13 GB -> 220.0 MB (-910.0 MB)\nRatio: 5.136 (19.5%)\nSaved: 910,000,000 bytes\n3 blocks, AES-256");
+        let s = summary("added 1 files, 0 folders: 10 -> 300 bytes  ratio 0.033  1 blocks, 5 duplicate bytes skipped  0.0 s");
+        assert_eq!(s, "Added 1 file, 0 folders\n10 B -> 300 B (+290 B)\nRatio: 0.033 (3000.0%)\n1 block, 5 B of duplicates skipped");
+        assert_eq!(summary("unpacked 2 files, 1 folders, 5376056 bytes to C:\\out  3.0 s"), "Unpacked 2 files, 1 folder (5.4 MB)\nto C:\\out");
+        assert_eq!(summary("all OK: 2 files, 1 folders, 5376056 bytes  3.0 s"), "All OK: 2 files, 1 folder (5.4 MB)");
+        assert_eq!(summary("compacted: 2000000 -> 1000000 bytes"), "Compacted\n2.0 MB -> 1.0 MB (-1.0 MB)");
+        assert_eq!(summary("removed 3 entries"), "removed 3 entries");
+    }
+
+    #[test]
+    fn warm_up_stage() {
+        let l = "| archiving a.sloot  warming up (1 thread, then 4)    8.2%  8.20 MB/100.00 MB  620.0 KB/s  0:13 elapsed, ETA -  | text 52.39MB warming up 8%";
+        assert_eq!(warming(&parse_phase(l)), Some(4));
+        assert_eq!(parse_progress(l).unwrap().0, 8.2);
+        assert_eq!(warming("coding block 3 of 9"), None);
+        assert_eq!(warming(""), None);
+    }
+
+    #[test]
+    fn parses_real_progress_line() {
+        let l = "| archiving plain.sloot  0 embedded streams  100.0%  52.5 KB/52.5 KB  209.7 KB/s  0:00 elapsed, ETA -  | ";
+        let (p, s, a) = parse_progress(l).unwrap();
+        assert_eq!(p, 100.0);
+        assert_eq!(s, "100.0%  52.5 KB/52.5 KB  209.7 KB/s  0:00 elapsed, ETA -");
+        assert_eq!(a, "0 embedded streams");
+        let l = "/ archiving big.sloot  unwrapping formats: 1.20 GB of 3.00 GB    0.0%  0 B/3.00 GB  0 B/s  2:10 elapsed, ETA -  | ";
+        assert_eq!(parse_progress(l).unwrap().2, "unwrapping formats: 1.20 GB of 3.00 GB");
+        let l = "- archiving big.sloot  coding    0.0%  0 B/3.00 GB  0 B/s  0:01 elapsed, ETA -  | ";
+        assert_eq!(parse_progress(l).unwrap().2, "");
+        let dot = char::from_u32(0xB7).unwrap();
+        let l = format!("/ compressing a  coding   12.3%  1.20 MB/9.80 MB  45.1 KB/s  0:26 elapsed, ETA 3:10  | cm 12% {dot} ppm 100%");
+        let (p, _, a) = parse_progress(&l).unwrap();
+        assert_eq!(p, 12.3);
+        assert_eq!(a, "cm 12%, ppm 100%");
+        // build 60+: recent speed and the live ratio before the times
+        let l = "| compressing e8  1 embedded streams   59.8%  1.20 MB/2.00 MB  238.6 KB/s  ratio 4.240  0:05 elapsed, ETA 0:04  | fast 1.87MB 60%";
+        let (p, s, a) = parse_progress(l).unwrap();
+        assert_eq!(p, 59.8);
+        assert_eq!(s, "59.8%  1.20 MB/2.00 MB  238.6 KB/s  ratio 4.240  0:05 elapsed, ETA 0:04");
+        assert_eq!(a, "fast 1.87MB 60%");
+    }
+
+    #[test]
+    fn profiles_and_knobs() {
+        assert!(PROFILES.iter().map(|p| p.0).eq(crate::header::PROFILES));
+        assert!(valid_knobs("tables=512,threads=2") && !valid_knobs("tables=x") && !valid_knobs("tbmax=22") && valid_knobs(""));
+        assert_eq!(known_knobs("tbmax=22,pieces=4"), "pieces=4");
+    }
+}

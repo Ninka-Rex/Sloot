@@ -1,0 +1,446 @@
+//! What each profile does, and the knobs that change it.
+//!
+//! A profile is a `Settings` value, written out below. A few of its choices are knobs a user may set
+//! (`SLOOT_KNOBS="name=value,..."`), listed in `header.rs`. An archive stores its profile and the knobs it was made
+//! with, so it unpacks without any environment.
+
+use std::sync::OnceLock;
+
+pub use crate::header::{BUILD_REV, PROFILES};
+use crate::header::{self, RUNTIME, STORED};
+
+/// Brotli / LZ / PPMd / BWT coding (fastest, fast, normal).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Lz {
+    /// 1: fastest, 2: fast and normal.
+    pub level: u8,
+    /// Use brotli at this quality instead of sloot's LZ.
+    pub brotli: Option<u32>,
+    /// Machine code goes to LZMA2 at this preset (with brotli).
+    pub lzma_code: Option<u32>,
+    /// Machine code goes to the LZ coder (otherwise to the fast engine).
+    pub x86: bool,
+    /// Machine code is the only thing that gets transformed; nothing inside files is unpacked.
+    pub code_only: bool,
+    /// Text goes to PPMd or BWT where that beats LZ.
+    pub ppm: bool,
+    /// Find repeats anywhere earlier in a block.
+    pub long_range: bool,
+    /// Whole files share large blocks, sorted by extension and name.
+    pub solid_by_name: bool,
+}
+
+/// Which extra contexts the light fast engine (level 1) uses.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Light {
+    pub order0: bool,
+    pub long_match: bool,
+    pub fonts: bool,
+    pub x86: bool,
+    pub image: bool,
+    pub audio: bool,
+    /// Contexts for line layout in code and tables.
+    pub code_layout: bool,
+}
+
+const NO_LIGHT: Light = Light { order0: false, long_match: false, fonts: false, x86: false, image: false, audio: false, code_layout: false };
+
+/// The fast engine ends a long, certain match early ("cruise"): the match length that starts it, how long the match
+/// must have held, and the certainty needed. All 0 = off.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Cruise {
+    pub length: u8,
+    pub held: u8,
+    pub certainty: u8,
+}
+
+const CRUISE: Cruise = Cruise { length: 16, held: 4, certainty: 255 };
+const NO_CRUISE: Cruise = Cruise { length: 0, held: 8, certainty: 0 };
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// Set for the profiles coded by LZ / PPMd / BWT.
+    pub lz: Option<Lz>,
+    /// Level of the fast context-mixing engine: 0 = not used, 1 = light (medium), 3 = all contexts (high).
+    pub fast: u8,
+
+    // files and blocks
+    /// Unpack zip, PNG, PDF and the like, and compress what is inside (knob `unpack`).
+    pub unpack: bool,
+    /// Small files share blocks (knob `solid=0` turns it off).
+    pub solid: bool,
+    /// Blocks are shared by kind of content, not by extension.
+    pub group_by_kind: bool,
+    /// Largest shared block (knob `solid`, MB).
+    pub block_mb: usize,
+    /// A file this big gets a block of its own.
+    pub alone_kb: usize,
+    /// Recompress JPEG photos (knob `jpeg`) and MP3 audio (knob `mp3`).
+    pub jpeg: bool,
+    pub mp3: bool,
+    /// Turn big text into word codes first (knob `dictionary`).
+    pub dictionary: bool,
+    /// Smallest text the word dictionary is used on.
+    pub dictionary_from: usize,
+    /// Most text the word dictionary studies (0 = all).
+    pub dictionary_sample_mb: usize,
+    /// Leave a compressed part packed when it would grow more than this many times (0 = no limit; text exempt).
+    pub unpack_limit: usize,
+    /// A second prediction stage for audio samples.
+    pub audio_refine: bool,
+
+    // other coders
+    /// Binary data goes to LZMA2 at this preset where that suits it, in pieces of `lzma_piece_mb`.
+    pub lzma_binary: Option<u32>,
+    pub lzma_piece_mb: usize,
+    /// Natural-language text from this size on goes to BWT instead of the fast engine (0 = never).
+    pub bwt_from_kb: usize,
+    /// Reach of the BWT.
+    pub bwt_block_mb: usize,
+
+    // fast engine
+    pub light: Light,
+    /// Level 2 streams take every context group, not just the basic ones (high; elsewhere only a few streams run at
+    /// level 2).
+    pub all_contexts: bool,
+    pub cruise: Cruise,
+    /// A second, word-based model helps on large streams.
+    pub word_helper: bool,
+    /// Window of the local vocabulary contexts, as a power of two in bytes.
+    pub vocabulary_bits: u32,
+    /// MP3 contexts left out (one bit each).
+    pub mp3_drop: u32,
+
+    // memory
+    /// Largest model table, MB (knob `tables`); powers of two.
+    pub tables_mb: usize,
+    /// Memory ceiling for parallel work, MB; 0 = none (knob `memory_limit`).
+    pub memory_limit_mb: usize,
+    /// Memory budget to assume instead of what the PC has, MB; 0 = measure (knob `memory`).
+    pub memory_mb: usize,
+    /// Worker threads; 0 = every core (knob `threads`).
+    pub threads: usize,
+
+    // full model (ultra)
+    /// A long stream is coded by several workers (knob `split`).
+    pub split: bool,
+    /// How many workers share one text stream (knob `pieces`). Fewer is smaller and slower.
+    pub pieces: usize,
+    /// A middle mixer layer (knob `mixer_layer`): about 0.7 % smaller, 15 % slower.
+    pub mixer_layer: bool,
+    /// A PPM byte model inside the mixer (knob `ppm_mixer`): about 0.2 % smaller, 8 % slower.
+    pub ppm_mixer: bool,
+}
+
+const NORMAL_LZ: Lz = Lz { level: 2, brotli: None, lzma_code: None, x86: false, code_only: false, ppm: true, long_range: true, solid_by_name: true };
+
+impl Settings {
+    pub fn profile(index: usize) -> Settings {
+        // what most profiles share
+        let base = Settings {
+            lz: None,
+            fast: 0,
+            unpack: true,
+            solid: true,
+            group_by_kind: true,
+            block_mb: 4,
+            alone_kb: 2048,
+            jpeg: true,
+            mp3: true,
+            dictionary: true,
+            dictionary_from: 8 << 20,
+            dictionary_sample_mb: 0,
+            unpack_limit: 0,
+            audio_refine: true,
+            lzma_binary: None,
+            lzma_piece_mb: 16,
+            bwt_from_kb: 0,
+            bwt_block_mb: 128,
+            light: NO_LIGHT,
+            all_contexts: false,
+            cruise: NO_CRUISE,
+            word_helper: false,
+            vocabulary_bits: 14,
+            mp3_drop: 0,
+            tables_mb: 2048,
+            memory_limit_mb: 0,
+            memory_mb: 0,
+            threads: 0,
+            split: false,
+            pieces: 6,
+            mixer_layer: false,
+            ppm_mixer: false,
+        };
+        // fast and normal
+        let lz = Settings {
+            lz: Some(NORMAL_LZ),
+            group_by_kind: false,
+            block_mb: 1024,
+            alone_kb: 128,
+            dictionary_sample_mb: 256,
+            lzma_binary: Some(6),
+            lzma_piece_mb: 4,
+            ..base.clone()
+        };
+        match PROFILES[index] {
+            // brotli for text and LZMA2 for binary data, in pieces on every core
+            "fastest" => Settings {
+                lz: Some(Lz { level: 1, brotli: Some(6), lzma_code: Some(1), x86: true, code_only: true, ppm: false, long_range: false, solid_by_name: false }),
+                unpack: false,
+                block_mb: 1024,
+                audio_refine: false,
+                ..base
+            },
+            // normal without JPEG and MP3 recompression (most of its time for a few percent of its size)
+            "fast" => Settings {
+                jpeg: false,
+                mp3: false,
+                audio_refine: false,
+                light: Light { x86: true, image: true, ..NO_LIGHT },
+                cruise: CRUISE,
+                ..lz
+            },
+            // formats unwrapped, LZ for binary data and pixels, PPMd or BWT for text
+            "normal" => Settings { light: Light { x86: true, image: true, audio: true, ..NO_LIGHT }, mp3_drop: 0x3fc, ..lz },
+            // light context mixing on every core
+            "medium" => Settings {
+                fast: 1,
+                unpack_limit: 128,
+                lzma_binary: Some(6),
+                bwt_from_kb: 32 << 10,
+                bwt_block_mb: 1024,
+                light: Light { order0: true, long_match: true, fonts: true, x86: true, image: true, audio: true, code_layout: true },
+                cruise: CRUISE,
+                ..base
+            },
+            // the fast engine with all its contexts, a second word model on large streams
+            "high" => Settings {
+                fast: 2,
+                dictionary_from: 1 << 20,
+                bwt_from_kb: 512 << 10,
+                bwt_block_mb: 1024,
+                light: Light { code_layout: true, ..NO_LIGHT },
+                cruise: CRUISE,
+                all_contexts: true,
+                word_helper: true,
+                vocabulary_bits: 12,
+                ..base
+            },
+            // the full context-mixing model
+            _ => Settings { split: true, ..base },
+        }
+    }
+
+    /// Apply one knob (a name from `header::STORED` or `header::RUNTIME`).
+    fn apply(&mut self, name: &str, v: i64) {
+        let n = v.max(0) as usize;
+        match name {
+            "tables" => self.tables_mb = n.clamp(1, 8192),
+            "split" => self.split = v != 0,
+            "pieces" => self.pieces = n.clamp(1, 64),
+            "mixer_layer" => self.mixer_layer = v != 0,
+            "ppm_mixer" => self.ppm_mixer = v != 0,
+            "jpeg" => self.jpeg = v != 0,
+            "mp3" => self.mp3 = v != 0,
+            "dictionary" => self.dictionary = v != 0,
+            "unpack" => self.unpack = v != 0 && self.lz.is_none_or(|l| !l.code_only),
+            "memory_limit" => self.memory_limit_mb = n,
+            "solid" if n == 0 => {
+                self.solid = false;
+                if let Some(l) = &mut self.lz {
+                    l.solid_by_name = false;
+                }
+            }
+            "solid" => {
+                self.block_mb = n.min(1 << 16);
+                // a chosen size also bundles files up to that size
+                if self.lz.is_none_or(|l| !l.solid_by_name) {
+                    self.alone_kb = self.block_mb << 10;
+                }
+            }
+            "threads" => self.threads = n,
+            "memory" => self.memory_mb = n,
+            _ => {}
+        }
+    }
+
+    /// Coded by the fast engine or LZ: one block per core, whatever its size.
+    pub fn light_coders(&self) -> bool {
+        self.fast > 0 || self.lz.is_some()
+    }
+
+    /// log2 of `tables_mb`.
+    fn table_log(&self) -> u32 {
+        self.tables_mb.max(1).ilog2()
+    }
+
+    /// Full model: log2 of the most 64-byte slots in its table.
+    pub fn model_table_bits(&self) -> i64 {
+        (self.table_log() as i64 + 14).clamp(12, 27)
+    }
+
+    /// Fast engine: log2 of the most 16-byte buckets in a table.
+    pub fn fast_table_bits(&self) -> u32 {
+        (self.table_log() + 16).clamp(16, 28)
+    }
+}
+
+/// The settings in effect in this process.
+pub struct Config {
+    pub profile: usize,
+    /// The stored knobs, as the header holds them.
+    pub knobs: String,
+    pub s: Settings,
+}
+
+static CONFIG: OnceLock<Config> = OnceLock::new();
+
+/// `knobs`, split into (what an archive stores, what only this run uses), later repeats of a name dropped.
+fn split_knobs(knobs: &str) -> Result<(String, Vec<(String, i64)>), String> {
+    let mut seen: Vec<(String, i64)> = Vec::new();
+    for (k, v) in header::parse(knobs)? {
+        if !seen.iter().any(|(n, _)| *n == k) {
+            seen.push((k, v));
+        }
+    }
+    // stored knobs in the order of `STORED`, so equal settings make equal headers
+    let stored: Vec<String> = STORED.iter().filter_map(|n| seen.iter().find(|(k, _)| k == n).map(|(k, v)| format!("{k}={v}"))).collect();
+    let run = seen.into_iter().filter(|(k, _)| RUNTIME.contains(&k.as_str())).collect();
+    Ok((stored.join(","), run))
+}
+
+/// The stored part of a knob string.
+pub fn stored_form(knobs: &str) -> Result<String, String> {
+    Ok(split_knobs(knobs)?.0)
+}
+
+/// The knob string of the environment.
+pub fn env() -> String {
+    std::env::var("SLOOT_KNOBS").unwrap_or_default()
+}
+
+fn config(profile: usize, knobs: &str) -> Result<Config, String> {
+    let (stored, mut run) = split_knobs(knobs)?;
+    // runtime knobs also come from the environment (a decoder passes the archive's stored knobs only)
+    for (k, v) in split_knobs(&env()).map(|e| e.1).unwrap_or_default() {
+        if !run.iter().any(|(n, _)| *n == k) {
+            run.push((k, v));
+        }
+    }
+    let mut s = Settings::profile(profile);
+    for (k, v) in header::parse(&stored)?.into_iter().chain(run) {
+        s.apply(&k, v);
+    }
+    Ok(Config { profile, knobs: stored, s })
+}
+
+/// Fix this process's settings: a profile and knobs (the first copy of a name wins; runtime knobs of SLOOT_KNOBS are
+/// added). Must come before the first `cfg` call; an error if other settings are already in effect.
+pub fn set(profile: usize, knobs: &str) -> Result<(), String> {
+    let c = config(profile, knobs)?;
+    let (p, k) = (c.profile, c.knobs.clone());
+    let have = CONFIG.get_or_init(|| c);
+    if have.profile == p && have.knobs == k { Ok(()) } else { Err("internal error: settings read too late".into()) }
+}
+
+/// `set` by profile name.
+pub fn set_named(profile: &str, knobs: &str) -> Result<(), String> {
+    set(index(profile)?, knobs)
+}
+
+pub fn index(profile: &str) -> Result<usize, String> {
+    PROFILES.iter().position(|p| *p == profile).ok_or_else(|| format!("unknown profile {profile} (have: {})", PROFILES.join(", ")))
+}
+
+pub const DEFAULT_PROFILE: &str = "high";
+
+/// The settings in effect. Nothing chosen yet: the default profile with the environment's knobs.
+pub fn config_now() -> &'static Config {
+    CONFIG.get_or_init(|| {
+        let p = index(DEFAULT_PROFILE).unwrap_or(0);
+        config(p, &env()).or_else(|_| config(p, "")).expect("the default profile")
+    })
+}
+
+pub fn cfg() -> &'static Settings {
+    &config_now().s
+}
+
+/// Worker threads this process may use (knob `threads`, default: every core). Caps the block / piece workers and the
+/// format scan. The main model's output does not depend on it; the LZ profiles cut a block into one
+/// piece per thread, so their archives differ slightly with the count (any build unpacks them). With 1, the few fixed
+/// forks (a stream's parts) run one after the other.
+pub fn threads() -> usize {
+    match cfg().threads {
+        0 => crate::cpu::cap().unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)),
+        t => t.min(256),
+    }
+}
+
+/// A forked part of a job: with one thread allowed, wait for it before going on.
+pub fn paced<'s, T>(h: std::thread::ScopedJoinHandle<'s, T>) -> std::thread::ScopedJoinHandle<'s, T> {
+    if threads() == 1 {
+        while !h.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    h
+}
+
+/// The header written in front of an archive.
+pub fn prefix() -> Vec<u8> {
+    let c = config_now();
+    header::write(c.profile, &c.knobs)
+}
+
+/// Split the header off an archive.
+pub fn strip(b: &[u8]) -> Result<(Option<header::Settings<'_>>, &[u8]), String> {
+    header::read(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::header::OLDEST_REV;
+
+    #[test]
+    fn archives_this_build_cannot_read_are_refused_by_name() {
+        assert!(strip(&[b'S', b'L', b'R', OLDEST_REV - 1, 0, 0]).unwrap_err().contains("older"));
+        assert!(strip(&[b'S', b'L', b'R', BUILD_REV + 1, 0, 0]).unwrap_err().contains("newer"));
+        assert!(strip(&[b'S', b'L', b'R', BUILD_REV, 0, 0]).is_ok());
+        assert!(strip(&[b'S', b'L', b'R', BUILD_REV, 99, 0]).is_err());
+        assert!(strip(&[b'S', b'L', b'R', BUILD_REV, 0, 5, b'a']).is_err());
+    }
+
+    #[test]
+    fn header_round_trip() {
+        let h = header::write(5, "tables=1024,pieces=4");
+        let mut b = h.clone();
+        b.extend_from_slice(b"body");
+        let (s, rest) = strip(&b).unwrap();
+        assert_eq!(s, Some((5, "tables=1024,pieces=4")));
+        assert_eq!(rest, b"body");
+    }
+
+    #[test]
+    fn knobs_split_and_checked() {
+        let (stored, run) = split_knobs("threads=2,pieces=4,tables=512,pieces=9").unwrap();
+        assert_eq!(stored, "tables=512,pieces=4");
+        assert_eq!(run, vec![("threads".to_string(), 2)]);
+        assert!(split_knobs("tbmax=25").is_err());
+        assert!(split_knobs("tables").is_err());
+    }
+
+    #[test]
+    fn knobs_change_the_profile() {
+        let ultra = config(5, "").unwrap().s;
+        assert_eq!((ultra.model_table_bits(), ultra.fast_table_bits()), (25, 27));
+        assert!(ultra.split && !ultra.mixer_layer);
+        let c = config(5, "tables=1024,mixer_layer=1,split=0").unwrap().s;
+        assert_eq!(c.model_table_bits(), 24);
+        assert!(!c.split && c.mixer_layer);
+        // fastest never looks inside files
+        assert!(!config(0, "unpack=1").unwrap().s.unpack);
+        assert_eq!(config(4, "solid=64").unwrap().s.alone_kb, 64 << 10);
+    }
+}

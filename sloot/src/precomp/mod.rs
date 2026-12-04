@@ -1,0 +1,945 @@
+//! Find deflate streams (zlib/PDF, zip entries, gzip, PNG IDAT runs) and replace them by their inflated data
+//! plus reconstruction info. Every segment is verified (rebuilt and compared) before it is accepted.
+
+pub mod sqlite;
+pub mod nls;
+pub mod mp4;
+pub mod b64;
+pub mod csvcol;
+pub mod eol;
+pub mod gif;
+pub mod raster;
+pub mod utf16;
+pub mod net;
+pub mod wdict;
+pub mod pym;
+pub mod bz2;
+pub mod gguf;
+pub mod lz4;
+pub mod hdf5;
+pub mod qtlz4;
+pub mod bitcode;
+pub mod pdfpath;
+pub mod psd;
+pub mod mcbits;
+pub mod tar;
+pub mod relzma;
+pub mod sevenz;
+pub mod wiki;
+pub mod deflate;
+pub mod exe;
+pub mod jpeg;
+pub mod lms;
+pub mod mp3;
+pub mod mp3tab;
+pub mod planes;
+pub mod png;
+pub mod redeflate;
+pub mod type1;
+pub mod wav;
+pub mod flac;
+
+pub use exe::{arm64_bl, x86_rel};
+use exe::{pe_code_ranges, swap_words};
+
+/// Fixed bits of the x86 recon flags byte (bit 0 = 64-bit code).
+const X86_FLAGS: u8 = 6;
+use png::*;
+use type1::*;
+use wav::*;
+
+use crate::container::crc32;
+use redeflate::Rd;
+
+pub struct Seg {
+    pub pos: usize,
+    pub clen: usize,
+    pub plain: Vec<u8>,
+    pub recon: Vec<u8>,
+    pub hint: Option<(u32, u8)>,      // plain is an 8-bit raster: (bytes per row, channels)
+}
+
+const MAX_OUT: usize = 1 << 28;
+thread_local!(static LAST: std::cell::Cell<(usize, usize, u8, u8)> = const { std::cell::Cell::new((0, 0, 0, 0)) });
+const MIN_CLEN: usize = 24;
+
+fn adler32(d: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for ch in d.chunks(5552) {
+        for &x in ch {
+            a += x as u32;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    b << 16 | a
+}
+
+fn put_var(o: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        o.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    o.push(v as u8);
+}
+
+thread_local! {
+    /// Set while scanning a file whose streams are worth inflating whatever they expand to (Minecraft region files:
+    /// every chunk is a zlib stream of sparse block arrays, 20-30x).
+    static NOCAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Speed profiles (knob dxmax): a deflate stream that expands more than dxmax times is left compressed. Highly
+/// compressible streams (screenshots: 100x) cost the most to re-deflate exactly and to model after inflating.
+/// Text-like inflated data (XML, HTML, PDF content) models far better than pixels and is not capped: Office XML
+/// often expands 20-50x.
+fn expansion_ok(used: usize, plain: &[u8]) -> bool {
+let m = crate::knobs::cfg().unpack_limit;
+    if m == 0 || NOCAP.with(|c| c.get()) || plain.len() <= used.saturating_mul(m) {
+        return true;
+    }
+    let step = (plain.len() / 4096).max(1);
+    let (mut n, mut txt) = (0usize, 0usize);
+    for &b in plain.iter().step_by(step) {
+        n += 1;
+        txt += (b == 9 || b == 10 || b == 13 || (32..127).contains(&b)) as usize;
+    }
+// text is never capped
+    txt * 100 >= n * 95
+}
+
+fn zlib_hdr_ok(a: u8, b: u8) -> bool {
+    a & 0x0f == 8 && a >> 4 <= 7 && ((a as u32) << 8 | b as u32) % 31 == 0 && b & 0x20 == 0
+}
+
+/// Parse a zlib stream at z; returns (bytes used, plain, recon-without-kind).
+fn try_zlib(z: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
+    if z.len() < 8 || !zlib_hdr_ok(z[0], z[1]) {
+        return None;
+    }
+    let p = deflate::inflate(&z[2..], MAX_OUT).ok()?;
+    let end = 2 + p.used;
+    if end + 4 > z.len() {
+        return None;
+    }
+    let ad = u32::from_be_bytes(z[end..end + 4].try_into().unwrap());
+    if ad != adler32(&p.plain) {
+        return None; // not a real zlib stream (or damaged): leave it alone
+    }
+    if !expansion_ok(p.used, &p.plain) {
+        return None;
+    }
+    let (d, st) = redeflate::describe(&p, (z[0] >> 4) + 8);
+    LAST.with(|l| l.set((st.toks, st.misses, st.cfg.level, st.cfg.mem)));
+    let mut r = vec![z[0], z[1]];
+    r.extend_from_slice(&d);
+    Some((end + 4, p.plain, r))
+}
+
+fn try_raw(z: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
+    let p = deflate::inflate(z, MAX_OUT).ok()?;
+    if !expansion_ok(p.used, &p.plain) {
+        return None;
+    }
+    let (d, st) = redeflate::describe(&p, 15);
+    LAST.with(|l| l.set((st.toks, st.misses, st.cfg.level, st.cfg.mem)));
+    Some((p.used, p.plain, d))
+}
+
+/// Rebuild many segments (plain, recon) on all cores; results in order. Re-deflating is the slow part of unpacking
+/// a PDF or zip with hundreds of streams, and the segments are independent.
+pub fn rebuild_all(items: &[(&[u8], &[u8])]) -> Vec<Result<Vec<u8>, ()>> {
+    let n = items.len();
+    let threads = crate::knobs::threads().min(n);
+    if threads <= 1 || items.iter().map(|(p, _)| p.len()).sum::<usize>() < 1 << 16 {
+        return items.iter().map(|(p, r)| rebuild(p, r)).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let out = std::sync::Mutex::new((0..n).map(|_| Err(())).collect::<Vec<Result<Vec<u8>, ()>>>());
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                let v = rebuild(items[i].0, items[i].1);
+                out.lock().unwrap()[i] = v;
+            });
+        }
+    });
+    out.into_inner().unwrap()
+}
+
+/// Rebuild the original bytes of one segment.
+pub fn rebuild(plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
+    let kind = *recon.first().ok_or(())?;
+    match kind {
+        // outlined-text content stream: coordinates back to absolute, then the wrapped segment's own rebuild
+        35 => rebuild(&crate::precomp::pdfpath::unwrap(plain).ok_or(())?, &recon[1..]),
+        0 => redeflate::rebuild(plain, &recon[1..]),
+        1 => rebuild_zlib(plain, &recon[1..]),
+        2 => {
+            let mut r = Rd { b: recon, p: 1 };
+            let n = r.var()? as usize;
+            let mut lens = Vec::with_capacity(n.min(1 << 16));
+            for _ in 0..n {
+                lens.push(r.var()? as usize);
+            }
+            let z = rebuild_zlib(plain, &recon[r.p..])?;
+            if lens.iter().sum::<usize>() != z.len() {
+                return Err(());
+            }
+            let mut o = Vec::with_capacity(z.len() + 12 * n);
+            let mut q = 0;
+            for l in lens {
+                o.extend_from_slice(&(l as u32).to_be_bytes());
+                let st = o.len();
+                o.extend_from_slice(b"IDAT");
+                o.extend_from_slice(&z[q..q + l]);
+                let c = crc32(&o[st..]);
+                o.extend_from_slice(&c.to_be_bytes());
+                q += l;
+            }
+            Ok(o)
+        }
+        3 => Ok(plain.to_vec()),
+        8 => crate::precomp::jpeg::rebuild(plain, &recon[1..]).ok_or(()),
+        11 => crate::precomp::mp3::rebuild(plain, &recon[1..]).ok_or(()),
+        14 => crate::precomp::sqlite::rebuild(plain, &recon[1..]).ok_or(()),
+        15 => crate::precomp::nls::rebuild(plain, &recon[1..]).ok_or(()),
+        16 => crate::precomp::mp4::rebuild(plain, &recon[1..]).ok_or(()),
+        17 => crate::precomp::eol::rebuild(plain, &recon[1..]).ok_or(()),
+        18 => crate::precomp::net::rebuild(plain, &recon[1..]).ok_or(()),
+        19 => crate::precomp::wdict::rebuild(plain, &recon[1..]).ok_or(()),
+        20 => crate::precomp::pym::rebuild(plain, recon),
+        36 => crate::precomp::tar::rebuild(plain, recon),
+        22 => crate::precomp::wiki::rebuild(plain, recon),
+        23 => crate::precomp::utf16::rebuild(plain, recon).ok_or(()),
+        24 => crate::precomp::b64::rebuild(plain, recon).ok_or(()),
+        37 => crate::precomp::flac::inverse(plain, recon).ok_or(()),
+        39 => crate::precomp::planes::rebuild(plain).ok_or(()),
+        40 => crate::precomp::relzma::rebuild(plain, recon),
+        41 => crate::precomp::csvcol::rebuild(plain, recon).ok_or(()),
+        25 => crate::precomp::raster::aiff_rebuild(plain, recon).ok_or(()),
+        26 => crate::precomp::gif::rebuild(plain, recon).ok_or(()),
+        28 => crate::precomp::mcbits::rebuild(plain, recon).ok_or(()),
+        29 => crate::precomp::bz2::rebuild(plain, recon).ok_or(()),
+        30 => crate::precomp::gguf::rebuild(plain, recon).ok_or(()),
+        31 => crate::precomp::psd::rebuild(plain, recon).ok_or(()),
+        32 => crate::precomp::hdf5::rebuild(plain, recon).ok_or(()),
+        33 => crate::precomp::qtlz4::rebuild(plain, recon).ok_or(()),
+        34 => crate::precomp::bitcode::rebuild(plain, recon).ok_or(()),
+        9 => {
+            let mut d = plain.to_vec();
+            t1_charstrings(&mut d, true);
+            t1_crypt(&mut d, 55665, true);
+            Ok(d)
+        }
+        12 => {
+            let mut r = Rd { b: recon, p: 1 };
+            let rva = r.var()? as u32;
+            let mut d = plain.to_vec();
+            swap_words(&mut d);
+            arm64_bl(&mut d, rva, false);
+            Ok(d)
+        }
+        10 => {
+            let (ch, bps) = (*recon.get(1).ok_or(())? as usize, *recon.get(2).ok_or(())? as usize);
+            pcm_lms(plain, ch, bps, false).ok_or(())
+        }
+        13 => {
+            // x86 code section: CALL / JMP / Jcc and RIP-relative operands made absolute: [13][rva varint][flags],
+            // flags: 1 = 64-bit code, plus X86_FLAGS
+            let mut r = Rd { b: recon, p: 1 };
+            let rva = r.var()? as u32;
+            let mut d = plain.to_vec();
+            let fl = *recon.get(r.p).ok_or(())?;
+            if fl & !1 != X86_FLAGS {
+                return Err(());
+            }
+            x86_rel(&mut d, rva, fl & 1 == 1, false);
+            Ok(d)
+        }
+        4 => {
+            // [4][bpp][rowbytes varint][filter byte per row][kind-2 recon]; plain = unfiltered pixels
+            let mut r = Rd { b: recon, p: 1 };
+            let bpp = r.u8()? as usize;
+            let rb = r.var()? as usize;
+            if rb == 0 || plain.len() % rb != 0 {
+                return Err(());
+            }
+            let h = plain.len() / rb;
+            let f = r.bytes(h)?;
+            let filtered = png_refilter(plain, f, rb, bpp).ok_or(())?;
+            rebuild(&filtered, &recon[r.p..])
+        }
+        _ => Err(()),
+    }
+}
+
+fn rebuild_zlib(plain: &[u8], r: &[u8]) -> Result<Vec<u8>, ()> {
+    if r.len() < 2 {
+        return Err(());
+    }
+    let mut o = vec![r[0], r[1]];
+    o.extend_from_slice(&redeflate::rebuild(plain, &r[2..])?);
+    o.extend_from_slice(&adler32(plain).to_be_bytes());
+    Ok(o)
+}
+
+fn accept(data: &[u8], pos: usize, clen: usize, plain: Vec<u8>, recon: Vec<u8>, out: &mut Vec<Seg>) -> bool {
+    accept_h(data, pos, clen, plain, recon, out, None)
+}
+
+fn accept_h(data: &[u8], pos: usize, clen: usize, plain: Vec<u8>, recon: Vec<u8>, out: &mut Vec<Seg>, hint: Option<(u32, u8)>) -> bool {
+    if clen < MIN_CLEN {
+        return false;
+    }
+    let (toks, misses, ..) = LAST.with(|l| l.get());
+    if misses * 200 > toks && !worth_expanding(&data[pos..pos + clen], &plain, &recon, hint) {
+        return false;
+    }
+    let rb = rebuild(&plain, &recon);
+    match rb {
+        Ok(b) if b == data[pos..pos + clen] => {
+            out.push(Seg { pos, clen, plain, recon, hint });
+            true
+        }
+        _ => false,
+    }
+}
+
+/// For streams the zlib emulator predicts poorly: is CM(plain) + CM(recon) smaller than CM(raw deflate bytes)?
+/// Estimated on a contiguous prefix (up to 1 MB of plain and the same fraction of raw and recon) with the small `lite`
+/// model on both sides: the exact answer needed full model passes over e.g. 15-30 MB of inflated PNG/PDF pixels.
+/// Only the choice to expand depends on it, never correctness.
+fn worth_expanding(raw: &[u8], plain: &[u8], recon: &[u8], hint: Option<(u32, u8)>) -> bool {
+    // exp 180: after three equal answers for streams of the same shape (unpacked size and geometry) in one scan,
+    // the answer is reused: an animated PNG's 23 alike frames each cost a 1 MB main-model estimate under ultra
+    // (16 s on one core while the others idled). The memo is cleared at the start of every scan (`memo_clear`),
+    // so a choice depends only on the data scanned, not on which thread ran it.
+    // only in data scanned in one pass whatever the thread count (under 512 KB: `scan_all` cuts at least two 256 KB
+    // chunks), so a choice never depends on how the scan was split (external review, exp 180)
+    let key = (hint, plain.len());
+    if !MEMO_ON.with(|m| m.get()) {
+        return worth_expanding_est(raw, plain, recon, hint);
+    }
+    if let Some(v) = MEMO.with(|m| m.borrow().iter().find(|e| e.0 == key && e.2 >= 3).map(|e| e.1)) {
+        return v;
+    }
+    let v = worth_expanding_est(raw, plain, recon, hint);
+    MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        match m.iter_mut().find(|e| e.0 == key) {
+            Some(e) if e.1 == v => e.2 += 1,
+            Some(e) => *e = (key, v, 1),
+            None => m.push((key, v, 1)),
+        }
+    });
+    v
+}
+
+thread_local! {
+    /// The memo is used in this scan (the data scanned is under 512 KB).
+    static MEMO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// (shape, answer, times in a row) of `worth_expanding` in the current scan.
+    static MEMO: std::cell::RefCell<Vec<((Option<(u32, u8)>, usize), bool, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn memo_clear() {
+    MEMO.with(|m| m.borrow_mut().clear());
+}
+
+fn worth_expanding_est(raw: &[u8], plain: &[u8], recon: &[u8], hint: Option<(u32, u8)>) -> bool {
+    use crate::model::Params;
+    let fast = crate::knobs::cfg().fast;
+    // (the LZ profiles can look at more: their estimate runs at tens of MB/s)
+    let lz = crate::knobs::cfg().lz.map_or(0, |l| l.level);
+    let cap: usize = if fast > 0 { 256 << 10 } else if lz > 0 && hint.is_none() { 16 << 20 } else if lz > 0 { 256 << 10 } else { 1 << 20 };
+    let f = (cap as f64 / plain.len().max(1) as f64).min(1.0);
+    let unit = hint.map(|(s, _)| s.max(1) as usize).unwrap_or(1);
+    let pl = ((plain.len() as f64 * f) as usize / unit * unit).max(unit.min(plain.len()));
+    let raw_prefix = if pl < plain.len() { crate::precomp::relzma::last_prefix_raw(pl) } else { None };
+    let (rw, rc) = (raw_prefix.unwrap_or_else(|| ((raw.len() as f64 * f) as usize).max(1)).min(raw.len()), ((recon.len() as f64 * f) as usize).min(recon.len()));
+    // trial codings only: kept out of the progress totals and the live ratio (`quiet`); counted, 256 KB samples of
+    // pixels coding to ~2 KB showed in the GUI as compression ratios far over 100 % at the start of a job
+    let c_est = |d: &[u8], img: Option<(u32, u8)>| -> f64 {
+        if d.is_empty() {
+            return 0.0;
+        }
+        if fast > 0 || lz > 0 {
+            // speed / LZ profiles: estimated by the engine that will code it (pixels go to the fast engine in both)
+            let im = img.filter(|&(st, ch)| st > 0 && (1..=4).contains(&ch)).map(|(st, ch)| (st as usize, ch as usize));
+            if fast == 0 && im.is_none() {
+                return crate::lz::compress(d, 0).1.len() as f64 * 8.0;
+            }
+            // pixels at the level that will code them (exp 176: image model v2 exists at level 2 only; level 1
+            // underrated unwrapping photos by ~30 %)
+            let lv = if im.is_some() { fast.clamp(1, 2) } else { 1 };
+            return crate::fast::compress(d, lv, im).1.len() as f64 * 8.0;
+        }
+        let mut p = Params::for_len(d.len());
+        p.img = img;
+        p.lite = true;
+        crate::cm::code_length(d, p)
+    };
+    let c = |d: &[u8], img: Option<(u32, u8)>| -> f64 { crate::progress::quiet(|| c_est(d, img)) };
+    // Fast prefilter for the main model: only invoke the expensive single-threaded lite CM estimator in the
+    // 0.85..=1.15 borderline ratio band so large PDF/compressed expansions do not stall at 1 core.
+    if fast == 0 && lz == 0 && plain.len() >= (16 << 10) {
+        let f_est = |d: &[u8], img: Option<(u32, u8)>| -> usize {
+            if d.is_empty() {
+                return 0;
+            }
+            let im = img.filter(|&(st, ch)| st > 0 && (1..=4).contains(&ch)).map(|(st, ch)| (st as usize, ch as usize));
+            crate::progress::quiet(|| crate::fast::compress(d, 1, im).1.len())
+        };
+        let (fa, fb) = std::thread::scope(|sc| {
+            let h = crate::knobs::paced(sc.spawn(|| f_est(&raw[..rw], None)));
+            (f_est(&plain[..pl], hint) + f_est(&recon[..rc], None), h.join().unwrap())
+        });
+        if fb > 0 && fa * 100 < fb * 85 {
+            return true;
+        }
+        if fb > 0 && fa * 100 > fb * 115 {
+            return false;
+        }
+    }
+    let (a, b) = std::thread::scope(|sc| {
+        let h = crate::knobs::paced(sc.spawn(|| c(&raw[..rw], None)));
+        (c(&plain[..pl], hint) + c(&recon[..rc], None), h.join().unwrap())
+    });
+    a < b * 0.98
+}
+
+pub fn find(data: &[u8]) -> Vec<Seg> {
+    find_r(data, false)
+}
+
+/// Does `data` start like a sloot archive or stream (settings header, packed settings or the bare format)?
+fn is_sloot(data: &[u8]) -> bool {
+    data.starts_with(b"SLR") || data.starts_with(b"SLZ") || data.starts_with(b"SLT\x02")
+}
+
+/// `report`: scanned bytes go to the progress line (the unwrapping stage of a folder archive).
+pub fn find_r(data: &[u8], report: bool) -> Vec<Seg> {
+    // a sloot archive is left as it is: what it holds is compressed (or encrypted) by sloot already
+    if is_sloot(data) {
+        if report {
+            crate::progress::scanned(data.len() as u64);
+        }
+        return Vec::new();
+    }
+    memo_clear();
+    MEMO_ON.with(|m| m.set(data.len() < 512 << 10));
+    let n = data.len();
+    let whole = |v: Vec<Seg>| {
+        if report {
+            crate::progress::scanned(n as u64);
+        }
+        v
+    };
+    // fastest profiles (knob xlite): machine code only - nothing is inflated, no whole-file transform is tried
+    let lite = crate::knobs::cfg().lz.is_some_and(|l| l.code_only);
+    if lite {
+        let mut code = pe_code_ranges(data);
+        if code.is_empty() {
+            code = crate::precomp::raster::elf_code_ranges(data);
+        }
+        return whole(if code.is_empty() { Vec::new() } else { scan_all(data, &code, false) });
+    }
+    // transforms of the whole file; the nested scan of the plain does the rest: MediaWiki dump (kind 22), tar
+    // archive (36), class-coded word dictionary (19, large texts; knob dictionary), .NET metadata tables (18, in place)
+    type Whole = fn(&[u8]) -> Option<(Vec<u8>, Vec<u8>)>;
+    let wdict: Whole = crate::precomp::wdict::analyse;
+    let forms: [Option<Whole>; 4] = [
+        Some(crate::precomp::wiki::analyse),
+        Some(crate::precomp::tar::analyse),
+        crate::knobs::cfg().dictionary.then_some(wdict),
+        Some(crate::precomp::net::analyse),
+    ];
+    for f in forms.into_iter().flatten() {
+        if let Some((plain, recon)) = f(data) {
+            if rebuild(&plain, &recon).map(|b| b == data).unwrap_or(false) {
+                return whole(vec![Seg { pos: 0, clen: n, plain, recon, hint: None }]);
+            }
+        }
+    }
+    let mut code = pe_code_ranges(data);
+    if code.is_empty() {
+        code = crate::precomp::raster::elf_code_ranges(data);
+    }
+    let mut segs = scan_all(data, &code, report);
+    // PDF content streams with outlined text: glyph coordinates made relative (kind 35 wraps the segment)
+    {
+        let wrapped: Vec<Option<(Vec<u8>, Vec<u8>)>> =
+            crate::archive::par_map(segs.len(), crate::knobs::threads(), |k| if segs[k].hint.is_none() { crate::precomp::pdfpath::wrap(&segs[k].plain, &segs[k].recon) } else { None });
+        for (s, w) in segs.iter_mut().zip(wrapped) {
+            if let Some((p, r)) = w {
+                s.plain = p;
+                s.recon = r;
+            }
+        }
+    }
+    segs
+}
+
+/// The scan in parallel: workers scan 4 MB chunks, then the pieces are joined exactly as one pass would have made
+/// them. A scan position's outcome depends only on the position (not on what came before), so wherever the joined
+/// result arrives at a position a worker also visited, that worker's segments from there on are the same ones.
+#[allow(non_snake_case)]
+fn scan_all(data: &[u8], code: &[(usize, usize, u32, u8)], report: bool) -> Vec<Seg> {
+    let n = data.len();
+    let threads = crate::knobs::threads();
+    // chunk size (exp 111): fixed 4 MB gave a 7.7 MB block of unwrapped PDF / zip contents two workers, and that
+    // block's nested scan ran alone at the end of corpus/dev (14 s): n / (threads x 4), at least 256 KB. The join
+    // below gives the same segments for any chunk size.
+    let CH: usize = (n / (threads * 4)).max(256 << 10);
+    let mut out = Vec::new();
+    let nocap = crate::knobs::cfg().unpack_limit > 0 && crate::derive::mcr::chunks(data).is_some();
+    if n < 2 * CH || threads < 2 {
+        scan(data, code, 0, n, &mut out, report, nocap);
+        return out;
+    }
+    let chunks = n.div_ceil(CH);
+    let mut res: Vec<(Vec<Seg>, usize)> = crate::archive::par_map(chunks, threads, |k| {
+        let mut o = Vec::new();
+        let e = scan(data, code, k * CH, ((k + 1) * CH).min(n), &mut o, report, nocap);
+        (o, e)
+    });
+    let mut i = 0;
+    while i + 8 <= n {
+        let j = i / CH;
+        let visited = i < res[j].1 && !res[j].0.iter().any(|s| s.pos < i && i < s.pos + s.clen);
+        if visited {
+            let (segs, end) = std::mem::take(&mut res[j]);
+            out.extend(segs.into_iter().filter(|s| s.pos >= i));
+            i = end;
+        } else {
+            // inside something a worker started mid-way took for a segment: step on until the two agree again
+            i = scan(data, code, i, i + 1, &mut out, false, nocap);
+        }
+    }
+    out
+}
+
+/// One pass over data[start..], until the position reaches `stop` (a segment may end beyond it). Returns the end
+/// position. Segments are appended to `out`.
+fn scan(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, stop: usize, out: &mut Vec<Seg>, report: bool, nocap: bool) -> usize {
+    memo_clear();
+    MEMO_ON.with(|m| m.set(data.len() < 512 << 10));
+    NOCAP.with(|c| c.set(nocap));
+    let before = out.len();
+    let e = scan_capped(data, ranges, start, stop, out, report);
+    NOCAP.with(|c| c.set(false));
+    // a segment's buffers keep only what they hold: a reader that sized one from the data after it would otherwise
+    // keep that reservation for as long as the segment lives (sloot-lab: ~450 MB per bitcode member, 180 GB)
+    for s in &mut out[before..] {
+        if s.plain.capacity() > s.plain.len() + (s.plain.len() >> 3) + 4096 {
+            s.plain.shrink_to_fit();
+        }
+        if s.recon.capacity() > s.recon.len() + (s.recon.len() >> 3) + 4096 {
+            s.recon.shrink_to_fit();
+        }
+    }
+    e
+}
+
+fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, stop: usize, out: &mut Vec<Seg>, report: bool) -> usize {
+    let n = data.len();
+    let mut i = start;
+    let mut code: Vec<(usize, usize, u32, u8)> = ranges.iter().rev().copied().filter(|r| r.0 >= start).collect();
+    let mut told = start;
+    let lite = crate::knobs::cfg().lz.is_some_and(|l| l.code_only);
+    let (want_jpeg, want_mp3) = (crate::knobs::cfg().jpeg, crate::knobs::cfg().mp3);
+    let mut pending_lzma: Vec<crate::precomp::sevenz::LzmaSeg> = Vec::new();
+    while i + 8 <= n && (i < stop || !pending_lzma.is_empty()) {
+        if i >= stop {
+            let next_off = pending_lzma.last().unwrap().off;
+            if next_off > i {
+                i = next_off;
+                continue;
+            }
+        }
+        while pending_lzma.last().is_some_and(|s| s.off < i) {
+            pending_lzma.pop();
+        }
+        if let Some(&seg) = pending_lzma.last() {
+            if i == seg.off {
+                pending_lzma.pop();
+                if out.last().is_none_or(|p| p.pos + p.clen <= i) && i + seg.clen <= n {
+                    if let Some((plain, recon)) = crate::precomp::relzma::describe(&data[i..i + seg.clen], seg.spec) {
+                        LAST.with(|l| l.set((1, 1, 0, 0)));
+                        if accept(data, i, seg.clen, plain, recon, out) {
+                            i += seg.clen;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        if i >= stop {
+            break;
+        }
+        if report && i - told >= 1 << 16 {
+            crate::progress::scanned((i - told) as u64);
+            told = i;
+        }
+        LAST.with(|l| l.set((0, 0, 0, 0)));
+        crate::precomp::relzma::clear_last_chunks();
+        while code.last().is_some_and(|r| r.0 < i) {
+            code.pop();
+        }
+        if let Some(&(off, len, rva, arch)) = code.last() {
+            if i >= off {
+                code.pop();
+                if i == off {
+                    let mut plain = data[off..off + len].to_vec();
+                    let mut recon = vec![if arch == 2 { 12u8 } else { 13u8 }];
+                    if arch == 2 {
+                        arm64_bl(&mut plain, rva, true);
+                        swap_words(&mut plain);
+                    } else {
+                        x86_rel(&mut plain, rva, arch == 1, true);
+                    }
+                    put_var(&mut recon, rva as u64);
+                    if arch != 2 {
+                        recon.push((arch == 1) as u8 | X86_FLAGS);
+                    }
+                    let hint = Some((0, match arch {
+                        0 => 0xE0,
+                        1 => 0xE1,
+                        _ => 0xE2,
+                    }));
+                    if rebuild(&plain, &recon).map(|b| b == data[off..off + len]).unwrap_or(false) {
+                        out.push(Seg { pos: off, clen: len, plain, recon, hint });
+                        i = off + len;
+                        continue;
+                    }
+                }
+            }
+        }
+        if lite {
+            // straight to the next code range
+            i = code.last().map(|r| r.0).unwrap_or(n).max(i + 1);
+            continue;
+        }
+        let w = &data[i..];
+        // Standalone .lzma at offset 0 (kind 40)
+        if i == 0 {
+            if let Some(seg) = crate::precomp::sevenz::scan_lzma_whole(data) {
+                if let Some((plain, recon)) = crate::precomp::relzma::describe(&data[seg.off..seg.off + seg.clen], seg.spec) {
+                    LAST.with(|l| l.set((1, 1, 0, 0)));
+                    if accept(data, seg.off, seg.clen, plain, recon, out) {
+                        i = seg.off + seg.clen;
+                        continue;
+                    }
+                }
+            }
+        }
+        // 7z archive or .xz stream (kind 40): queue each inner LZMA1/LZMA2 payload so container framing stays in main
+        if (w[0] == 0x37 && w[1] == 0x7a && w[2] == 0xbc && w[3] == 0xaf && w[4] == 0x27 && w[5] == 0x1c) || (w[0] == 0xfd && w[1] == 0x37 && w[2] == 0x7a && w[3] == 0x58 && w[4] == 0x5a && w[5] == 0x00) {
+            let found = if w[0] == 0x37 { crate::precomp::sevenz::scan_7z(w) } else { crate::precomp::sevenz::scan_xz(w) };
+            if let Some((_, segs)) = found {
+                for seg in segs {
+                    let abs_off = i + seg.off;
+                    if abs_off + seg.clen <= n {
+                        let mut shifted = seg;
+                        shifted.off = abs_off;
+                        pending_lzma.push(shifted);
+                    }
+                }
+                pending_lzma.sort_by_key(|s| std::cmp::Reverse(s.off));
+                i += 6;
+                continue;
+            }
+        }
+        // bzip2 stream from the reference encoder (kind 29): the analysis re-encodes and compares
+        if w[0] == b'B' && w[1] == b'Z' && w[2] == b'h' {
+            if let Some((used, plain, recon)) = crate::precomp::bz2::analyse(w) {
+                out.push(Seg { pos: i, clen: used, plain, recon, hint: None });
+                i += used;
+                continue;
+            }
+        }
+        // HDF5 (Substance Painter projects): chunked datasets gathered (kind 32)
+        if w[0] == 0x89 && w[1..8] == *b"HDF
+
+" {
+            if let Some((plain, recon)) = crate::precomp::hdf5::analyse(w) {
+                if rebuild(&plain, &recon).map(|b| b == w).unwrap_or(false) {
+                    out.push(Seg { pos: i, clen: w.len(), plain, recon, hint: None });
+                    i = n;
+                    continue;
+                }
+            }
+        }
+        // LLVM bitcode (Rust LTO rlibs): bit-packed records -> byte-aligned values (kind 34)
+        if w[0] == b'B' && w[1] == b'C' && w[2] == 0xC0 && w[3] == 0xDE {
+            if let Some((off, len, plain, recon)) = crate::precomp::bitcode::analyse(w) {
+                out.push(Seg { pos: i + off, clen: len, plain, recon, hint: None });
+                i += off + len;
+                continue;
+            }
+        }
+        // LZ4 behind a Qt QVariantMap header (Substance textures, kind 33)
+        if w[0] == 0 && w[1] == 0 && w[2] == 0 && (2..=40).contains(&w[3]) && w[4] == 0 && w[5] == 0 && w[6] == 0 && w.len() > 9 && w[8] == 0 {
+            if let Some((off, len, plain, recon)) = crate::precomp::qtlz4::analyse(w) {
+                out.push(Seg { pos: i + off, clen: len, plain, recon, hint: None });
+                i += off + len;
+                continue;
+            }
+        }
+        // Photoshop: PackBits channels -> raw rows (kind 31), one segment per channel block
+        if w[..4] == *b"8BPS" {
+            let segs = crate::precomp::psd::analyse(w);
+            if !segs.is_empty() {
+                let mut end = i;
+                for mut s in segs {
+                    s.pos += i;
+                    end = s.pos + s.clen;
+                    out.push(s);
+                }
+                i = end;
+                continue;
+            }
+        }
+        // GGUF model weights: tensors as planes (kind 30)
+        if w[..4] == *b"GGUF" {
+            if let Some((used, plain, recon)) = crate::precomp::gguf::analyse(w) {
+                out.push(Seg { pos: i, clen: used, plain, recon, hint: None });
+                i += used;
+                continue;
+            }
+        }
+        // Minecraft: bit-packed block / height arrays -> bytes (kind 28)
+        if w[0] == 0x0C && w[1] == 0 {
+            if let Some((off, len, plain, recon)) = crate::precomp::mcbits::analyse(w) {
+                if rebuild(&plain, &recon).map(|b| b == data[i + off..i + off + len]).unwrap_or(false) {
+                    out.push(Seg { pos: i + off, clen: len, plain, recon, hint: None });
+                    i += off + len;
+                    continue;
+                }
+            }
+        }
+        if w[0] & 0x7F == b'c' {
+            if let Some((used, plain, recon)) = crate::precomp::pym::analyse(w) {
+                if rebuild(&plain, &recon).map(|b| b == data[i..i + used]).unwrap_or(false) {
+                    out.push(Seg { pos: i, clen: used, plain, recon, hint: None });
+                    i += used;
+                    continue;
+                }
+            }
+        }
+        if i == 0 && w.len() >= 16 && &w[4..8] == b"ftyp" {
+            if let Some((used, plain, recon)) = crate::precomp::mp4::analyse(w) {
+                if rebuild(&plain, &recon).map(|b| b == data[..used]).unwrap_or(false) {
+                    out.push(Seg { pos: 0, clen: used, plain, recon, hint: None });
+                    i = used;
+                    continue;
+                }
+            }
+        }
+        if i == 0 {
+            if let Some((used, plain, recon)) = crate::precomp::nls::analyse(w) {
+                if rebuild(&plain, &recon).map(|b| b == data[..used]).unwrap_or(false) {
+                    out.push(Seg { pos: 0, clen: used, plain, recon, hint: None });
+                    i = used;
+                    continue;
+                }
+            }
+        }
+        if i == 0 {
+            if let Some((used, plain, recon)) = crate::precomp::sqlite::analyse(w) {
+                if rebuild(&plain, &recon).map(|b| b == data[..used]).unwrap_or(false) {
+                    out.push(Seg { pos: 0, clen: used, plain, recon, hint: None });
+                    i = used;
+                    continue;
+                }
+            }
+        }
+        if i == 0 {
+            if let Some((used, plain, recon)) = crate::precomp::utf16::analyse(w) {
+                if rebuild(&plain, &recon).map(|b| b == data[..used]).unwrap_or(false) {
+                    out.push(Seg { pos: 0, clen: used, plain, recon, hint: None });
+                    i = used;
+                    continue;
+                }
+            }
+        }
+        if crate::precomp::b64::is_char(w[0]) && (i == 0 || !crate::precomp::b64::is_char(data[i - 1])) {
+            if let Some((used, plain, recon)) = crate::precomp::b64::analyse(w) {
+                if rebuild(&plain, &recon).map(|b| b == data[i..i + used]).unwrap_or(false) {
+                    out.push(Seg { pos: i, clen: used, plain, recon, hint: None });
+                    i += used;
+                    continue;
+                }
+            }
+        }
+        // float arrays as byte planes (exp 180; runtime knob noplanes)
+        if i == 0 {
+            if let Some((used, plain, recon)) = crate::precomp::planes::analyse(w) {
+                if rebuild(&plain, &recon).map(|b| b == data[..used]).unwrap_or(false) {
+                    out.push(Seg { pos: 0, clen: used, plain, recon, hint: None });
+                    i = used;
+                    continue;
+                }
+            }
+        }
+        if i == 0 {
+            if let Some((used, plain, recon)) = crate::precomp::csvcol::analyse(w) {
+                if rebuild(&plain, &recon).map(|b| b == data[..used]).unwrap_or(false) {
+                    out.push(Seg { pos: 0, clen: used, plain, recon, hint: None });
+                    i = used;
+                    continue;
+                }
+            }
+        }
+        if i == 0 {
+            if let Some((used, plain, recon)) = crate::precomp::eol::analyse(w) {
+                if rebuild(&plain, &recon).map(|b| b == data[..used]).unwrap_or(false) {
+                    out.push(Seg { pos: 0, clen: used, plain, recon, hint: None });
+                    i = used;
+                    continue;
+                }
+            }
+        }
+        // knobs nojpg / nomp3 (profile `fast`): leave JPEG / MP3 packed - their symbol models cost ~30x the LZ time
+        if w.starts_with(&[0xFF, 0xD8, 0xFF]) && want_jpeg {
+            if let Some((used, plain, jr)) = crate::precomp::jpeg::analyse(w) {
+                let mut recon = vec![8u8];
+                recon.extend_from_slice(&jr);
+                out.push(Seg { pos: i, clen: used, plain, recon, hint: Some((0, 0xD0)) });
+                i += used;
+                continue;
+            }
+        }
+        if w[0] == 0xFF && w[1] & 0xFE == 0xFA && want_mp3 {
+            if let Some((used, plain, recon)) = crate::precomp::mp3::analyse(w) {
+                out.push(Seg { pos: i, clen: used, plain, recon, hint: Some((0, 0xA3)) });
+                i += used;
+                continue;
+            }
+        }
+        if w.starts_with(b"eexec") {
+            if let Some(e) = try_type1(data, i, out) {
+                i = e;
+                continue;
+            }
+        }
+        if i == 0 && w.starts_with(b"fLaC") {
+            if let Some(e) = crate::precomp::flac::try_flac(data, i, out) {
+                i = e;
+                continue;
+            }
+        }
+        if w.starts_with(b"RIFF") {
+            if let Some(e) = try_wav(data, i, out) {
+                i = e;
+                continue;
+            }
+        }
+        if i == 0 {
+            let r = crate::precomp::raster::try_tiff(w, out).or_else(|| crate::precomp::raster::try_pnm(w, out)).or_else(|| crate::precomp::raster::try_tga(w, out));
+            if let Some(e) = r {
+                i = e;
+                continue;
+            }
+        }
+        if w.starts_with(b"GIF8") {
+            if let Some(e) = crate::precomp::gif::try_gif(data, i, out) {
+                i = e;
+                continue;
+            }
+        }
+        if w.starts_with(b"FORM") {
+            if let Some(e) = crate::precomp::raster::try_aiff(data, i, out) {
+                i = e;
+                continue;
+            }
+        }
+        if w.starts_with(b"BM") && w.len() >= 54 {
+            if let Some(e) = try_bmp(data, i, out) {
+                i = e;
+                continue;
+            }
+        }
+        if w.starts_with(b"\x89PNG\r\n\x1a\n") {
+            if let Some(e) = try_png(data, i, out) {
+                i = e;
+                continue;
+            }
+        } else if w.starts_with(b"PK\x03\x04") && w.len() >= 30 && u16::from_le_bytes([w[8], w[9]]) == 8 {
+            let nl = u16::from_le_bytes([w[26], w[27]]) as usize;
+            let el = u16::from_le_bytes([w[28], w[29]]) as usize;
+            let st = i + 30 + nl + el;
+            if st < n {
+                if let Some((used, plain, d)) = try_raw(&data[st..]) {
+                    let mut recon = vec![0u8];
+                    recon.extend_from_slice(&d);
+                    if accept(data, st, used, plain, recon, out) {
+                        i = st + used;
+                        continue;
+                    }
+                }
+            }
+        } else if w[0] == 0x1f && w[1] == 0x8b && w[2] == 8 && w.len() > 18 {
+            let flg = w[3];
+            let mut st = 10;
+            if flg & 4 != 0 {
+                st += 2 + u16::from_le_bytes([w[10], w[11]]) as usize;
+            }
+            for bit in [8u8, 16] {
+                if flg & bit != 0 {
+                    while st < w.len() && w[st] != 0 {
+                        st += 1;
+                    }
+                    st += 1;
+                }
+            }
+            if flg & 2 != 0 {
+                st += 2;
+            }
+            if st < w.len() && flg & 0xe0 == 0 {
+                if let Some((used, plain, d)) = try_raw(&w[st..]) {
+                    let mut recon = vec![0u8];
+                    recon.extend_from_slice(&d);
+                    if accept(data, i + st, used, plain, recon, out) {
+                        i = i + st + used;
+                        continue;
+                    }
+                }
+            }
+        } else if zlib_hdr_ok(w[0], w[1]) {
+            if let Some((used, plain, rz)) = try_zlib(w) {
+                let mut recon = vec![1u8];
+                recon.extend_from_slice(&rz);
+                let before = &data[i.saturating_sub(1024)..i];
+                if let Some((rb, ch)) = pdf_predictor_geom(before, plain.len()) {
+                    if let Some((px, fl)) = png_unfilter(&plain, rb, ch) {
+                        let mut r4 = vec![4u8, ch as u8];
+                        put_var(&mut r4, rb as u64);
+                        r4.extend_from_slice(&fl);
+                        r4.extend_from_slice(&recon);
+                        if accept_h(data, i, used, px, r4, out, Some((rb as u32, ch as u8))) {
+                            i += used;
+                            continue;
+                        }
+                    }
+                }
+                let hint = pdf_image_hint(before, plain.len());
+                if accept_h(data, i, used, plain, recon, out, hint) {
+                    i += used;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if report {
+        crate::progress::scanned((i.min(n) - told.min(i.min(n))) as u64);
+    }
+    i
+}

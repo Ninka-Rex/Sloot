@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            sloot
+            sloot-gui
+      - name: GUI build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - name: sloot tests
+        working-directory: sloot
+        run: cargo test --release
+      - name: sloot-gui tests
+        working-directory: sloot-gui
+        run: cargo test --release
+      - name: Round trip on this repository (every profile)
+        shell: bash
+        run: |
+          cargo build --release --manifest-path sloot/Cargo.toml
+          exe=sloot/target/release/sloot
+          for p in fastest fast normal medium high; do
+            "$exe" a -p "$p" "rt-$p.sloot" sloot/src LICENSE README.md
+            "$exe" t "rt-$p.sloot"
+          done
+      - name: Keep an archive for the cross-platform check
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-archive
+          path: rt-high.sloot
+
+  cross:
+    name: Linux archive unpacks on Windows
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sloot
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-archive
+      - name: Build and test the archive
+        shell: bash
+        run: |
+          cargo build --release --manifest-path sloot/Cargo.toml
+          sloot/target/release/sloot t rt-high.sloot

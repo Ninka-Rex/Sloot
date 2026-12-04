@@ -1,0 +1,694 @@
+//! Raw deflate: inflate into tokens + block structure, and bit-exact re-encoding from them.
+//! Everything that is not determined by (plain data, token list) is recorded: block types, dynamic-Huffman headers
+//! (verbatim bits), stored-block alignment bits, trailing pad bits.
+
+pub const MAXBITS: usize = 15;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tok {
+    Lit,                          // literal = next plain byte
+    Match { len: u16, dist: u16 }, // len 3..258, dist 1..32768
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Block {
+    pub last: bool,
+    pub btype: u8,
+    pub hdr: Vec<u8>, // dynamic: header bits after BTYPE (packed LSB-first); stored: alignment bits
+    pub hdr_bits: u32,
+    pub ntok: u32, // tokens in this block (stored: number of bytes)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Parsed {
+    pub plain: Vec<u8>,
+    pub toks: Vec<Tok>,
+    pub blocks: Vec<Block>,
+    pub pad: u8, // value of the bits after the final EOB, up to the byte boundary
+    pub pad_bits: u8,
+    pub used: usize, // compressed bytes consumed
+}
+
+struct BitRd<'a> {
+    s: &'a [u8],
+    pos: usize, // bit position
+}
+
+impl<'a> BitRd<'a> {
+    #[inline(always)]
+    fn bit(&mut self) -> Result<u32, ()> {
+        let i = self.pos >> 3;
+        if i >= self.s.len() {
+            return Err(());
+        }
+        let b = (self.s[i] >> (self.pos & 7)) & 1;
+        self.pos += 1;
+        Ok(b as u32)
+    }
+    #[inline(always)]
+    fn bits(&mut self, n: u32) -> Result<u32, ()> {
+        let mut v = 0;
+        for i in 0..n {
+            v |= self.bit()? << i;
+        }
+        Ok(v)
+    }
+}
+
+/// Canonical Huffman decoding table (puff-style: counts per length + sorted symbols) + fast 9-bit lookup.
+pub struct Huff {
+    count: [u16; MAXBITS + 1],
+    sym: Vec<u16>,
+    fast: Vec<u16>, // (len << 12 | sym), 0 = slow path
+}
+
+const FASTB: u32 = 9;
+
+impl Huff {
+    pub fn new(lens: &[u8]) -> Result<Self, ()> {
+        let mut count = [0u16; MAXBITS + 1];
+        for &l in lens {
+            count[l as usize] += 1;
+        }
+        count[0] = 0;
+        let mut left: i32 = 1;
+        for l in 1..=MAXBITS {
+            left <<= 1;
+            left -= count[l] as i32;
+            if left < 0 {
+                return Err(()); // over-subscribed
+            }
+        }
+        let mut offs = [0u16; MAXBITS + 2];
+        for l in 1..=MAXBITS {
+            offs[l + 1] = offs[l] + count[l];
+        }
+        let mut sym = vec![0u16; lens.len()];
+        for (s, &l) in lens.iter().enumerate() {
+            if l != 0 {
+                sym[offs[l as usize] as usize] = s as u16;
+                offs[l as usize] += 1;
+            }
+        }
+        let mut h = Huff { count, sym, fast: vec![0; 1 << FASTB] };
+        // fill fast table from canonical codes
+        let codes = canonical_codes(lens);
+        for (s, &l) in lens.iter().enumerate() {
+            if l != 0 && l as u32 <= FASTB {
+                let rev = reverse(codes[s], l as u32);
+                let mut i = rev as usize;
+                while i < (1 << FASTB) {
+                    h.fast[i] = (l as u16) << 12 | s as u16;
+                    i += 1 << l;
+                }
+            }
+        }
+        Ok(h)
+    }
+
+    #[inline(always)]
+    fn decode(&self, r: &mut BitRd) -> Result<u32, ()> {
+        // fast path: peek FASTB bits when available
+        let i = r.pos >> 3;
+        if i + 3 < r.s.len() {
+            let w = u32::from_le_bytes([r.s[i], r.s[i + 1], r.s[i + 2], r.s[i + 3]]) >> (r.pos & 7);
+            let e = self.fast[(w & ((1 << FASTB) - 1)) as usize];
+            if e != 0 {
+                r.pos += (e >> 12) as usize;
+                return Ok((e & 0xfff) as u32);
+            }
+        }
+        let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
+        for l in 1..=MAXBITS {
+            code |= r.bit()? as i32;
+            let c = self.count[l] as i32;
+            if code - c < first {
+                return Ok(self.sym[(index + (code - first)) as usize] as u32);
+            }
+            index += c;
+            first += c;
+            first <<= 1;
+            code <<= 1;
+        }
+        Err(())
+    }
+}
+
+pub fn canonical_codes(lens: &[u8]) -> Vec<u32> {
+    let mut bl_count = [0u32; MAXBITS + 1];
+    for &l in lens {
+        bl_count[l as usize] += 1;
+    }
+    bl_count[0] = 0;
+    let mut next = [0u32; MAXBITS + 2];
+    let mut code = 0;
+    for b in 1..=MAXBITS {
+        code = (code + bl_count[b - 1]) << 1;
+        next[b] = code;
+    }
+    lens.iter()
+        .map(|&l| {
+            if l == 0 {
+                0
+            } else {
+                let c = next[l as usize];
+                next[l as usize] += 1;
+                c
+            }
+        })
+        .collect()
+}
+
+#[inline(always)]
+fn reverse(mut c: u32, n: u32) -> u32 {
+    let mut r = 0;
+    for _ in 0..n {
+        r = (r << 1) | (c & 1);
+        c >>= 1;
+    }
+    r
+}
+
+pub const LBASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+pub const LEXT: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+pub const DBASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+pub const DEXT: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+const CLORD: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+pub fn fixed_lens() -> (Vec<u8>, Vec<u8>) {
+    let mut l = vec![0u8; 288];
+    for (i, v) in l.iter_mut().enumerate() {
+        *v = match i {
+            0..=143 => 8,
+            144..=255 => 9,
+            256..=279 => 7,
+            _ => 8,
+        };
+    }
+    (l, vec![5u8; 30])
+}
+
+/// Read the dynamic header (after BTYPE) → (literal/length lengths, distance lengths).
+fn read_dyn_header(r: &mut BitRd) -> Result<(Vec<u8>, Vec<u8>), ()> {
+    let nlen = r.bits(5)? as usize + 257;
+    let ndist = r.bits(5)? as usize + 1;
+    let ncode = r.bits(4)? as usize + 4;
+    if nlen > 286 || ndist > 30 {
+        return Err(());
+    }
+    let mut cl = [0u8; 19];
+    for &o in CLORD.iter().take(ncode) {
+        cl[o] = r.bits(3)? as u8;
+    }
+    let ch = Huff::new(&cl)?;
+    let mut lens = vec![0u8; nlen + ndist];
+    let mut i = 0;
+    while i < nlen + ndist {
+        let s = ch.decode(r)?;
+        if s < 16 {
+            lens[i] = s as u8;
+            i += 1;
+        } else {
+            let (v, n) = match s {
+                16 => {
+                    if i == 0 {
+                        return Err(());
+                    }
+                    (lens[i - 1], 3 + r.bits(2)?)
+                }
+                17 => (0, 3 + r.bits(3)?),
+                _ => (0, 11 + r.bits(7)?),
+            };
+            if i + n as usize > nlen + ndist {
+                return Err(());
+            }
+            for _ in 0..n {
+                lens[i] = v;
+                i += 1;
+            }
+        }
+    }
+    if lens[256] == 0 {
+        return Err(());
+    }
+    Ok((lens[..nlen].to_vec(), lens[nlen..].to_vec()))
+}
+
+fn copy_bits(s: &[u8], from: usize, to: usize) -> Vec<u8> {
+    let mut o = vec![0u8; (to - from + 7) / 8];
+    for k in 0..to - from {
+        let p = from + k;
+        if (s[p >> 3] >> (p & 7)) & 1 != 0 {
+            o[k >> 3] |= 1 << (k & 7);
+        }
+    }
+    o
+}
+
+/// Inflate a raw deflate stream starting at s[0]. `max_out` bounds the plain size (zip bombs, garbage).
+pub fn inflate(s: &[u8], max_out: usize) -> Result<Parsed, ()> {
+    let mut r = BitRd { s, pos: 0 };
+    let mut p = Parsed::default();
+    // the fixed tables once per process (inflate runs at every candidate the scan finds, most of them false starts)
+    static FIXED: std::sync::OnceLock<(Huff, Huff)> = std::sync::OnceLock::new();
+    let (fixl, fixd) = FIXED.get_or_init(|| {
+        let (fl, fd) = fixed_lens();
+        (Huff::new(&fl).unwrap(), Huff::new(&fd).unwrap())
+    });
+    loop {
+        let last = r.bit()? == 1;
+        let btype = r.bits(2)? as u8;
+        let mut blk = Block { last, btype, ..Default::default() };
+        match btype {
+            0 => {
+                let nb = ((8 - (r.pos & 7)) & 7) as u32;
+                let a = r.bits(nb)?;
+                blk.hdr = vec![a as u8];
+                blk.hdr_bits = nb;
+                let len = r.bits(16)?;
+                let nlen = r.bits(16)?;
+                if len != !nlen & 0xffff {
+                    return Err(());
+                }
+                let i = r.pos >> 3;
+                if i + len as usize > s.len() || p.plain.len() + len as usize > max_out {
+                    return Err(());
+                }
+                p.plain.extend_from_slice(&s[i..i + len as usize]);
+                r.pos += 8 * len as usize;
+                blk.ntok = len;
+            }
+            1 | 2 => {
+                let dynh;
+                let (lh, dh) = if btype == 1 {
+                    (fixl, fixd)
+                } else {
+                    let st = r.pos;
+                    let (ll, dl) = read_dyn_header(&mut r)?;
+                    blk.hdr = copy_bits(s, st, r.pos);
+                    blk.hdr_bits = (r.pos - st) as u32;
+                    dynh = (Huff::new(&ll)?, Huff::new(&dl)?);
+                    (&dynh.0, &dynh.1)
+                };
+                let mut n = 0u32;
+                loop {
+                    let sym = lh.decode(&mut r)?;
+                    if sym < 256 {
+                        p.plain.push(sym as u8);
+                        p.toks.push(Tok::Lit);
+                    } else if sym == 256 {
+                        break;
+                    } else {
+                        let li = sym as usize - 257;
+                        if li >= 29 {
+                            return Err(());
+                        }
+                        let len = LBASE[li] as u32 + r.bits(LEXT[li] as u32)?;
+                        let di = dh.decode(&mut r)? as usize;
+                        if di >= 30 {
+                            return Err(());
+                        }
+                        let dist = DBASE[di] as u32 + r.bits(DEXT[di] as u32)?;
+                        if dist as usize > p.plain.len() || p.plain.len() + len as usize > max_out {
+                            return Err(());
+                        }
+                        let st = p.plain.len() - dist as usize;
+                        if dist >= len {
+                            p.plain.extend_from_within(st..st + len as usize);
+                        } else {
+                            for k in 0..len as usize {
+                                let c = p.plain[st + k];
+                                p.plain.push(c);
+                            }
+                        }
+                        p.toks.push(Tok::Match { len: len as u16, dist: dist as u16 });
+                    }
+                    n += 1;
+                    if p.plain.len() > max_out {
+                        return Err(());
+                    }
+                }
+                blk.ntok = n;
+            }
+            _ => return Err(()),
+        }
+        p.blocks.push(blk);
+        if last {
+            break;
+        }
+    }
+    let nb = ((8 - (r.pos & 7)) & 7) as u32;
+    p.pad = r.bits(nb)? as u8;
+    p.pad_bits = nb as u8;
+    p.used = r.pos >> 3;
+    Ok(p)
+}
+
+pub struct BitWr {
+    pub out: Vec<u8>,
+    acc: u64,
+    n: u32,
+}
+
+impl BitWr {
+    pub fn new() -> Self {
+        BitWr { out: Vec::new(), acc: 0, n: 0 }
+    }
+    #[inline(always)]
+    pub fn put(&mut self, v: u32, n: u32) {
+        self.acc |= (v as u64) << self.n;
+        self.n += n;
+        while self.n >= 8 {
+            self.out.push(self.acc as u8);
+            self.acc >>= 8;
+            self.n -= 8;
+        }
+    }
+    pub fn put_bits_from(&mut self, src: &[u8], nbits: u32) {
+        for k in 0..nbits {
+            self.put(((src[(k >> 3) as usize] >> (k & 7)) & 1) as u32, 1);
+        }
+    }
+    pub fn finish(mut self) -> Vec<u8> {
+        if self.n > 0 {
+            self.out.push(self.acc as u8);
+        }
+        self.out
+    }
+}
+
+fn len_code(len: u32) -> usize {
+    // deflate encoders use code 285 for 258
+    if len == 258 {
+        return 28;
+    }
+    let mut i = 0;
+    while i + 1 < 29 && LBASE[i + 1] as u32 <= len {
+        i += 1;
+    }
+    i.min(27)
+}
+
+fn dist_code(d: u32) -> usize {
+    let mut i = 0;
+    while i + 1 < 30 && DBASE[i + 1] as u32 <= d {
+        i += 1;
+    }
+    i
+}
+
+/// Re-encode a parsed stream; must reproduce the original bytes exactly.
+pub fn encode(p: &Parsed) -> Result<Vec<u8>, ()> {
+    let mut w = BitWr::new();
+    let (fl, fd) = fixed_lens();
+    let mut tpos = 0usize; // token index
+    let mut ppos = 0usize; // plain index
+    // precomputed length/distance code lookup
+    let lc: Vec<u8> = (0..=258u32).map(|l| if l < 3 { 0 } else { len_code(l) as u8 }).collect();
+    for b in &p.blocks {
+        w.put(b.last as u32, 1);
+        w.put(b.btype as u32, 2);
+        if b.btype == 0 {
+            w.put(b.hdr[0] as u32, b.hdr_bits);
+            let n = b.ntok;
+            w.put(n, 16);
+            w.put(!n & 0xffff, 16);
+            for k in 0..n as usize {
+                w.put(p.plain[ppos + k] as u32, 8);
+            }
+            ppos += n as usize;
+            continue;
+        }
+        let (ll, dl) = if b.btype == 1 {
+            (fl.clone(), fd.clone())
+        } else {
+            w.put_bits_from(&b.hdr, b.hdr_bits);
+            let mut r = BitRd { s: &b.hdr, pos: 0 };
+            read_dyn_header(&mut r)?
+        };
+        let lcodes: Vec<u32> = canonical_codes(&ll).iter().zip(&ll).map(|(&c, &l)| reverse(c, l as u32)).collect();
+        let dcodes: Vec<u32> = canonical_codes(&dl).iter().zip(&dl).map(|(&c, &l)| reverse(c, l as u32)).collect();
+        for _ in 0..b.ntok {
+            match *p.toks.get(tpos).ok_or(())? {
+                Tok::Lit => {
+                    let c = p.plain[ppos] as usize;
+                    if ll[c] == 0 {
+                        return Err(());
+                    }
+                    w.put(lcodes[c], ll[c] as u32);
+                    ppos += 1;
+                }
+                Tok::Match { len, dist } => {
+                    let li = lc[len as usize] as usize;
+                    let s = 257 + li;
+                    if s >= ll.len() || ll[s] == 0 {
+                        return Err(());
+                    }
+                    w.put(lcodes[s], ll[s] as u32);
+                    w.put(len as u32 - LBASE[li] as u32, LEXT[li] as u32);
+                    let di = dist_code(dist as u32);
+                    if di >= dl.len() || dl[di] == 0 {
+                        return Err(());
+                    }
+                    w.put(dcodes[di], dl[di] as u32);
+                    w.put(dist as u32 - DBASE[di] as u32, DEXT[di] as u32);
+                    ppos += len as usize;
+                }
+            }
+            tpos += 1;
+        }
+        if ll[256] == 0 {
+            return Err(());
+        }
+        w.put(lcodes[256], ll[256] as u32);
+    }
+    w.put(p.pad as u32, p.pad_bits as u32);
+    Ok(w.finish())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// zlib trees.c emulation: the dynamic-Huffman header zlib would write for a block, from its symbol frequencies.
+
+const HEAP_SIZE: usize = 2 * 286 + 1;
+const BL_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+#[inline(always)]
+fn smaller(f: &[u64], depth: &[u8], n: usize, m: usize) -> bool {
+    f[n] < f[m] || (f[n] == f[m] && depth[n] <= depth[m])
+}
+
+fn pqdown(heap: &mut [usize], heap_len: usize, f: &[u64], depth: &[u8], mut k: usize) {
+    let v = heap[k];
+    let mut j = k << 1;
+    while j <= heap_len {
+        if j < heap_len && smaller(f, depth, heap[j + 1], heap[j]) {
+            j += 1;
+        }
+        if smaller(f, depth, v, heap[j]) {
+            break;
+        }
+        heap[k] = heap[j];
+        k = j;
+        j <<= 1;
+    }
+    heap[k] = v;
+}
+
+/// zlib build_tree + gen_bitlen: code lengths for `freq` (zlib forces at least two codes). Returns (lengths, max_code).
+fn zlib_lengths(freq: &mut [u32], max_length: u32) -> (Vec<u8>, i32) {
+    let elems = freq.len();
+    let mut f = vec![0u64; HEAP_SIZE];
+    let mut depth = vec![0u8; HEAP_SIZE];
+    let mut dad = vec![0usize; HEAP_SIZE];
+    let mut len = vec![0u32; HEAP_SIZE];
+    let mut heap = vec![0usize; HEAP_SIZE + 1];
+    let (mut heap_len, mut heap_max) = (0usize, HEAP_SIZE);
+    let mut max_code: i32 = -1;
+    for n in 0..elems {
+        f[n] = freq[n] as u64;
+        if freq[n] != 0 {
+            heap_len += 1;
+            heap[heap_len] = n;
+            max_code = n as i32;
+        }
+    }
+    while heap_len < 2 {
+        let node = if max_code < 2 {
+            max_code += 1;
+            max_code as usize
+        } else {
+            0
+        };
+        heap_len += 1;
+        heap[heap_len] = node;
+        f[node] = 1;
+        freq[node] = 1;
+        depth[node] = 0;
+    }
+    for n in (1..=heap_len / 2).rev() {
+        pqdown(&mut heap, heap_len, &f, &depth, n);
+    }
+    let mut node = elems;
+    loop {
+        let n = heap[1];
+        heap[1] = heap[heap_len];
+        heap_len -= 1;
+        pqdown(&mut heap, heap_len, &f, &depth, 1);
+        let m = heap[1];
+        heap_max -= 1;
+        heap[heap_max] = n;
+        heap_max -= 1;
+        heap[heap_max] = m;
+        f[node] = f[n] + f[m];
+        depth[node] = depth[n].max(depth[m]) + 1;
+        dad[n] = node;
+        dad[m] = node;
+        heap[1] = node;
+        node += 1;
+        pqdown(&mut heap, heap_len, &f, &depth, 1);
+        if heap_len < 2 {
+            break;
+        }
+    }
+    heap_max -= 1;
+    heap[heap_max] = heap[1];
+    // gen_bitlen
+    let mut bl_count = [0u32; 16];
+    len[heap[heap_max]] = 0;
+    let mut overflow = 0i32;
+    for h in heap_max + 1..HEAP_SIZE {
+        let n = heap[h];
+        let mut bits = len[dad[n]] + 1;
+        if bits > max_length {
+            bits = max_length;
+            overflow += 1;
+        }
+        len[n] = bits;
+        if n as i32 <= max_code {
+            bl_count[bits as usize] += 1;
+        }
+    }
+    if overflow > 0 {
+        loop {
+            let mut bits = max_length as usize - 1;
+            while bl_count[bits] == 0 {
+                bits -= 1;
+            }
+            bl_count[bits] -= 1;
+            bl_count[bits + 1] += 2;
+            bl_count[max_length as usize] -= 1;
+            overflow -= 2;
+            if overflow <= 0 {
+                break;
+            }
+        }
+        let mut h = HEAP_SIZE;
+        for bits in (1..=max_length as usize).rev() {
+            let mut n = bl_count[bits];
+            while n != 0 {
+                h -= 1;
+                let m = heap[h];
+                if m as i32 > max_code {
+                    continue;
+                }
+                len[m] = bits as u32;
+                n -= 1;
+            }
+        }
+    }
+    let out = (0..elems).map(|n| if freq[n] != 0 { len[n] as u8 } else { 0 }).collect();
+    (out, max_code)
+}
+
+/// scan_tree / send_tree: the run-length coding of code lengths; emit(symbol, extra value, extra bits).
+fn tree_runs(lens: &[u8], max_code: i32, mut emit: impl FnMut(usize, u32, u32)) {
+    let get = |n: i32| -> i32 { if n <= max_code { lens[n as usize] as i32 } else { 0xffff } };
+    let mut prevlen = -1i32;
+    let mut nextlen = get(0);
+    let mut count = 0u32;
+    let (mut max_count, mut min_count) = if nextlen == 0 { (138, 3) } else { (7, 4) };
+    for n in 0..=max_code {
+        let curlen = nextlen;
+        nextlen = get(n + 1);
+        count += 1;
+        if count < max_count && curlen == nextlen {
+            continue;
+        } else if count < min_count {
+            for _ in 0..count {
+                emit(curlen as usize, 0, 0);
+            }
+        } else if curlen != 0 {
+            if curlen != prevlen {
+                emit(curlen as usize, 0, 0);
+                count -= 1;
+            }
+            emit(16, count - 3, 2);
+        } else if count <= 10 {
+            emit(17, count - 3, 3);
+        } else {
+            emit(18, count - 11, 7);
+        }
+        count = 0;
+        prevlen = curlen;
+        if nextlen == 0 {
+            max_count = 138;
+            min_count = 3;
+        } else if curlen == nextlen {
+            max_count = 6;
+            min_count = 3;
+        } else {
+            max_count = 7;
+            min_count = 4;
+        }
+    }
+}
+
+/// The header bits (after BTYPE) zlib writes for a dynamic block with these tokens; plain[p0..] are its bytes.
+pub fn zlib_dyn_header(toks: &[Tok], plain: &[u8], p0: usize) -> (Vec<u8>, u32) {
+    let mut lf = vec![0u32; 286];
+    let mut df = vec![0u32; 30];
+    let mut p = p0;
+    for &t in toks {
+        match t {
+            Tok::Lit => {
+                lf[plain[p] as usize] += 1;
+                p += 1;
+            }
+            Tok::Match { len, dist } => {
+                lf[257 + len_code(len as u32)] += 1;
+                df[dist_code(dist as u32)] += 1;
+                p += len as usize;
+            }
+        }
+    }
+    lf[256] = 1;
+    let (ll, lmax) = zlib_lengths(&mut lf, 15);
+    let (dl, dmax) = zlib_lengths(&mut df, 15);
+    let mut blf = vec![0u32; 19];
+    tree_runs(&ll, lmax, |s, _, _| blf[s] += 1);
+    tree_runs(&dl, dmax, |s, _, _| blf[s] += 1);
+    let (bl, _) = zlib_lengths(&mut blf, 7);
+    let mut max_blindex = 18;
+    while max_blindex >= 3 && bl[BL_ORDER[max_blindex]] == 0 {
+        max_blindex -= 1;
+    }
+    let blcodes: Vec<u32> = canonical_codes(&bl).iter().zip(&bl).map(|(&c, &l)| reverse(c, l as u32)).collect();
+    let mut w = BitWr::new();
+    w.put((lmax + 1 - 257) as u32, 5);
+    w.put(dmax as u32, 5);
+    w.put((max_blindex + 1 - 4) as u32, 4);
+    for &o in BL_ORDER.iter().take(max_blindex + 1) {
+        w.put(bl[o] as u32, 3);
+    }
+    let mut nbits = 14 + 3 * (max_blindex as u32 + 1);
+    {
+        let mut send = |s: usize, v: u32, nb: u32| {
+            w.put(blcodes[s], bl[s] as u32);
+            w.put(v, nb);
+            nbits += bl[s] as u32 + nb;
+        };
+        tree_runs(&ll, lmax, &mut send);
+        tree_runs(&dl, dmax, &mut send);
+    }
+    (w.finish(), nbits)
+}

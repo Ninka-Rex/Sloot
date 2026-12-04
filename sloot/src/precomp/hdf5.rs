@@ -1,0 +1,199 @@
+//! HDF5 files (precomp kind 32): the chunks of every chunked dataset gathered in order.
+//!
+//! HDF5 stores a chunked dataset as fixed-size chunks anywhere in the file, indexed by a B-tree. Substance Painter
+//! projects (`.spp`, `.sppr`) are HDF5 files whose datasets are whole files (textures, meshes) in 64 KB chunks,
+//! and most of them are scattered, so a texture's LZ4 stream is not contiguous in the file and nothing can unwrap
+//! it. Here the chunks are put back together: plain = the file without the chunks (the skeleton), then each
+//! dataset's chunks in logical order. The rebuild puts every chunk back at its address.
+//!
+//! No full HDF5 reader: the leaf nodes of the chunk B-trees (`TREE`, type 1, level 0) are found by their
+//! signature; a leaf lists (chunk size, filter mask, logical offset) keys and chunk addresses, and leaves of one
+//! dataset are linked by sibling pointers, so a chain from a leaf without a left sibling is one dataset. Leaves
+//! left over from freed space may turn up too; that is harmless (only bytes move), except that chunks must not
+//! overlap - a chain that overlaps an earlier one is dropped.
+//!
+//! Recon: `[32, chains:var { chunks:var { address delta:zigzag var, size:var } }]` in plain order.
+
+use crate::container::{put_var, Rd};
+
+const UNDEF: u64 = u64::MAX;
+
+fn u64le(d: &[u8], p: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(d.get(p..p + 8)?.try_into().ok()?))
+}
+
+fn u32le(d: &[u8], p: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(d.get(p..p + 4)?.try_into().ok()?))
+}
+
+/// A leaf: (left, right, chunks as (logical offset, address, size)).
+type Leaf = (u64, u64, Vec<(Vec<u64>, usize, usize)>);
+
+fn leaf(d: &[u8], p: usize) -> Option<Leaf> {
+    if d.get(p + 4..p + 6)? != [1, 0] {
+        return None;
+    }
+    let n = u16::from_le_bytes(d.get(p + 6..p + 8)?.try_into().ok()?) as usize;
+    if n == 0 || n > 4096 {
+        return None;
+    }
+    let (left, right) = (u64le(d, p + 8)?, u64le(d, p + 16)?);
+    // the key length depends on the dataset's rank, which only its object header says: take the rank whose keys
+    // all make sense
+    'rank: for nd in 1..=4usize {
+        let ks = 8 + 8 * (nd + 1);
+        let mut q = p + 24;
+        let mut chunks = Vec::with_capacity(n);
+        for _ in 0..n {
+            let size = u32le(d, q)? as usize;
+            let offs: Option<Vec<u64>> = (0..=nd).map(|k| u64le(d, q + 8 + 8 * k)).collect();
+            let offs = offs?;
+            let addr = u64le(d, q + ks)?;
+            if offs[nd] != 0 || size == 0 || addr == UNDEF || (addr as usize).checked_add(size).is_none_or(|e| e > d.len()) {
+                continue 'rank;
+            }
+            chunks.push((offs[..nd].to_vec(), addr as usize, size));
+            q += ks + 8;
+        }
+        return Some((left, right, chunks));
+    }
+    None
+}
+
+/// The chunk chains of an HDF5 file: per dataset, (address, size) in logical order.
+fn chains(d: &[u8]) -> Vec<Vec<(usize, usize)>> {
+    let mut leaves = std::collections::HashMap::new();
+    let mut p = 0;
+    while let Some(k) = d[p..].windows(4).position(|w| w == b"TREE") {
+        let at = p + k;
+        if let Some(l) = leaf(d, at) {
+            leaves.insert(at as u64, l);
+        }
+        p = at + 4;
+    }
+    let mut starts: Vec<u64> = leaves.iter().filter(|(_, l)| l.0 == UNDEF).map(|(&a, _)| a).collect();
+    starts.sort_unstable();
+    let mut taken: Vec<(usize, usize)> = Vec::new(); // every chunk so far, for the overlap test
+    let mut out = Vec::new();
+    for s in starts {
+        let mut ch: Vec<(Vec<u64>, usize, usize)> = Vec::new();
+        let mut q = s;
+        let mut hops = 0;
+        while q != UNDEF && hops < 1 << 16 {
+            let Some(l) = leaves.get(&q) else { break };
+            ch.extend(l.2.iter().cloned());
+            q = l.1;
+            hops += 1;
+        }
+        ch.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut mine: Vec<(usize, usize)> = ch.iter().map(|c| (c.1, c.2)).collect();
+        let mut all: Vec<(usize, usize)> = taken.iter().chain(mine.iter()).copied().collect();
+        all.sort_unstable();
+        if all.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
+            continue;
+        }
+        taken.append(&mut mine.clone());
+        out.push(std::mem::take(&mut mine));
+    }
+    out
+}
+
+/// An HDF5 file at `d[0]` with chunked datasets: (plain, recon).
+pub fn analyse(d: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if d.len() < 64 || &d[..8] != b"\x89HDF\r\n\x1a\n" {
+        return None;
+    }
+    let cs = chains(d);
+    if cs.is_empty() {
+        return None;
+    }
+    Some(gather(d, &cs))
+}
+
+/// plain = skeleton + chunks of each chain; recon = the chunk list.
+fn gather(d: &[u8], cs: &[Vec<(usize, usize)>]) -> (Vec<u8>, Vec<u8>) {
+    let mut regions: Vec<(usize, usize)> = cs.iter().flatten().copied().collect();
+    regions.sort_unstable();
+    let mut plain = Vec::with_capacity(d.len());
+    let mut last = 0;
+    for &(a, s) in &regions {
+        plain.extend_from_slice(&d[last..a]);
+        last = a + s;
+    }
+    plain.extend_from_slice(&d[last..]);
+    let mut recon = vec![32u8];
+    put_var(&mut recon, cs.len() as u64);
+    let mut prev = 0i64;
+    for c in cs {
+        put_var(&mut recon, c.len() as u64);
+        for &(a, s) in c {
+            plain.extend_from_slice(&d[a..a + s]);
+            let delta = a as i64 - prev;
+            put_var(&mut recon, ((delta << 1) ^ (delta >> 63)) as u64);
+            put_var(&mut recon, s as u64);
+            prev = (a + s) as i64;
+        }
+    }
+    (plain, recon)
+}
+
+pub fn rebuild(plain: &[u8], recon: &[u8]) -> Option<Vec<u8>> {
+    let mut r = Rd::new(recon.get(1..)?);
+    let nc = r.var().ok()? as usize;
+    let mut chunks = Vec::new();
+    let mut prev = 0i64;
+    for _ in 0..nc.min(1 << 20) {
+        let n = r.var().ok()? as usize;
+        for _ in 0..n.min(1 << 24) {
+            let z = r.var().ok()?;
+            let delta = (z >> 1) as i64 ^ -((z & 1) as i64);
+            let a = prev.checked_add(delta)?;
+            let s = r.var().ok()? as usize;
+            if a < 0 {
+                return None;
+            }
+            chunks.push((a as usize, s));
+            prev = a.checked_add(s as i64)?;
+        }
+    }
+    let total: usize = chunks.iter().map(|c| c.1).sum();
+    let skel = plain.len().checked_sub(total)?;
+    let mut out = vec![0u8; plain.len()];
+    // chunks first (they follow the skeleton in plain), then the skeleton fills the gaps in order
+    let mut q = skel;
+    let mut sorted = Vec::with_capacity(chunks.len());
+    for &(a, s) in &chunks {
+        out.get_mut(a..a.checked_add(s)?)?.copy_from_slice(&plain[q..q + s]);
+        q += s;
+        sorted.push((a, s));
+    }
+    sorted.sort_unstable();
+    let mut sp = 0;
+    let mut last = 0;
+    for (a, s) in sorted.into_iter().chain(std::iter::once((plain.len(), 0))) {
+        if a < last {
+            return None;
+        }
+        let gap = a - last;
+        out[last..a].copy_from_slice(plain.get(sp..sp + gap)?);
+        sp += gap;
+        last = a + s;
+    }
+    (sp == skel).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gather_scatter() {
+        let d: Vec<u8> = (0..200u32).map(|k| (k * 7 % 251) as u8).collect();
+        // two datasets, chunks out of file order
+        let cs = vec![vec![(120, 30), (10, 20)], vec![(60, 5)]];
+        let (plain, recon) = gather(&d, &cs);
+        assert_eq!(plain.len(), d.len());
+        assert_eq!(&plain[145..175], &d[120..150]);
+        assert_eq!(rebuild(&plain, &recon).unwrap(), d);
+    }
+}

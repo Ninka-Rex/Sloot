@@ -1,0 +1,228 @@
+# sloot: how it works
+
+The design of the compressor. Change it in the same commit as a design change. Where each part lives is in
+[`sloot/README.md`](../sloot/README.md).
+
+Format numbers: archive `BUILD_REV` 89 · CM model `MODEL_REV` 33 · deflate layer 3 · fast engine 11 · LZ 2 ·
+PPMd 2 · BWT 1.
+
+## 1. Pipeline
+
+sloot first drops what it can recreate, then undoes the packing other programs did, and finally predicts every
+remaining bit as well as it can. The better the prediction, the fewer bits need writing.
+
+```mermaid
+flowchart TB
+    IN(["your files and folders"]) --> S1["<b>1. Keep repeats once</b><br/>same file, same picture in two documents,<br/>git index rebuilt from its pack"]
+    S1 --> S2["<b>2. Blank what can be recalculated</b><br/>checksums, sizes, offsets<br/>(programs, PDF, fonts, disc images ...)"]
+    S2 --> D{"<b>3. Packed<br/>inside?</b>"}
+    D --> U1["<b>zip, Office, PNG, PDF,<br/>gzip, bzip2, LZ4 ...</b><br/>unpack + a recipe that<br/>repacks it bit for bit"]
+    D --> U2["<b>JPEG, MP3</b><br/>undo the last coding step"]
+    D --> U3["<b>programs, audio,<br/>databases, text</b><br/>rearrange so that<br/>patterns line up"]
+    U1 -. "look inside again" .-> D
+    U1 & U2 & U3 --> S3["<b>4. Streams by kind</b><br/>every transform is undone and compared:<br/>not identical = not used"]
+    S3 --> P{"<b>5. Profile</b>"}
+    P --> E1["<b>fastest</b><br/>brotli, LZMA2"]
+    P --> E2["<b>fast, normal</b><br/>LZ, PPMd or BWT"]
+    P --> E3["<b>medium, high</b><br/>light context mixing"]
+    P --> E4["<b>ultra</b><br/>full context mixing"]
+    E1 & E2 & E3 & E4 --> OUT([".sloot archive<br/>+ optional password, repair data"])
+```
+
+**Example.** A `.docx` report is really a zip file. sloot unzips it and keeps a short recipe of how the zip packer
+made its choices. Inside are XML text and PNG pictures; each PNG is zlib-packed pixels, so those are unpacked too.
+Text and pixels each get a model that knows that kind of data. Unpacking runs backwards: decode, repack the PNGs,
+rezip, and the file is identical to the byte.
+
+### Profiles and engines
+
+| Profile | What codes the data |
+|---|---|
+| fastest | brotli for text, LZMA2 for binary data, in pieces on every core. Containers stay wrapped |
+| fast | LZ, PPMd or BWT, chosen per stream from samples. No JPEG or MP3 recompression |
+| normal | the same, with JPEG and MP3 recompression |
+| medium | fast engine (`fast/`), light level; BWT for big text |
+| high (default) | fast engine, all contexts, a second word model, big text on several cores |
+| ultra | main model (`model/`, `cm/`) |
+
+What each profile does is written out in `Settings::profile` (`knobs.rs`). A user can change a few things with knobs
+(`SLOOT_KNOBS`): `tables` (largest model table, MB), `split`, `pieces`, `mixer_layer`, `ppm_mixer`, `jpeg`, `mp3`,
+`dictionary`, `unpack`, `memory_limit`, which are kept in the archive; and `solid`, `threads`, `memory`, which only
+affect the run.
+
+## 2. Streams (`sloot/src/container/`)
+
+Data to be compressed becomes a *stream*: a method number, a parameter blob, the raw length, a CRC-32 and the
+payload. Methods nest, and a decoder refuses numbers and revisions it does not know.
+
+| Method | Meaning |
+|---|---|
+| 0 | stored |
+| 1 | main context-mixing model |
+| 2 | transform layer: the parts found inside, each its own stream, plus rebuild information |
+| 3 | fast engine |
+| 4 | split into pieces |
+| 5, 6 | LZ; LZ pieces sharing a long-range index |
+| 7 | PPMd |
+| 8 | derived fields blanked |
+| 9 | repeated image rows removed |
+| 10 | BWT |
+| 11 | main model, gang |
+| 12, 13 | brotli, LZMA2 |
+| 16 | fast engine, forked over several cores |
+
+Before coding a stream, in this order: derived fields are blanked; repeated image rows are dropped; the format
+scan runs (nesting at most 3 deep); long runs that look random are stored or coded lightly. One-file archives
+(`sloot c`) hold one such stream set.
+
+## Folder archives (`sloot/src/archive/`)
+
+`sloot a / x / l / t / rm / compact / comment / repair / rr / encrypt / decrypt` (`sloot help archive`). One-file
+archives (`c` / `d`) are separate. The byte layout is described at the top of `archive/mod.rs`; code: `mod.rs`
+(layout, deduplication, blocks), `unwrap.rs`, `read.rs`, `cli.rs`, `crypt.rs`, `recovery.rs`, `sysmeta.rs`.
+
+```
+file   = header (SLR, format number, profile, knobs)  archive  [recovery record]
+archive= "SLT" 2 | block records | index | index_pos:u64 index_len:u64 crc32:u32 "SLTE"|"SLTK"
+```
+
+- **Paths.** Relative, `/`-separated; folders are entries too, so empty folders come back. Unpacking refuses
+  absolute paths, empty parts, `.`, `..` and NUL. On Windows, names it cannot hold are rewritten and clashing ones
+  numbered. A name that is not valid text is stored with the bad parts replaced, with a warning.
+- **Unwrap, then deduplicate, then compress.** Non-text files go through the format scanner; a file becomes units
+  and a recipe, checked by rebuilding it. Units are cut into content-defined chunks (8 KB and up) and a repeated
+  chunk becomes a reference. A `.sloot` archive found among the files is left as it is, not unpacked again.
+- **Blocks.** Small units share solid blocks (by extension, or by kind of content with `agrp`); larger ones stand
+  alone. LZ profiles put whole files together in large blocks. Blocks are independent.
+- **One index.** Always packed with Brotli, whatever the profile, so listing is quick. A file holds exactly one
+  index. Every change writes a complete new file beside the old one and renames it into place, so an interrupted
+  change leaves the old archive, and there is no earlier state inside a file. The cost: a change needs free space
+  for a copy of the archive.
+- **Delete.** `rm` takes files out of the index; their data stays until `compact`. `rm --purge` removes it at once.
+  `compact` and `rm --purge` recompress blocks that are only partly in use, and check them by decoding.
+- **Unpack and test** work in rounds sized by memory: decode the blocks the next files need, write those files,
+  drop blocks nothing else uses. A damaged block stops the run, with earlier files already written.
+- **Metadata.** Times, attributes or mode bits (restored on the same kind of system; never set-user-id or
+  set-group-id), a CRC-32 per file, a comment. `--acl` stores and restores NTFS permissions.
+- **Encryption** (`-e`: aes256, chacha, twofish, serpent, camellia, threefish, cascade). Argon2id turns the
+  password into keys. Every record is sealed with an authenticated cipher. Each block has a random id inside the
+  seal, so blocks cannot change places. With `--show-names`, names, sizes, times, methods and the comment are
+  readable without the password; checksums, chunk hashes, permissions and recipes are not. The settings header is
+  repeated inside the index and compared. Passwords and keys are wiped from memory after use; copies the system
+  keeps of a command line or environment variable are out of reach. 256-bit keys.
+- **Recovery record** (`--rr=<percent>`). Reed-Solomon over shards of the file, with a CRC per shard to find damage.
+  `sloot repair` fixes the file and keeps the old one. Inserted or missing bytes are not handled.
+- **Batches.** Large inputs are read and compressed in batches, so memory follows the batch size.
+- **Self-extracting** (`a --sfx`): the program with the archive appended. It cannot be changed afterwards.
+- **Limits.** Changing an archive and building a recovery record read the whole archive into memory. Links are
+  skipped and alternate data streams are not stored.
+- **Tests.** `tools/archive_e2e.sh` and `tools/archive_recrypt_e2e.sh`.
+
+## 3. Transforms (`sloot/src/precomp/`)
+
+The scan looks for formats inside any stream. Each hit becomes plain data plus a reconstruction record that starts
+with a *kind* number (see each file's header). **Every segment is rebuilt and compared before it is used**, so a
+parser mistake costs compression, not data.
+
+| Area | Files |
+|---|---|
+| Deflate and images | `deflate`, `redeflate`, `png`, `gif`, `psd`, `raster`, `planes` |
+| Sound, video, photos | `jpeg`, `mp3`, `wav`, `flac`, `lms`, `mp4` |
+| Other packers and containers | `bz2`, `lz4`, `qtlz4`, `relzma`, `sevenz`, `tar` |
+| Programs and system files | `exe`, `net`, `nls`, `pym`, `bitcode`, `mcbits` |
+| Text | `wiki`, `wdict`, `eol`, `utf16`, `b64`, `csvcol`, `pdfpath` |
+| Databases, model files, fonts | `sqlite`, `hdf5`, `gguf`, `type1` |
+
+Whole-file transforms (MediaWiki dump, tar, the word dictionary, .NET tables) run first; the scan of their result
+does the rest. `fastest` only rewrites machine code. A `.sloot` file is never opened up.
+
+Typed parts carry a hint so the right model is picked: image rows, x86 or ARM64 code, JPEG coefficients, MP3
+values, audio residuals.
+
+### Derived fields (`sloot/src/derive/`)
+
+Many formats repeat themselves: a checksum of the contents, a table of offsets that follows from where things are.
+A *deriver* walks one format and predicts such fields. A field holding exactly the predicted value is zeroed and
+comes back on decoding, where the same walk makes the same prediction. The stream keeps its length, so later
+stages see the same layout. There is one file per format (PE, PDF, fonts, packet captures, disc images, FBX,
+Minecraft, git and others).
+
+## 4. Engines
+
+### LZ, PPMd, BWT (`lz.rs`, `ppm.rs`, `bwt.rs`)
+
+- **LZ** replaces repeats with "copy from back there". Matches and literals are coded with adaptive binary models
+  and a range coder. Pieces of a long stream share a long-range index and decode side by side.
+- **PPMd** predicts the next byte from the last few. Used for text where it beats LZ on samples.
+- **BWT** sorts text so that bytes with the same surroundings sit together, then codes the result with a small
+  context-mixing coder. Used for large text.
+
+### Fast engine (`sloot/src/fast/`)
+
+A small context-mixing coder: hashed contexts in 16-byte buckets (one bucket serves 4 bits), an order-1 table, a
+match model, one to three mixers and two probability adjustment stages. Levels add contexts. It has special
+contexts for images, JPEG, MP3 and machine code. In `high`:
+
+- a second, word-centred model runs one bit ahead on its own thread and feeds the final mixer;
+- big text is forked: one model codes the start, copies of it carry on with further pieces. For very large text the
+  copies share a frozen table and write changes to their own overlays, merged in fixed rounds.
+
+Output is identical for any number of helper threads.
+
+### Main model (`sloot/src/model/`, `sloot/src/cm/`)
+
+Every bit gets its own probability; the loop runs 8 times per byte. A *context* is a key built from what came
+before. Looking it up gives a prediction learned from what followed that context earlier, and a *mixer* (a small
+neural network) combines all predictions.
+
+```mermaid
+flowchart TB
+    H["<b>History</b><br/>everything coded so far"] --> C["<b>Contexts</b><br/>keys built from the history"]
+    C --> T[("<b>Hash table</b><br/>per context: what followed it before")]
+    T --> M["<b>Mixer</b><br/>weighted sum of all predictions,<br/>weights picked by context"]
+    O["<b>Other models</b><br/>long matches, word and<br/>kind-specific models"] --> M
+    M --> A["<b>SSE</b><br/>calibration tables"]
+    A --> AC["<b>Arithmetic coder</b><br/>a sure and correct guess costs<br/>a hundredth of a bit"]
+    AC -- "everything learns" --> T
+```
+
+The decoder runs the very same loop, which is why every model must be exactly repeatable, and why unpacking takes
+about as long as packing here. Separate models handle images, JPEG, MP3, audio, x86 code, .NET and Python
+bytecode, numbers, fonts, source code and text.
+
+### The gang: all cores on one stream
+
+Cutting a stream into independent pieces is fast but every piece starts knowing nothing. The gang instead codes
+the pieces in lock step on **one shared table**:
+
+```mermaid
+flowchart TB
+    F["one long stream"] --> H["<b>Head</b>, coded by one core"]
+    H --> CL["its trained state is copied to every member"]
+    CL --> R["<b>A round</b>: each member codes a little of its piece,<br/>reading the shared table and noting its changes"]
+    R --> MG["<b>Merge</b>: the changes go into the table in a fixed order"]
+    MG --> R
+    MG --> O["one coder output per member"]
+```
+
+The merge order never depends on which core finished first, so decoding on any number of cores rebuilds the same
+table. Members also search each other's text for matches.
+
+## 5. Determinism, threads and memory
+
+- Models use integer or fixed-order floating-point arithmetic. Every SIMD kernel has a plain version with the same
+  results (`isa.rs`), so the choice of kernel never changes an archive, and neither do helper threads.
+- The number of cores can: LZ profiles cut one piece per thread, and large streams are cut or forked into as many
+  parts as the machine suits. Archives of the same files may differ a little between machines; any machine can
+  unpack them, because the layout is stored.
+- Solid blocks are coded side by side, longest first, as far as a memory budget allows (about half the machine for
+  the main model). Choices that change the output, such as the number of gang members, depend only on a fixed
+  per-machine bound, not on how much memory happens to be free.
+- Large tables use large memory pages where the system allows it (`bigpage.rs`). This changes speed only.
+- `sloot mem <profile> <files>` estimates the memory a job needs.
+
+## 6. Changing the format
+
+Archives store the profile and knobs they were made with, and the decoder uses them. Any change to how data is decoded needs
+a `BUILD_REV` bump, plus the engine's own revision when its predictions change. This is experimental software: old
+formats are dropped, not carried along (`OLDEST_REV`).

@@ -1,0 +1,2 @@
+# Baseline x86-64: one executable for every 64-bit x86 CPU. The SIMD kernels pick AVX2 + FMA at run time when the
+# CPU has them (`isa.rs`); both paths give byte-identical archives.

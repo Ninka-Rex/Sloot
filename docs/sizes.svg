@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 244" width="800" height="244" font-family="Arial,sans-serif" font-size="13">
+<rect width="800" height="244" fill="#fff"/>
+<text x="12" y="24" font-size="16" font-weight="bold">Program size on disk (smaller is better)</text>
+<text x="182" y="55" text-anchor="end">xz</text><rect x="190" y="42" width="27.0" height="18" fill="#9a9a9a"/><text x="223.0" y="55">275 KB</text>
+<text x="182" y="83" text-anchor="end">WinRAR (Rar.exe)</text><rect x="190" y="70" width="82.0" height="18" fill="#9a9a9a"/><text x="278.0" y="83">836 KB</text>
+<text x="182" y="111" text-anchor="end">zpaq</text><rect x="190" y="98" width="110.4" height="18" fill="#9a9a9a"/><text x="306.4" y="111">1.1 MB</text>
+<text x="182" y="139" text-anchor="end">zstd</text><rect x="190" y="126" width="157.1" height="18" fill="#9a9a9a"/><text x="353.1" y="139">1.6 MB</text>
+<text x="182" y="167" text-anchor="end">paq8px (exe + data files)</text><rect x="190" y="154" width="186.6" height="18" fill="#9a9a9a"/><text x="382.6" y="167">1.9 MB</text>
+<text x="182" y="195" text-anchor="end">7-Zip (7z.exe + 7z.dll)</text><rect x="190" y="182" width="240.6" height="18" fill="#9a9a9a"/><text x="436.6" y="195">2.5 MB</text>
+<text x="182" y="223" text-anchor="end" font-weight="bold">sloot</text><rect x="190" y="210" width="520.0" height="18" fill="#ff0000"/><text x="716.0" y="223">5.3 MB</text>
+</svg>

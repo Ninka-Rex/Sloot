@@ -1,0 +1,56 @@
+[package]
+name = "sloot"
+version = "0.1.0-beta.1"
+edition = "2021"
+description = "Max-ratio CPU-only lossless compressor (research)"
+license = "MPL-2.0"
+
+[dependencies]
+memchr = "2.8"
+libsais-rs = { version = "0.2.2", default-features = false }
+crc32fast = "1.5"
+# the `zeroize` features wipe keys, key schedules and password hashing state when they are dropped
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+aes = { version = "0.8", features = ["zeroize"] }
+ghash = { version = "0.5", features = ["zeroize"] }
+cipher = "0.4"
+camellia = { version = "0.1", features = ["zeroize"] }
+threefish = { version = "0.5", features = ["zeroize"] }
+hmac = "0.12"
+argon2 = { version = "0.5", features = ["zeroize"] }
+chacha20poly1305 = "0.10"
+chacha20 = { version = "0.9", features = ["zeroize"] }
+zeroize = "1"
+getrandom = "0.2"
+ppmd-rust = "1.5"
+bzip2 = "0.6"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+sha1 = "0.10"
+reed-solomon-simd = "3"
+sha2 = "0.10"
+brotli = "8"
+lzma-rust2 = "0.25"
+
+[dev-dependencies]
+# reference implementations the fast ciphers (archive/fastblock.rs) are tested against
+twofish = "0.7"
+serpent = "0.5"
+
+[[bin]]
+name = "sloot"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+# no debug info, no symbols: the exe is also the decompressor, and its size counts (34 MB -> ~24 MB with the old built-in
+# primes, 13.4 -> 3.2 MB without). For profiling: `cargo build --profile profiling` keeps line tables.
+debug = false
+strip = "symbols"
+
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = "none"
