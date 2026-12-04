@@ -17,9 +17,9 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            target: windows-x86_64
+            target: windows-x64
           - os: ubuntu-latest
-            target: linux-x86_64
+            target: linux-x64
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -54,7 +54,8 @@ jobs:
         id: pkg
         shell: bash
         run: |
-          name="sloot-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          # no version in the file names: the project page links to releases/latest/download/<name>
+          name="sloot-${{ matrix.target }}"
           mkdir "$name"
           if [ "$RUNNER_OS" = "Windows" ]; then
             cp sloot/target/release/sloot.exe sloot-gui/target/release/sloot-gui.exe "$name/"
@@ -67,8 +68,8 @@ jobs:
             7z a -tzip "$name.zip" "$name" > /dev/null
             echo "file=$name.zip" >> "$GITHUB_OUTPUT"
           else
-            tar czf "$name.tar.gz" "$name"
-            echo "file=$name.tar.gz" >> "$GITHUB_OUTPUT"
+            zip -qr "$name.zip" "$name"   # keeps the programs executable
+            echo "file=$name.zip" >> "$GITHUB_OUTPUT"
           fi
       - name: Build provenance
         uses: actions/attest-build-provenance@v2
@@ -91,13 +92,19 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
+      - name: Both systems in one zip
+        run: |
+          mkdir sloot-all-x64
+          for z in sloot-windows-x64.zip sloot-linux-x64.zip; do unzip -q "$z" -d sloot-all-x64; done
+          zip -qr sloot-all-x64.zip sloot-all-x64
+          rm -r sloot-all-x64
       - name: Checksums
-        run: sha256sum sloot-* > SHA256SUMS
+        run: sha256sum sloot-*.zip > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           name: sloot ${{ github.ref_name }}
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           files: |
-            sloot-*
+            sloot-*.zip
             SHA256SUMS

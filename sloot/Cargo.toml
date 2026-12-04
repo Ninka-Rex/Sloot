@@ -1,6 +1,6 @@
 [package]
 name = "sloot"
-version = "0.1.0-beta.1"
+version = "0.1.0"
 edition = "2021"
 description = "Max-ratio CPU-only lossless compressor (research)"
 license = "MPL-2.0"
