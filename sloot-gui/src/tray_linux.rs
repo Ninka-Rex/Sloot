@@ -105,14 +105,24 @@ fn own_windows(c: &impl Connection, root: Window) -> Option<Vec<Window>> {
     )
 }
 
+/// Wait until the server has handled everything sent on `c`. Our connections are closed right after use, and a
+/// server may drop requests it has not read from a connection that is gone (flushing alone is not enough).
+fn sync(c: &impl Connection) -> Option<()> {
+    c.get_input_focus().ok()?.reply().ok()?;
+    Some(())
+}
+
 /// Take the windows off the screen and out of the task bar (ICCCM "withdraw": unmap, and tell the window manager).
 fn withdraw(c: &impl Connection, root: Window, windows: &[Window]) -> Option<()> {
     for &w in windows {
-        c.unmap_window(w).ok()?;
+        if let Err(e) = c.unmap_window(w).ok()?.check() {
+            eprintln!("sloot-gui: hide to tray: the display server refused: {e}");
+            return None;
+        }
         let e = UnmapNotifyEvent { response_type: UNMAP_NOTIFY_EVENT, sequence: 0, event: root, window: w, from_configure: false };
         c.send_event(false, root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, e).ok()?;
     }
-    c.flush().ok()
+    sync(c)
 }
 
 /// Map the windows again and bring them to the front.
@@ -128,7 +138,7 @@ fn show(windows: &mut Vec<Window>) {
             let _ = c.send_event(false, root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, e);
         }
     }
-    let _ = c.flush();
+    let _ = sync(&c);
     windows.clear();
     if let Some(c) = CTX.get() {
         c.request_repaint();

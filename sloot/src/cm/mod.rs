@@ -431,7 +431,7 @@ pub fn compress_gang(data: &[u8], prm: Params, n: usize, chunk: usize, rows: boo
     let pg = crate::progress::task(format!("{} {} x{n}", mode_name(&prm), crate::progress::short(len as u64)), len as u64);
     // text gangs share their members' text with each other's match models
     let share = !rows && n > 1;
-    let parts = image_gang_mem(rows, len, n, || gang_run(
+    let parts = gang_mem(len, n, || gang_run(
         len,
         prm,
         share,
@@ -476,11 +476,12 @@ pub fn compress_gang(data: &[u8], prm: Params, n: usize, chunk: usize, rows: boo
     out
 }
 
-/// An image gang's members have their own models beside the shared table (exp 180): reserved in the memory pool on
-/// both sides, so gangs in several blocks wait for memory instead of overshooting it (an ultra dev run was stopped
-/// for low memory before this).
-fn image_gang_mem<T>(rows: bool, len: usize, n: usize, f: impl FnOnce() -> T) -> T {
-    if !rows || n < 2 {
+/// A gang's members have their own models beside the shared table (about 1 GB each): reserved in the memory pool on
+/// both sides, so gangs in several blocks wait for memory instead of overshooting it. (Only image gangs did until
+/// build 89: a folder of PDFs unpacks into several large text and data blocks, whose gangs all ran at once and
+/// filled a 32 GB machine.)
+fn gang_mem<T>(len: usize, n: usize, f: impl FnOnce() -> T) -> T {
+    if n < 2 {
         return f();
     }
     crate::archive::with_extra((n as u64 - 1) * crate::archive::member_mem((len / n) as u64), f)
@@ -501,7 +502,7 @@ pub fn decompress_gang(src: &[u8], len: usize, prm: Params) -> Result<Vec<u8>, S
         parts.push(r.bytes(l)?);
     }
     let pg = crate::progress::task(format!("{} {} x{n}", mode_name(&prm), crate::progress::short(len as u64)), len as u64);
-    let done = image_gang_mem(al > 1, len, n, || gang_run(
+    let done = gang_mem(len, n, || gang_run(
         len,
         prm,
         share,

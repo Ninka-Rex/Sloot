@@ -7,7 +7,8 @@
 //! Archives do not depend on any of this.
 //!
 //! Cores are told apart by Windows' efficiency class (higher = faster; Core Ultra: 0 LP-E, 1 E, 2 P) or, on Linux,
-//! by /sys/devices/cpu_core, cpu_atom and cpu_lowpower. `sloot cpus` prints what was found.
+//! by /sys/devices/cpu_core, cpu_atom and cpu_lowpower; where the kernel lists the low-power cores among the others
+//! (Core Ultra), they are the efficiency cores without an L3 cache. `sloot cpus` prints what was found.
 
 use std::sync::OnceLock;
 
@@ -55,6 +56,21 @@ fn pick(l: Layout, word: &str) -> u64 {
         "lpe" | "ultra" => l.lpe,
         _ => 0,
     }
+}
+
+/// Core Ultra under Linux: `cpu_atom` holds the E and the LP-E cores. The LP-E cores sit outside the compute die
+/// and have no L3 cache, so when only some of the E cores lack one, those are the LP-E cores. (All of them lacking
+/// it, as on chips with one kind of efficiency core and no L3 for it, splits nothing.)
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn split_low_power(l: Layout, has_l3: impl Fn(u32) -> bool) -> Layout {
+    if l.lpe != 0 {
+        return l;
+    }
+    let without = (0..64).filter(|&i| l.e >> i & 1 == 1 && !has_l3(i)).fold(0u64, |m, i| m | 1 << i);
+    if without == 0 || without == l.e {
+        return l;
+    }
+    Layout { e: l.e & !without, lpe: without, ..l }
 }
 
 /// Apply `SLOOT_PRIORITY` and `SLOOT_CORES` to this process (call first thing in main).
@@ -240,7 +256,15 @@ mod sys {
 
     pub fn layout() -> Layout {
         let rd = |n: &str| std::fs::read_to_string(format!("/sys/devices/{n}/cpus")).map(|s| ranges(&s)).unwrap_or(0);
-        Layout { p: rd("cpu_core"), e: rd("cpu_atom"), lpe: rd("cpu_lowpower") }
+        let lpe = rd("cpu_lowpower");
+        super::split_low_power(Layout { p: rd("cpu_core"), e: rd("cpu_atom") & !lpe, lpe }, has_l3)
+    }
+
+    /// Whether processor `i` has a level 3 cache (true if the cache list cannot be read).
+    fn has_l3(i: u32) -> bool {
+        let Ok(dir) = std::fs::read_dir(format!("/sys/devices/system/cpu/cpu{i}/cache")) else { return true };
+        let levels: Vec<String> = dir.flatten().filter_map(|e| std::fs::read_to_string(e.path().join("level")).ok()).collect();
+        levels.is_empty() || levels.iter().any(|l| l.trim() == "3")
     }
 }
 
@@ -308,5 +332,17 @@ mod tests {
         assert_eq!(pick(l, "all"), 0);
         // not hybrid: nothing to restrict
         assert_eq!(pick(Layout { p: 0xFF, e: 0, lpe: 0 }, "e"), 0);
+    }
+
+    #[test]
+    fn low_power_cores_are_those_without_l3() {
+        // Core Ultra 5 135U: 2 P cores (4 threads), 8 E, 2 LP-E, the last two without L3
+        let l = split_low_power(Layout { p: 0xF, e: 0x3FF << 4, lpe: 0 }, |i| i < 12);
+        assert_eq!((l.p, l.e, l.lpe), (0xF, 0xFF << 4, 0b11 << 12));
+        // one kind of efficiency core, with or without L3: unchanged
+        for l3 in [true, false] {
+            let l = split_low_power(Layout { p: 0xF, e: 0xF0, lpe: 0 }, |i| i < 4 || l3);
+            assert_eq!((l.e, l.lpe), (0xF0, 0));
+        }
     }
 }

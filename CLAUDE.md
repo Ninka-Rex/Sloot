@@ -7,8 +7,8 @@ The code is experimental: a change may break old archives when it needs to (see 
 
 ## Where things are
 
-The public repository has the two crates, the design notes and the end-to-end tests. The rest of this table
-(`bench/`, the other tools, `docs/index.html`, test data) is in the development repository only.
+The public repository has the two crates, `docs/` and the end-to-end tests. The rest of this table
+(`bench/`, the other tools, test data) is in the development repository only.
 
 | Path | What it holds |
 |---|---|
@@ -126,6 +126,7 @@ Put each experiment in `experiments/NNN-name/` with a `NOTES.md` (idea, change, 
 
 ## Releases
 
-The version is in both `Cargo.toml` files; keep them equal and tag `vX.Y.Z` (or `vX.Y.Z-beta.N`).
+The version is in both `Cargo.toml` files; keep them equal. To release, raise it, push, and run the Release workflow
+from the Actions tab: it builds, tags `vX.Y.Z` and publishes (a version with `-beta.N` as a pre-release).
 `.\tools\public\export.ps1 <folder>` (PowerShell) copies the committed files that ship into a separate public
 repository.

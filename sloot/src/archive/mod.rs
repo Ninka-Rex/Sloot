@@ -926,6 +926,13 @@ pub fn prepare(list: &[(String, PathBuf, bool)], prior: Option<&Prior>, opt: &Op
     }
     let chunks: Vec<([u8; 16], u64, u64, u64)> = own_chunks.iter().map(|&(h, u, o, l)| (h, place[u].0, place[u].1 + o as u64, l as u64)).collect();
     drop(units);
+    // duplicates are never coded, but they are part of the files: each block gets its share of them, so the live
+    // ratio ends where the final one does (a folder with 112 MB of 204 MB in duplicates read "110 %")
+    let counted: f64 = buser.iter().sum();
+    if counted > 0.0 {
+        let k = raw as f64 / counted;
+        buser.iter_mut().for_each(|b| *b *= k);
+    }
     Ok(Prep { entries, raws, buser, chunks, sds, raw, dup, next_rest: None })
 }
 
