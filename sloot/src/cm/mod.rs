@@ -42,6 +42,10 @@ pub fn mode_name(prm: &Params) -> &'static str {
 }
 
 pub fn compress(data: &[u8], prm: Params) -> Vec<u8> {
+    crate::archive::with_model_mem(data.len() as u64, 0, || compress_held(data, prm))
+}
+
+fn compress_held(data: &[u8], prm: Params) -> Vec<u8> {
     let mut p = Predictor::new(data.len(), prm);
     let mut enc = Encoder::new();
     let pg = crate::progress::task(format!("{} {}", mode_name(&prm), crate::progress::short(data.len() as u64)), data.len() as u64);
@@ -62,6 +66,10 @@ pub fn compress(data: &[u8], prm: Params) -> Vec<u8> {
 }
 
 pub fn decompress(src: &[u8], len: usize, prm: Params) -> Vec<u8> {
+    crate::archive::with_model_mem(len as u64, 0, || decompress_held(src, len, prm))
+}
+
+fn decompress_held(src: &[u8], len: usize, prm: Params) -> Vec<u8> {
     let mut p = Predictor::new(len, prm);
     let mut dec = Decoder::new(src);
     let mut out = Vec::with_capacity(crate::container::cap(len as u64));
@@ -481,10 +489,8 @@ pub fn compress_gang(data: &[u8], prm: Params, n: usize, chunk: usize, rows: boo
 /// build 89: a folder of PDFs unpacks into several large text and data blocks, whose gangs all ran at once and
 /// filled a 32 GB machine.)
 fn gang_mem<T>(len: usize, n: usize, f: impl FnOnce() -> T) -> T {
-    if n < 2 {
-        return f();
-    }
-    crate::archive::with_extra((n as u64 - 1) * crate::archive::member_mem((len / n) as u64), f)
+    let members = if n < 2 { 0 } else { (n as u64 - 1) * crate::archive::member_mem((len / n) as u64) };
+    crate::archive::with_model_mem(len as u64, members, f)
 }
 
 pub fn decompress_gang(src: &[u8], len: usize, prm: Params) -> Result<Vec<u8>, String> {

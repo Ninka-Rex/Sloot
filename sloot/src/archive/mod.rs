@@ -66,7 +66,7 @@ mod pool;
 mod unwrap;
 mod read;
 use pool::*;
-pub(crate) use pool::{block_mem, jobs_for, lease, light_budget, mem_budget, mem_half, pool_used, member_mem, gang_members, gang_stream_mem, par_map, par_map_mem, set_lease, with_extra};
+pub(crate) use pool::{block_mem, jobs_for, lease, light_budget, mem_budget, mem_half, pool_used, member_mem, gang_members, gang_stream_mem, par_map, par_map_mem, set_lease, with_extra, with_model_mem};
 use unwrap::*;
 use read::*;
 pub(crate) use read::record_check;

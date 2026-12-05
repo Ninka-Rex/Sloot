@@ -408,7 +408,7 @@ fn split_holes(data: &[u8], crc: u32, hint: Option<(u32, u8)>) -> Option<Stream>
     if at < data.len() {
         segs.push((at, data.len(), 0));
     }
-    let coded = crate::archive::par_map(segs.len(), segs.len(), |k| {
+    let one = |k: usize| -> Stream {
         let (a, b, how) = segs[k];
         let d = &data[a..b];
         if how == 1 {
@@ -422,7 +422,17 @@ fn split_holes(data: &[u8], crc: u32, hint: Option<(u32, u8)>) -> Option<Stream>
             return Stream { method: M_STORED, params: vec![], raw_len: d.len() as u64, crc: crc32(d), payload: d.to_vec() };
         }
         encode_stream_h(d, MAX_DEPTH, hint)
-    });
+    };
+    let coded = if crate::knobs::cfg().light_coders() {
+        // the fast engine counts its models' memory itself (`fast::coder_slot`)
+        crate::archive::par_map(segs.len(), segs.len(), one)
+    } else {
+        // the main model's segments need its memory each, as unpacking reserves it (`decode_stream`, M_SPLIT): all at
+        // once, on one thread each, an SQLite database full of compressed blobs ran 11 models under one block's
+        // reservation (Ultra, `memory=8000`: 20 GB held, 7.8 GB reserved). The other segments go to the fast engine.
+        let weights: Vec<u64> = segs.iter().map(|&(a, b, how)| if how == 0 { crate::archive::block_mem((b - a) as u64) } else { 0 }).collect();
+        crate::archive::par_map_mem(&weights, crate::archive::mem_budget(), one)
+    };
     let mut payload = Vec::new();
     put_var(&mut payload, coded.len() as u64);
     for s in &coded {

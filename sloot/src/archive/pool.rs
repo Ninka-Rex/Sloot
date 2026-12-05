@@ -353,6 +353,20 @@ pub(crate) fn with_extra<T>(extra: u64, f: impl FnOnce() -> T) -> T {
     v
 }
 
+/// Run the main model on a `len`-byte stream (and `more` bytes of gang members) holding at least `block_mem(len)`
+/// (at most the budget) plus `more`. A block is reserved by its own length, but unwrapping inside it can hand the
+/// model a much longer stream, whose tables are sized for that length (an SQLite database of 298 MB unwraps to
+/// ~900 MB). Tops up only what is missing, so blocks coded as they are reserve as before; it never changes what is
+/// written. Not called inside `with_extra` (its callers never are), so a task never waits holding a reservation.
+pub(crate) fn with_model_mem<T>(len: u64, more: u64, f: impl FnOnce() -> T) -> T {
+    let have = lease().map_or(0, |l| l.w);
+    let extra = block_mem(len).min(mem_budget()).saturating_sub(have) + more;
+    if extra == 0 {
+        return f();
+    }
+    with_extra(extra, f)
+}
+
 /// Half of the machine's memory (8 GB if unknown): a fixed per-machine bound, for choices that change the output
 /// (gang member count) and so must not depend on how much memory happens to be free.
 pub(crate) fn mem_half() -> u64 {
