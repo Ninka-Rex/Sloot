@@ -102,7 +102,7 @@ pub fn file_name(p: &std::path::Path) -> String {
 }
 
 /// The window icon for a new window. Windows: none (an empty icon tells eframe not to set its own; `winicon` loads the
-/// exe's icons at the sizes the window asks for). Linux: the sloot archive icon.
+/// exe's icons at the sizes the window asks for). Linux: the sloot icon.
 pub fn icon() -> std::sync::Arc<egui::IconData> {
     app_icon(false)
 }
@@ -121,20 +121,53 @@ pub fn app_icon(locked: bool) -> std::sync::Arc<egui::IconData> {
     }
 }
 
-/// The archive icon at `px` x `px`, drawn from the SVG the Windows icons are made from.
-#[cfg(target_os = "linux")]
+/// The sloot icon at `px` x `px` (at most 256), from the 256 px pictures the Windows icons are made with
+/// (`sloot/assets`, made from `docs/favicon.png`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn render_icon(locked: bool, px: u32) -> Option<egui::IconData> {
-    let svg = if locked { include_str!("../../sloot/assets/sloot-locked.svg") } else { include_str!("../../sloot/assets/sloot-archive.svg") };
-    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).ok()?;
-    let mut map = resvg::tiny_skia::Pixmap::new(px, px)?;
-    let scale = px as f32 / tree.size().width().max(tree.size().height());
-    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut map.as_mut());
-    // the pixel map keeps premultiplied alpha; icons want it straight
-    let rgba = map.pixels().iter().flat_map(|p| {
-        let c = p.demultiply();
-        [c.red(), c.green(), c.blue(), c.alpha()]
-    });
-    Some(egui::IconData { rgba: rgba.collect(), width: px, height: px })
+    let png: &[u8] = if locked { include_bytes!("../../sloot/assets/sloot-locked-256.png") } else { include_bytes!("../../sloot/assets/sloot-256.png") };
+    let big = eframe::icon_data::from_png_bytes(png).ok()?;
+    if px == 0 || px > big.width || big.width != big.height || big.rgba.len() != (big.width * big.height * 4) as usize {
+        return None;
+    }
+    Some(egui::IconData { rgba: shrink(&big.rgba, big.width, px), width: px, height: px })
+}
+
+/// Square RGBA picture of side `from` reduced to side `to`: each new pixel is the average of the old pixels it
+/// covers (weighted by the part of each it covers, colours weighted by alpha), so small icons stay smooth.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn shrink(rgba: &[u8], from: u32, to: u32) -> Vec<u8> {
+    let (from, to) = (from as usize, to as usize);
+    // the old pixels row or column `i` of the new picture covers, with their weights (in units of 1 / to)
+    let spans: Vec<Vec<(usize, usize)>> = (0..to)
+        .map(|i| {
+            let (a, b) = (i * from, (i + 1) * from); // in units of 1 / to of an old pixel
+            (a / to..b.div_ceil(to)).map(|k| (k, (b.min((k + 1) * to) - a.max(k * to)))).collect()
+        })
+        .collect();
+    let mut out = Vec::with_capacity(to * to * 4);
+    for ys in &spans {
+        for xs in &spans {
+            let (mut c, mut alpha, mut weight) = ([0u64; 3], 0u64, 0u64);
+            for &(y, wy) in ys {
+                for &(x, wx) in xs {
+                    let p = &rgba[(y * from + x) * 4..][..4];
+                    let w = (wy * wx) as u64;
+                    let a = p[3] as u64 * w;
+                    for k in 0..3 {
+                        c[k] += p[k] as u64 * a;
+                    }
+                    alpha += a;
+                    weight += w;
+                }
+            }
+            for k in 0..3 {
+                out.push(if alpha == 0 { 0 } else { ((c[k] + alpha / 2) / alpha) as u8 });
+            }
+            out.push(((alpha + weight / 2) / weight) as u8);
+        }
+    }
+    out
 }
 
 pub const OK: egui::Color32 = egui::Color32::from_rgb(46, 160, 67);
@@ -191,4 +224,32 @@ pub fn password_field(ui: &mut egui::Ui, secret: &mut crate::cli::Secret, shown:
     out.state.clear_undoer();
     out.state.store(ui.ctx(), out.response.response.id);
     out.response.response
+}
+
+#[cfg(test)]
+mod icon_tests {
+    /// The icon pictures decode, at the sizes the window and the tray ask for.
+    #[test]
+    fn icons_render() {
+        for locked in [false, true] {
+            for px in [16, 22, 24, 32, 48, 64, 128, 256] {
+                let i = super::render_icon(locked, px).expect("icon");
+                assert_eq!((i.width, i.height, i.rgba.len()), (px, px, (px * px * 4) as usize));
+                // the snake covers part of it and the corners are clear
+                assert!(i.rgba.chunks(4).any(|p| p[3] == 255) || px < 24);
+                assert_eq!(i.rgba[3], 0);
+            }
+        }
+        assert!(super::render_icon(false, 300).is_none());
+    }
+
+    /// Shrinking keeps a flat colour flat and averages coverage.
+    #[test]
+    fn shrink_averages() {
+        let red = [200u8, 10, 10, 255].repeat(9);
+        assert_eq!(super::shrink(&red, 3, 2), [200u8, 10, 10, 255].repeat(4));
+        // left half opaque white, right half clear: one pixel of half alpha, white
+        let half: Vec<u8> = (0..4).flat_map(|i| if i % 2 == 0 { [255, 255, 255, 255] } else { [0, 0, 0, 0] }).collect();
+        assert_eq!(super::shrink(&half, 2, 1), [255, 255, 255, 128]);
+    }
 }

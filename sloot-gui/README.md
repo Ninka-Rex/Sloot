@@ -61,7 +61,8 @@ bar reads.
 * One-file archives (`sloot c`) are shown through `sloot info` (streams and methods); they cannot be tested here.
 * The knob defaults shown in `src/knob_help.rs` are copies of `Settings::profile` in `knobs.rs` and must be kept in step.
 
-## Credits
+## Icons
 
-File, folder and archive icons: [Papirus icon theme](https://github.com/PapirusDevelopmentTeam/papirus-icon-theme)
-by the Papirus Development Team, GPL-3.0 (see `assets/ICONS.md`).
+File and folder icons come from the system (Windows: the shell's icons; Linux: the user's icon theme). The program
+icon is `sloot/assets/sloot.ico` (and `sloot-locked.ico`, shown while an encrypted archive is open), made from the
+project page's `docs/favicon.png`.

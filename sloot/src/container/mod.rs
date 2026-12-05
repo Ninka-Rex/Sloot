@@ -348,10 +348,6 @@ fn rows_rebuild(s: &Stream) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Main model: an untyped stream whose two samples both stay above 98.5 % of their size under the fast engine at level 1 (already-compressed data: FLAC, 7z) is not worth the main model's time.
-/// It goes to the fast engine at level 2 instead (pieces of 16 MB on every core), or is stored. 1 MB FLAC under
-/// ultra: 26 s -> 3 s each way and 166 B smaller; on the tiny tier only that FLAC and one 7z cross the line (the
-/// next stream samples at 0.28).
 /// Nearly incompressible stretches inside a leaf stream (exp 180): the video of an MP4 after its header, a packed
 /// archive inside a database, noise after a table. 64 KB windows whose order-0 entropy is at least 7.95 bits per
 /// byte, in runs of 1 MB or more, are coded by the fast engine's level 1 (generic) - or stored when a 256 KB sample
@@ -435,6 +431,11 @@ fn split_holes(data: &[u8], crc: u32, hint: Option<(u32, u8)>) -> Option<Stream>
     Some(Stream { method: M_SPLIT, params: vec![], raw_len: data.len() as u64, crc, payload })
 }
 
+/// Main model: an untyped stream whose two samples both stay above 98.5 % of their size under the fast engine at level 1
+/// (already-compressed data: FLAC, 7z) is not worth the main model's time.
+/// It goes to the fast engine at level 2 instead (pieces of 16 MB on every core), or is stored. 1 MB FLAC under
+/// ultra: 26 s -> 3 s each way and 166 B smaller; on the tiny tier only that FLAC and one 7z cross the line (the
+/// next stream samples at 0.28).
 fn main_packed(data: &[u8], crc: u32) -> Option<Stream> {
     if crate::knobs::cfg().light_coders() {
         return None;

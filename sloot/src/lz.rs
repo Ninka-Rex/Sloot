@@ -472,7 +472,6 @@ impl<'a> Finder<'a> {
         }
         self.next = self.next.max(p);
     }
-    /// Best match at `p` given the remembered distances.
     /// Longest copy from `src` allowed at `p` (see `Far::step`).
     #[inline(always)]
     fn reach(&self, p: usize, src: usize) -> usize {
@@ -481,6 +480,7 @@ impl<'a> Finder<'a> {
             _ => usize::MAX,
         }
     }
+    /// Best match at `p` given the remembered distances.
     fn find(&mut self, p: usize, rep: &[u32; 3]) -> Found {
         let d = self.d;
         let n = d.len();

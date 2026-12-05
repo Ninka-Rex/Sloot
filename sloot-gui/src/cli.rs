@@ -307,11 +307,60 @@ pub fn create_cmd(out: &Path, inputs: &[PathBuf], o: &NewOpts) -> Cmd {
     Cmd { args, env }
 }
 
+/// Longest command line given as it is (in bytes, a little over its length on Windows): Windows takes 32767
+/// characters; Linux far more, but not without end.
+const ARGS_INLINE: usize = if cfg!(windows) { 30_000 } else { 1 << 20 };
+
+/// Give `c` the arguments `args`: on its command line, or, when they would make it too long (thousands of selected
+/// files), in a temporary file sloot reads and deletes (`--args-temp`, sloot's main.rs). Before, such a job failed to
+/// start ("The filename or extension is too long").
+pub fn add_args(c: &mut Command, args: &[OsString]) {
+    let len = c.get_program().len() + args.iter().map(|a| a.len() + 3).sum::<usize>();
+    if len > ARGS_INLINE
+        && let Some(f) = args_file(args)
+    {
+        let mut a = OsString::from("--args-temp=");
+        a.push(f);
+        c.arg(a);
+    } else {
+        c.args(args);
+    }
+}
+
+/// `args` written for `--args-temp`: each followed by a 0, as UTF-16 on Windows and bytes elsewhere.
+fn args_bytes(args: &[OsString]) -> Vec<u8> {
+    let mut b = Vec::new();
+    for a in args {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            for u in a.encode_wide().chain([0]) {
+                b.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            b.extend_from_slice(a.as_bytes());
+            b.push(0);
+        }
+    }
+    b
+}
+
+/// A new temporary file holding `args` (None if it cannot be written).
+fn args_file(args: &[OsString]) -> Option<PathBuf> {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let f = std::env::temp_dir().join(format!("sloot-gui-{}-args{}.bin", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    std::fs::write(&f, args_bytes(args)).ok()?;
+    Some(f)
+}
+
 pub fn command(exe: &Path, cmd: &Cmd, low_priority: bool, progress: bool) -> Command {
     // last line of defence against starting the GUI itself (see is_self): run nothing, the spawn fails
     let exe = if is_self(exe) { Path::new("sloot-gui-refuses-to-run-itself") } else { exe };
     let mut c = Command::new(exe);
-    c.args(&cmd.args);
+    add_args(&mut c, &cmd.args);
     c.env_remove("SLOOT_KNOBS").env_remove("SLOOT_PASSWORD").env_remove("SLOOT_PRIORITY").env_remove("SLOOT_CORES").env_remove("SLOOT_NOLARGE");
     if crate::largepages::disabled() {
         c.env("SLOOT_NOLARGE", "1");
@@ -379,7 +428,6 @@ pub fn run_waiting(exe: &Path, cmd: &Cmd, low_priority: bool, tick: &mut dyn FnM
     }
 }
 
-/// The share of the job done, from sloot's status line ("unpacking x  12.3%  ...").
 /// Logical processors by kind and in all, from `sloot cpus` (run once): (performance, efficiency, ultra-efficiency, all).
 pub fn cpu_kinds(exe: &Path) -> (u32, u32, u32, u32) {
     static K: std::sync::OnceLock<(u32, u32, u32, u32)> = std::sync::OnceLock::new();
@@ -413,6 +461,7 @@ pub fn cpu_kinds(exe: &Path) -> (u32, u32, u32, u32) {
     })
 }
 
+/// The share of the job done, from sloot's status line ("unpacking x  12.3%  ...").
 fn status_fraction(s: &str) -> Option<f64> {
     let line = s.lines().next()?;
     line.split_whitespace().find_map(|w| w.strip_suffix('%')?.parse::<f64>().ok()).map(|p| (p / 100.0).clamp(0.0, 1.0))
@@ -909,7 +958,6 @@ fn summary(line: &str) -> String {
     created_summary(line).or_else(|| read_summary(line)).or_else(|| resize_summary(line)).unwrap_or_else(|| line.to_string())
 }
 
-/// A status line of the live reporter that did not parse: spinner, space, text.
 /// The note under a finished job about what was not stored: links (a link to a folder leaves out everything in it)
 /// and special files.
 fn left_out(skipped: &[String]) -> String {
@@ -929,6 +977,7 @@ fn left_out(skipped: &[String]) -> String {
     )
 }
 
+/// A status line of the live reporter that did not parse: spinner, space, text.
 fn looks_like_status(line: &str) -> bool {
     let b = line.as_bytes();
     b.len() > 2 && matches!(b[0], b'|' | b'/' | b'-' | b'\\') && b[1] == b' '
@@ -1520,6 +1569,34 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::fit_tip;
+
+    /// A short command line stays as it is; one too long for Windows goes to a file sloot reads (`--args-temp`).
+    #[test]
+    fn long_command_lines_go_to_a_file() {
+        use std::ffi::OsString;
+        let short: Vec<OsString> = ["a", "--", "o.sloot", "x"].iter().map(OsString::from).collect();
+        let mut c = std::process::Command::new("sloot");
+        super::add_args(&mut c, &short);
+        assert_eq!(c.get_args().collect::<Vec<_>>(), short.iter().map(|a| a.as_os_str()).collect::<Vec<_>>());
+        // 3000 files of 40 characters: 120 000 characters
+        let many: Vec<OsString> = ["a", "--", "o.sloot"].iter().map(OsString::from).chain((0..3000).map(|i| OsString::from(format!("C:\\Users\\someone\\Pictures\\p\u{e9}{i:08}.jpg")))).collect();
+        let mut c = std::process::Command::new("sloot");
+        super::add_args(&mut c, &many);
+        let got: Vec<_> = c.get_args().collect();
+        let big = many.iter().map(|a| a.len()).sum::<usize>() > super::ARGS_INLINE;
+        if big {
+            assert_eq!(got.len(), 1);
+            let f = got[0].to_str().unwrap().strip_prefix("--args-temp=").unwrap().to_string();
+            assert_eq!(std::fs::read(&f).unwrap(), super::args_bytes(&many));
+            let _ = std::fs::remove_file(f);
+        } else {
+            assert_eq!(got.len(), many.len());
+        }
+        assert!(big || !cfg!(windows));
+        // each argument ends with a 0 (the empty one too)
+        let b = super::args_bytes(&["ab".into(), "".into()]);
+        assert_eq!(b, if cfg!(windows) { vec![b'a', 0, b'b', 0, 0, 0, 0, 0] } else { vec![b'a', b'b', 0, 0] });
+    }
 
     /// A stopped job's partial archive is deleted, and nothing else.
     #[test]

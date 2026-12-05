@@ -2039,10 +2039,9 @@ mod tests {
     }
 }
 
-/// "profile Ultra" for the profile number an archive stores.
+/// "profile ultra" for the profile number an archive stores (the name as `sloot -p` takes it).
 fn profile_label(index: Option<usize>) -> Option<String> {
-    let p = cli::PROFILES.get(index?)?;
-    Some(format!("profile {}", p.1.split(" (").next().unwrap_or(p.0)))
+    Some(format!("profile {}", cli::PROFILES.get(index?)?.0))
 }
 
 /// sloot's cipher name as the status bar shows it: without the mode ("AES-256-GCM" -> "AES-256", "Twofish-256-GCM"

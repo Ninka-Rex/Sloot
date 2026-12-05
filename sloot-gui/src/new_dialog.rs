@@ -43,7 +43,8 @@ impl Info {
 /// about to pack, up to about to unpack).
 fn mem_estimate(exe: &Path, profile: &str, knobs: &str, inputs: &[PathBuf]) -> Option<(u64, u64, u64, u64, u64)> {
     let mut c = std::process::Command::new(exe);
-    c.arg("mem").arg(profile).args(inputs);
+    let args: Vec<std::ffi::OsString> = ["mem", profile].iter().map(|a| a.into()).chain(inputs.iter().map(|p| p.clone().into_os_string())).collect();
+    crate::cli::add_args(&mut c, &args);
     if !knobs.is_empty() {
         c.env("SLOOT_KNOBS", knobs);
     }
@@ -123,6 +124,8 @@ pub struct NewArchive {
     mem_rx: Option<Receiver<(String, Option<(u64, u64, u64, u64, u64)>)>>,
     /// Where the window opens: over the main window.
     pos: Option<egui::Pos2>,
+    /// This dialog's own window (a new one each time: see `ui`).
+    vid: u64,
 }
 
 impl NewArchive {
@@ -161,6 +164,10 @@ impl NewArchive {
             mem_key: String::new(),
             mem_rx: None,
             pos: None,
+            vid: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
         };
         n.apply(&s.last());
         n.add(inputs);
@@ -297,7 +304,7 @@ impl NewArchive {
             .with_position(self.pos.unwrap())
             .with_icon(style::icon());
         let mut outcome = Outcome::Open;
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("sloot-new-archive"), vb, |ui, _class| {
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(("sloot-new-archive", self.vid)), vb, |ui, _class| {
             let ctx = ui.ctx().clone();
             if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
                 outcome = Outcome::Cancel;
@@ -340,6 +347,12 @@ impl NewArchive {
             egui::CentralPanel::default().show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.form(ui, settings));
             });
+            // Done with: hide the window now. It is removed only on the main window's next frame, which may not come
+            // until sloot's first progress line, many seconds later when it is given a lot of files. (A dialog opened
+            // again before then gets a window of its own, `vid`, rather than this hidden one.)
+            if !matches!(outcome, Outcome::Open) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
         });
         outcome
     }
@@ -661,8 +674,6 @@ impl NewArchive {
         }
     }
 
-    /// One row per knob: a box to override the profile, the value, and what it does. Unticked = the profile
-    /// decides (its value is shown greyed out).
     /// Memory row (exp 183): the table size for weaker machines (ultra / high) and how much memory packing and
     /// unpacking will need, estimated by `sloot mem` for the biggest file (refreshed when the profile, the knobs or the
     /// files change).
@@ -732,6 +743,8 @@ impl NewArchive {
         });
     }
 
+    /// One row per knob: a box to override the profile, the value, and what it does. Unticked = the profile
+    /// decides (its value is shown greyed out).
     fn knob_controls(&mut self, ui: &mut egui::Ui) {
         let (pname, plabel) = cli::PROFILES[self.profile];
         let short = plabel.split(" (").next().unwrap_or(pname);

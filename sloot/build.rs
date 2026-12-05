@@ -2,7 +2,7 @@
 //!
 //! The resource is prebuilt so no resource compiler is needed at build time:
 //! `assets/sloot.res` (rc.exe output) for the MSVC linker, `assets/sloot-res.o` (the same resource as a COFF object,
-//! cvtres.exe output) for the GNU linker. Rebuild both after changing the icon:
+//! cvtres.exe output) for the GNU linker. The icons are made by tools/make_icons.py. Rebuild both after changing them:
 //!   rc /fo sloot.res sloot.rc
 //!   cvtres /MACHINE:X64 /OUT:sloot-res.o sloot.res
 //! sloot-gui's build.rs links the same files.

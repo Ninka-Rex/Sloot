@@ -51,9 +51,6 @@ pub fn enabled() -> bool {
     })
 }
 
-/// `SLOOT_STATUS=<file>`: the status line is also written to that file (overwritten every second), so a job running
-/// without a terminal (a benchmark, a background run) can be watched: `cat <file>`. A folder gets one file per
-/// process (`sloot-<pid>.txt`, removed when the job ends), for several jobs at once.
 /// The running tasks for the status line: each one while there are few, else one summary per kind (the label's
 /// first word), e.g. `28 blocks: 20 fast, 8 cm, 12-96%` (a list of 30 "fast 16.78MB 71%" filled the GUI window).
 fn activity(act: &[(String, u64)]) -> String {
@@ -75,6 +72,9 @@ fn activity(act: &[(String, u64)]) -> String {
     format!("{} blocks: {}, {lo}-{hi}%", act.len(), k.join(", "))
 }
 
+/// `SLOOT_STATUS=<file>`: the status line is also written to that file (overwritten every second), so a job running
+/// without a terminal (a benchmark, a background run) can be watched: `cat <file>`. A folder gets one file per
+/// process (`sloot-<pid>.txt`, removed when the job ends), for several jobs at once.
 fn status_file() -> Option<std::path::PathBuf> {
     static F: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     F.get_or_init(|| {

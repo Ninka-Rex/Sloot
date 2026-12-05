@@ -58,18 +58,18 @@ were run on an Intel i7-12700KF (12 cores, 20 threads) with 2666 MHz DDR4 RAM, W
 
 <h2>How it compares</h2>
 
-<pre>                    sloot   paq8px  cmix   7-Zip  zpaq   RAR    zip
-Windows / Linux      W L     W L    W L    W L    W L    W L    W L
-Folders, updates      U                     U      U      U      U
-Incremental           I                            I      I      I
+<pre>                    sloot   paq8px  cmix   7-Zip  zpaq   RAR    FreeArc  zip
+Windows / Linux      W L     W L    W L    W L    W L    W L    W L      W L
+Folders, updates      U                     U      U      U      U        U
+Incremental           I                            I      I               I
 Deduplication         D                            D
-Encryption            E                     E      E      E      E
-Recovery record       R                                   R
-Multithreading        C                     C      C      C
-GUI                   G                     G             G
-Unpacks zip/PDF/PNG   P      
+Encryption            E                     E      E      E      E        E
+Recovery record       R                                   R      R
+Multithreading        C                     C      C      C      C
+GUI                   G                     G             G      G
+Unpacks zip/PDF/PNG   P
 Neural network (LSTM)        N      N
-Free / open source    F O    F O    F O    F O    F O           F O
+Free / open source    F O    F O    F O    F O    F O           F O      F O
 </pre>
 <p class="centered"><img src="sizes.svg" alt="Size on disk of each compressor's command line program: xz is the smallest and sloot, at 5.2 MB, the largest" width="800"></p>
 <p class="small centered">The program itself, Windows 64-bit, command line only (sloot-gui not included).</p>
@@ -102,13 +102,13 @@ original files.</p>
 <div class="wrap"><table>
 <tr><th></th><th class="n">size</th><th class="n">compress</th><th class="n">decompress</th></tr>
 <tr class="me"><td>sloot ultra</td><td class="n">4.85 %</td><td class="n">1.5 h</td><td class="n">1.5 h</td></tr>
-<tr class="me"><td>sloot high</td><td class="n">5.79 %</td><td class="n">356 s</td><td class="n">351 s</td></tr>
-<tr class="me"><td>sloot medium</td><td class="n">6.63 %</td><td class="n">150 s</td><td class="n">132 s</td></tr>
+<tr class="me"><td>sloot high</td><td class="n">5.79 %</td><td class="n">387 s</td><td class="n">406 s</td></tr>
+<tr class="me"><td>sloot medium</td><td class="n">6.63 %</td><td class="n">172 s</td><td class="n">146 s</td></tr>
 <tr><td>zpaq -m5</td><td class="n">6.68 %</td><td class="n">415 s</td><td class="n">414 s</td></tr>
-<tr><td>xz -9e</td><td class="n">8.94 %</td><td class="n">276 s</td><td class="n">2.5 s</td></tr>
-<tr class="me"><td>sloot normal</td><td class="n">9.00 %</td><td class="n">34 s</td><td class="n">16 s</td></tr>
-<tr><td>7-Zip -mx9</td><td class="n">9.09 %</td><td class="n">185 s</td><td class="n">1.8 s</td></tr>
-<tr><td>rar -m5 -md1g</td><td class="n">9.83 %</td><td class="n">103 s</td><td class="n">2.1 s</td></tr>
+<tr><td>xz -9e</td><td class="n">8.94 %</td><td class="n">110 s</td><td class="n">2.6 s</td></tr>
+<tr class="me"><td>sloot normal</td><td class="n">9.00 %</td><td class="n">43 s</td><td class="n">16 s</td></tr>
+<tr><td>7-Zip -mx9</td><td class="n">9.09 %</td><td class="n">89 s</td><td class="n">1.8 s</td></tr>
+<tr><td>rar -m5 -md1g</td><td class="n">9.83 %</td><td class="n">39 s</td><td class="n">2.1 s</td></tr>
 <tr><td>zip -mx9</td><td class="n">14.66 %</td><td class="n">1574 s</td><td class="n">4.4 s</td></tr>
 </table></div>
 </div>
@@ -118,8 +118,8 @@ original files.</p>
 <tr><th></th><th class="n">size</th><th class="n">compress</th><th class="n">decompress</th></tr>
 <tr><td>cmix v21</td><td class="n">14.62 MB</td><td class="n">days</td><td class="n">days</td></tr>
 <tr><td>paq8px</td><td class="n">15.85 MB</td><td class="n">days</td><td class="n">days</td></tr>
-<tr class="me"><td>sloot ultra</td><td class="n">16.50 MB</td><td class="n">322 s</td><td class="n">322 s</td></tr>
-<tr class="me"><td>sloot high</td><td class="n">17.06 MB</td><td class="n">96 s</td><td class="n">93 s</td></tr>
+<tr class="me"><td>sloot ultra</td><td class="n">16.50 MB</td><td class="n">374 s</td><td class="n">377 s</td></tr>
+<tr class="me"><td>sloot high</td><td class="n">17.06 MB</td><td class="n">111 s</td><td class="n">104 s</td></tr>
 <tr><td>zpaq -m5</td><td class="n">19.6 MB</td><td class="n">104 s</td><td class="n">105 s</td></tr>
 <tr><td>7-Zip PPMd</td><td class="n">23.2 MB</td><td class="n">14 s</td><td class="n">15 s</td></tr>
 <tr><td>xz -9e</td><td class="n">24.8 MB</td><td class="n">57 s</td><td class="n">0.7 s</td></tr>
@@ -131,8 +131,8 @@ original files.</p>
 <tr><th></th><th class="n">size</th><th class="n">compress</th><th class="n">decompress</th></tr>
 <tr><td>cmix v21</td><td class="n">107.96 MB</td><td class="n">1 week</td><td class="n">1 week</td></tr>
 <tr><td>paq8px</td><td class="n">124.70 MB</td><td class="n">3 days</td><td class="n">3 days</td></tr>
-<tr class="me"><td>sloot ultra</td><td class="n">134.36 MB</td><td class="n">54 min</td><td class="n">52 min</td></tr>
-<tr class="me"><td>sloot high</td><td class="n">137.27 MB</td><td class="n">779 s</td><td class="n">768 s</td></tr>
+<tr class="me"><td>sloot ultra</td><td class="n">134.36 MB</td><td class="n">50 min</td><td class="n">50 min</td></tr>
+<tr class="me"><td>sloot high</td><td class="n">137.27 MB</td><td class="n">781 s</td><td class="n">769 s</td></tr>
 <tr><td>zpaq (max)</td><td class="n">142.25 MB</td><td class="n">-</td><td class="n">-</td></tr>
 <tr><td>7-Zip PPMd</td><td class="n">200.35 MB</td><td class="n">122 s</td><td class="n">130 s</td></tr>
 </table></div>
@@ -144,13 +144,29 @@ is given.</p>
 <Br>
 <h2 id="download">Download 🐍</h2>
 <a href="sloot-gui.png"><img class="shot" src="sloot-gui.png" alt="sloot-gui showing the folders and files of an encrypted archive, with size, packed size, ratio, method and date columns"></a>
-<p>The current version is a beta. Each zip contains <code>sloot</code> (command line) and <code>sloot-gui</code>.
-There is nothing to install. Any 64-bit x86 CPU works; CPUs with AVX2 (most made since 2015) run faster.</p>
+<p><b>Version <span id="rel-version">0.1.3</span></b><span id="rel-date"></span> (beta). Each zip contains
+<code>sloot</code> (command line) and <code>sloot-gui</code>. There is nothing to install.</p>
 <ul>
-<li><a href="https://github.com/Ninka-Rex/Sloot/releases/latest/download/sloot-windows-x64.zip">sloot for Windows</a> (64-bit)</li>
-<li><a href="https://github.com/Ninka-Rex/Sloot/releases/latest/download/sloot-linux-x64.zip">sloot for Linux</a> (64-bit)</li>
-<li><a href="https://github.com/Ninka-Rex/Sloot/releases/latest/download/sloot-all-x64.zip">Windows and Linux</a> in one zip</li>
+<li><a href="https://github.com/Ninka-Rex/Sloot/releases/latest/download/sloot-windows-x64.zip">sloot for Windows</a> (64-bit, <span id="size-sloot-windows-x64.zip">about 6 MB</span>)</li>
+<li><a href="https://github.com/Ninka-Rex/Sloot/releases/latest/download/sloot-linux-x64.zip">sloot for Linux</a> (64-bit, <span id="size-sloot-linux-x64.zip">about 8 MB</span>)</li>
+<li><a href="https://github.com/Ninka-Rex/Sloot/releases/latest/download/sloot-all-x64.zip">Windows and Linux</a> in one zip (<span id="size-sloot-all-x64.zip">about 14 MB</span>)</li>
 </ul>
+<script>
+// The version, date and sizes of the release the links above download (GitHub's latest release); the text above
+// stays as it is if this cannot be fetched.
+fetch("https://api.github.com/repos/Ninka-Rex/Sloot/releases/latest").then(r => r.ok ? r.json() : null).then(r => {
+  if (!r || !r.tag_name) return;
+  document.getElementById("rel-version").textContent = r.tag_name.replace(/^v/, "");
+  if (r.published_at) {
+    const d = new Date(r.published_at);
+    document.getElementById("rel-date").textContent = ", released " + d.toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
+  }
+  for (const a of r.assets || []) {
+    const e = document.getElementById("size-" + a.name);
+    if (e) e.textContent = (a.size / 1e6).toFixed(1) + " MB";
+  }
+}).catch(() => {});
+</script>
 <p class="small"><b>Note:</b> Sloot's code has been thoroughly tested, but not reviewed by a human, including its encryption implementation. Do not rely on it for any important or sensitive data.</p>
 <p>Source code and release notes are on <a href="https://github.com/Ninka-Rex/Sloot">GitHub</a>. To build from source,
 install Rust and run:</p>

@@ -84,6 +84,60 @@ fn finish(r: Result<(), String>) {
     }
 }
 
+/// The command line as text. `--args-temp=<file>` (before any `--`) is replaced by the arguments stored in that file,
+/// which is then deleted: programs that start sloot (sloot-gui) use it when the command line would be too long
+/// (Windows takes 32767 characters; thousands of selected files are more). The file holds each argument followed by a
+/// 0 terminator: UTF-16 code units on Windows, bytes elsewhere. An argument that is not valid text is an error
+/// (before, it was a crash).
+fn arguments(raw: Vec<std::ffi::OsString>) -> Result<Vec<String>, String> {
+    let text = |o: std::ffi::OsString| o.into_string().map_err(|o| format!("an argument is not valid text: {}", o.to_string_lossy()));
+    let mut out = Vec::with_capacity(raw.len());
+    let mut options = true;
+    for o in raw {
+        let s = text(o)?;
+        if s == "--" {
+            options = false;
+        }
+        match s.strip_prefix("--args-temp=") {
+            Some(f) if options && !out.is_empty() => {
+                let bytes = std::fs::read(f).map_err(|e| format!("{f}: {e}"))?;
+                // deleted only once it reads as an argument file: a wrong name must not cost someone a file
+                let args = args_from_bytes(&bytes).ok_or_else(|| format!("{f}: not an argument file (it was left as it is)"))?;
+                let _ = std::fs::remove_file(f);
+                for a in args {
+                    let a = text(a)?;
+                    if a == "--" {
+                        options = false;
+                    }
+                    out.push(a);
+                }
+            }
+            _ => out.push(s),
+        }
+    }
+    Ok(out)
+}
+
+/// The arguments of an `--args-temp` file (see `arguments`); None when it is not one (no final terminator).
+fn args_from_bytes(bytes: &[u8]) -> Option<Vec<std::ffi::OsString>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        if bytes.len() % 2 != 0 {
+            return None;
+        }
+        let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let (last, body) = units.split_last()?;
+        (*last == 0).then(|| body.split(|&u| u == 0).map(std::ffi::OsString::from_wide).collect())
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let (last, body) = bytes.split_last()?;
+        (*last == 0).then(|| body.split(|&b| b == 0).map(|a| std::ffi::OsString::from_vec(a.to_vec())).collect())
+    }
+}
+
 fn usage_error() -> ! {
     eprintln!("{}\n\n{USAGE}", title());
     std::process::exit(2);
@@ -93,7 +147,13 @@ fn main() {
     cpu::no_eco_qos();
     cpu::apply();
     cpu::watch_control();
-    let mut a: Vec<String> = std::env::args().collect();
+    let mut a = match arguments(std::env::args_os().collect()) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("sloot: {e}");
+            std::process::exit(2);
+        }
+    };
     match a.get(1).map(|s| s.as_str()) {
         Some("--version" | "-V" | "version") => return println!("{}", title()),
         Some("--help" | "-h" | "help" | "/?") => {
@@ -136,4 +196,67 @@ if let Err(e) = knobs::set_named(&profile, &knobs::env()) {
         (Some("cryptbench"), 2 | 3) => archive::crypt::bench_cli(a.get(2).and_then(|s| s.parse().ok()).unwrap_or(16)),
         _ => usage_error(),
     })
+}
+
+#[cfg(test)]
+mod args_tests {
+    use std::ffi::OsString;
+
+    /// What sloot-gui writes (`args_file` in its cli.rs).
+    fn file_of(args: &[&str]) -> Vec<u8> {
+        let mut b = Vec::new();
+        for a in args {
+            #[cfg(windows)]
+            for u in a.encode_utf16().chain([0]) {
+                b.extend_from_slice(&u.to_le_bytes());
+            }
+            #[cfg(not(windows))]
+            {
+                b.extend_from_slice(a.as_bytes());
+                b.push(0);
+            }
+        }
+        b
+    }
+
+    /// `--args-temp` is replaced by the file's arguments (empty ones and names with spaces kept) and the file is
+    /// deleted; after `--` it is a file name like any other.
+    #[test]
+    fn args_from_a_file() {
+        let f = std::env::temp_dir().join(format!("sloot-args-test-{}", std::process::id()));
+        let inside = ["a", "-p", "fast", "--", "out file.sloot", "", "d\u{e9}j\u{e0} vu", "--args-temp=x"];
+        std::fs::write(&f, file_of(&inside)).unwrap();
+        let raw = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+        let got = super::arguments(raw(&["sloot", &format!("--args-temp={}", f.display())])).unwrap();
+        assert_eq!(got, ["sloot", "a", "-p", "fast", "--", "out file.sloot", "", "d\u{e9}j\u{e0} vu", "--args-temp=x"]);
+        assert!(!f.exists());
+        // after "--" it is not read
+        let plain = super::arguments(raw(&["sloot", "a", "--", "o.sloot", "--args-temp=nothing"])).unwrap();
+        assert_eq!(plain.last().unwrap(), "--args-temp=nothing");
+        // a missing file or a damaged one is an error, not a crash
+        assert!(super::arguments(raw(&["sloot", "--args-temp=no such file"])).is_err());
+        // a file that is not an argument file is an error, and it is kept (a wrong name must not delete a file)
+        for other in [&b"abc"[..], b"some notes\r\n"] {
+            std::fs::write(&f, other).unwrap();
+            assert!(super::arguments(raw(&["sloot", &format!("--args-temp={}", f.display())])).is_err());
+            assert_eq!(std::fs::read(&f).unwrap(), other);
+        }
+        let _ = std::fs::remove_file(&f);
+    }
+
+    /// An argument that is not valid text is an error.
+    #[test]
+    fn bad_text_is_an_error() {
+        #[cfg(windows)]
+        let bad = {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[0x61, 0xD800])
+        };
+        #[cfg(not(windows))]
+        let bad = {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(vec![0x61, 0xFF])
+        };
+        assert!(super::arguments(vec![OsString::from("sloot"), bad]).is_err());
+    }
 }

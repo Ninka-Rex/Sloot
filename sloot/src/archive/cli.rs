@@ -38,6 +38,8 @@ Options:
   --purge                         with rm: delete for good (rewrites the archive now; recodes shared blocks)
   --only=<path>                   with x: only this file or folder (as `sloot l` prints it; repeatable)
   --from=<folder>                 with x: write paths relative to this archive folder (--only entries inside it)
+  --args-temp=<file>              take the arguments in <file> in its place, then delete the file (for programs
+                                  that start sloot with more files than a command line holds)
 ";
 
 #[derive(Default)]
@@ -909,7 +911,6 @@ fn temp_for(path: &Path) -> Result<(std::fs::File, PathBuf), String> {
     Err("cannot find a free temporary file name".into())
 }
 
-/// Write `data` as the new content of `path`: a temp file next to it, flushed, then renamed over it.
 /// The archive this process changes, and its size and time when the lock was taken (None: there was no file).
 static CHANGING: std::sync::Mutex<Option<(PathBuf, Option<(u64, std::time::SystemTime)>)>> = std::sync::Mutex::new(None);
 
@@ -967,6 +968,7 @@ fn lock_path(path: &Path) -> Option<PathBuf> {
     Some(dir.join(format!("{h:016x}.lock")))
 }
 
+/// Write `data` as the new content of `path`: a temp file next to it, flushed, then renamed over it.
 fn replace_file(path: &Path, data: &[u8], verify: impl FnOnce(&[u8]) -> Result<(), String>) -> Result<(), String> {
     use std::io::{Read, Write};
     let (file, tmp) = temp_for(path)?;
@@ -1182,7 +1184,6 @@ fn shifted(d: i64) -> String {
     format!("{n} {} byte{}", if d > 0 { "extra" } else { "missing" }, if n == 1 { "" } else { "s" })
 }
 
-/// Run an archive command (`args[0]` is the command). None: not an archive command.
 /// Does this file hold a folder archive (or a self-extracting one)? Only the start of the file is read.
 fn is_folder_archive(path: &Path) -> bool {
     use std::io::Read;
@@ -1239,6 +1240,7 @@ fn settings_of(path: &str, profile: Option<&str>) -> Result<(), String> {
     crate::knobs::set(stored, knobs)
 }
 
+/// Run an archive command (`args[0]` is the command). None: not an archive command.
 pub fn run(args: &[String]) -> Option<Result<(), String>> {
     let cmd = args.first()?.as_str();
     // `info` on a single-file archive is main.rs's; a folder archive is read here
