@@ -219,16 +219,40 @@ pub(super) static FREED: std::sync::Condvar = std::sync::Condvar::new();
 /// taken again only when the last of them finishes (exp 180; external review: with a per-thread count, and then with
 /// a shared amount, a helper's nested work could wait for memory its parent held, or that a sibling had just taken
 /// back - a hang on machines with little memory).
+/// A main model coding on the reservation pins it (`with_model_mem`): lending then keeps it until the last model
+/// ends, since its memory is still in use. Before, a helper's nested work handed back the reservation a sibling's
+/// model was still filling, and the pool let new work into that memory: Ultra on a Minecraft world held 22.5 GB
+/// with 7.5 GB reserved (`memory=8000`). A pinned model never waits for memory, so whoever waits behind it is woken
+/// when it ends.
 pub(crate) struct LeaseCell {
     w: u64,
-    st: std::sync::Mutex<(bool, u32)>, // (reservation held, lenders)
+    st: std::sync::Mutex<(bool, u32, u32)>, // (reservation held, lenders, models pinning it)
 }
 
 impl LeaseCell {
     fn lend(&self) {
         let mut g = self.st.lock().unwrap();
         g.1 += 1;
+        if g.0 && g.2 == 0 {
+            g.0 = false;
+            pool_give(self.w);
+        }
+    }
+
+    /// A model starts on this reservation: false if it is lent out (the model then needs its own).
+    fn pin(&self) -> bool {
+        let mut g = self.st.lock().unwrap();
         if g.0 {
+            g.2 += 1;
+        }
+        g.0
+    }
+
+    /// The model ended: a reservation lent meanwhile goes back to the pool now.
+    fn unpin(&self) {
+        let mut g = self.st.lock().unwrap();
+        g.2 -= 1;
+        if g.2 == 0 && g.1 > 0 && g.0 {
             g.0 = false;
             pool_give(self.w);
         }
@@ -321,7 +345,7 @@ pub(crate) fn par_map_mem<T: Send>(weights: &[u64], budget: u64, f: impl Fn(usiz
     let out = par_map(weights.len(), crate::knobs::threads(), |k| {
         let w = weights[k].min(budget);
         pool_take(w, budget);
-        let mine = std::sync::Arc::new(LeaseCell { w, st: std::sync::Mutex::new((true, 0)) });
+        let mine = std::sync::Arc::new(LeaseCell { w, st: std::sync::Mutex::new((true, 0, 0)) });
         set_lease(Some(mine.clone()));
         let v = f(k);
         set_lease(None);
@@ -359,12 +383,20 @@ pub(crate) fn with_extra<T>(extra: u64, f: impl FnOnce() -> T) -> T {
 /// ~900 MB). Tops up only what is missing, so blocks coded as they are reserve as before; it never changes what is
 /// written. Not called inside `with_extra` (its callers never are), so a task never waits holding a reservation.
 pub(crate) fn with_model_mem<T>(len: u64, more: u64, f: impl FnOnce() -> T) -> T {
-    let have = lease().map_or(0, |l| l.w);
-    let extra = block_mem(len).min(mem_budget()).saturating_sub(have) + more;
-    if extra == 0 {
-        return f();
+    let need = block_mem(len).min(mem_budget());
+    let outer = lease();
+    let have = outer.as_ref().map_or(0, |l| l.w);
+    if more == 0 && have >= need {
+        if let Some(l) = &outer {
+            if l.pin() {
+                let v = f();
+                l.unpin();
+                return v;
+            }
+        }
     }
-    with_extra(extra, f)
+    // short, lent out (`with_extra` then takes the whole need afresh) or a gang: wait for the rest
+    with_extra(need.saturating_sub(have) + more, f)
 }
 
 /// Half of the machine's memory (8 GB if unknown): a fixed per-machine bound, for choices that change the output

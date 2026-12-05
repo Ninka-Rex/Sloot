@@ -79,3 +79,8 @@ On Linux the app also needs the X11, Wayland and OpenGL development packages (se
 ## License
 
 sloot is licensed under the [Mozilla Public License 2.0](LICENSE).
+
+## Credits
+
+The snake emoji (the program, archive and tray icons, and the project page) is from
+[Fluent Emoji](https://github.com/microsoft/fluentui-emoji) by Microsoft, used under the MIT License.
