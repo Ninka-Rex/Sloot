@@ -39,7 +39,7 @@ use crate::cm::state::{next, priority};
 
 /// Format revision. The model's defaults (contexts, rates, extras) are part of the format: any change to them
 /// bumps this, and streams of other revisions are refused.
-pub const FAST_REV: u8 = 11;
+pub const FAST_REV: u8 = 12;
 
 /// The features of `knobs::Light`.
 #[derive(Clone, Copy)]
@@ -82,7 +82,7 @@ const X86X: usize = 2;
 /// Font contexts (kind 0xF0, rev 5).
 const TTFN: usize = 6;
 /// Code-structure contexts (ext bit 256).
-const CDXN: usize = 4;
+const CDXN: usize = 12;
 /// Line / token-prefix contexts (text kinds 0x43 / 0x4E / 0x57).
 const TXN: usize = 3;
 /// The match model's key length.
@@ -116,9 +116,12 @@ const WD_DROP: u32 = 1 | 1 << 3 | 1 << 8 | 1 << 10 | 1 << 13 | 1 << 14 | 1 << 17
 const X86_DROP: u32 = 1 << 2 | 1 << 3 | 1 << 4 | 1 << 5 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 13 | 1 << 14 | 1 << 17 | 1 << 18 | 1 << 20 | 1 << 21 | 1 << 22 | 1 << 23;
 /// Same for untyped data (exp 176 ablation on DLL data + SQLite, order 0 present): orders 2, 5, 6, markup x2,
 /// sparse 1+3, code layout x2.
-const GEN_DROP: u32 = 1 | 1 << 3 | 1 << 5 | 1 << 16 | 1 << 17 | 1 << 18 | 1 << 20 | 1 << 21;
-const CT_DROP: u32 = 1 | 1 << 3 | 1 << 5 | 1 << 6 | 1 << 9 | 1 << 18 | 1 << 19;
-const MAXC: usize = 42; // most contexts of any kind: x86 (6) + level 2 (11) + extras (13 + 2 + 6) = 38
+/// (none now, exp 245: tiny total 6,932,736 -> 6,927,988 bytes; executables +0.6 %, nothing worse, same time)
+const GEN_DROP: u32 = 0;
+/// Same for text and code kinds: none now (exp 245: with the code tracker's contexts the ones dropped before pay,
+/// tiny total 2.689 -> 2.695, documents +0.8 %, source +0.5 %, text +0.4 %).
+const CT_DROP: u32 = 0;
+const MAXC: usize = 50; // most contexts of any kind: x86 (6) + level 2 (11) + extras (16 + 2 + 6) = 41, with room
 
 #[inline(always)]
 fn hash(a: u64, b: u64) -> u64 {
@@ -282,6 +285,11 @@ v3fn!(fn enc_loop(m: &mut Model, e: &mut Encoder, d: &[u8]) => enc_k);
 
 #[inline(always)]
 fn dec_k<const V: bool>(m: &mut Model, d: &mut Decoder, out: &mut Vec<u8>, n: usize) {
+    if d.overrun() {
+        // (damaged: the length stays right for the callers that count it, the checksum fails later)
+        out.resize(out.len() + n, 0);
+        return;
+    }
     for _ in 0..n {
         for _ in 0..8 {
             let y = d.decode(m.p_k::<V>());

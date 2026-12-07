@@ -75,7 +75,7 @@ The first input folder needs a `tiny.txt` at its top and at least 1 MB of data.
 
 ## Archive format
 
-- Every archive starts with `SLR` and the format number, `BUILD_REV` in `sloot/src/header.rs` (now 90), the profile
+- Every archive starts with `SLR` and the format number, `BUILD_REV` in `sloot/src/header.rs` (now 93), the profile
   number and the knobs it was made with. The decoder uses those.
 - Bump `BUILD_REV` whenever decoding changes, and say so. `OLDEST_REV` is the oldest format still read.
 - Also bump the engine's own number when its predictions change: `MODEL_REV` (`model/mod.rs`), `FAST_REV`

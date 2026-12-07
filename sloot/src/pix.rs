@@ -182,6 +182,21 @@ fn match_key(buf: &[u8], i: usize, span: usize) -> (u64, u64) {
     }
 }
 
+struct Scratch {
+    t: Vec<Node>,
+    gen: Vec<u32>,
+    epoch: u32,
+    res: Vec<u8>,
+    table: Vec<u32>,
+    hit: Vec<Node>,
+}
+
+thread_local! {
+    static PIX_SCRATCH: std::cell::RefCell<Scratch> = const {
+        std::cell::RefCell::new(Scratch { t: Vec::new(), gen: Vec::new(), epoch: 1, res: Vec::new(), table: Vec::new(), hit: Vec::new() })
+    };
+}
+
 /// Contexts of an image byte: the channel x the local gradient (10 levels) x the first channel's error in this pixel
 /// (4 levels) x the errors west and north (10 levels; exp 224: -0.7 % on dev images).
 /// Mode bit 1, a match model (exp 223): at each pixel the last place the previous few pixels were seen predicts this
@@ -189,110 +204,149 @@ fn match_key(buf: &[u8], i: usize, span: usize) -> (u64, u64) {
 /// bit (contexts: channel, bytes right in a row, nearby errors, size of the correction) says whether it is right;
 /// otherwise, or when it is wrong, the byte is coded as usual. Exp 223: -3.1 % on the dev PNG and BMP files.
 fn image<I: Io>(io: &mut I, st: usize, bpp: usize, mode: u8, buf: &mut [u8]) {
-    let mut t = vec![NEW; 4 * 10 * 4 * 16 * 256];
-    let mut res = vec![0u8; buf.len()];
-    let mut e0 = 0i32; // first channel's error in the current pixel
-    let mut e1 = 0i32; // second channel's (before the first's was added to its prediction)
     let wide = mode & 4 != 0;
     let matching = mode & 2 != 0;
-    let mut table = if matching { vec![0u32; 1 << MATCH_BITS] } else { Vec::new() };
-    let mut hit = vec![NEW; 4 * 16 * 16];
-    let mut mp = 0usize; // predicted pixel's start (0: none)
-    let mut ml = 0usize; // bytes predicted right in a row
-    let span = MATCH_PIXELS * bpp;
-    // (position in the row and channel kept as counters: a division per byte cost more than the rest of the loop)
-    let (mut x, mut c) = (usize::MAX, 0usize);
-    for i in 0..buf.len() {
-        x = x.wrapping_add(1);
-        c += 1;
-        if x == st {
-            x = 0;
+    let blocks_t = bpp * 10 * 4 * 16;
+    let need_t = blocks_t * 256;
+    let need_hit = if matching { 4 * 16 * 16 } else { 0 };
+    let need_table = if matching { 1 << MATCH_BITS } else { 0 };
+    PIX_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.t.resize(need_t, NEW);
+        if sc.gen.len() < blocks_t {
+            sc.gen.resize(blocks_t, 0);
         }
-        if x == 0 || c == bpp {
-            c = 0;
+        sc.epoch = sc.epoch.wrapping_add(1);
+        if sc.epoch == 0 {
+            sc.gen.fill(0);
+            sc.epoch = 1;
         }
-        if matching && c == 0 && x + bpp <= st {
-            if ml == 0 {
-                mp = 0;
+        let epoch = sc.epoch;
+        sc.res.resize(buf.len(), 0);
+        if matching {
+            sc.table.resize(need_table, 0);
+            sc.table[..need_table].fill(0);
+            sc.hit.resize(need_hit, NEW);
+            sc.hit[..need_hit].fill(NEW);
+        }
+        let Scratch { t, gen, res, table, hit, .. } = &mut *sc;
+        let t = &mut t[..need_t];
+        let gen = &mut gen[..blocks_t];
+        let res = &mut res[..buf.len()];
+        let table = &mut table[..need_table];
+        let hit = &mut hit[..need_hit];
+        let mut e0 = 0i32; // first channel's error in the current pixel
+        let mut e1 = 0i32; // second channel's (before the first's was added to its prediction)
+        let mut mp = 0usize; // predicted pixel's start (0: none)
+        let mut ml = 0usize; // bytes predicted right in a row
+        let span = MATCH_PIXELS * bpp;
+        // (position in the row and channel kept as counters: a division per byte cost more than the rest of the loop)
+        let (mut x, mut c) = (usize::MAX, 0usize);
+        for i in 0..buf.len() {
+            x = x.wrapping_add(1);
+            c += 1;
+            if x == st {
+                x = 0;
             }
-            if i >= 16 {
-                let k = match_key(buf, i, span);
-                let h = ((k.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k.1.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)) >> (64 - MATCH_BITS)) as usize;
-                let cand = table[h] as usize;
-                // only a real repeat of the previous pixels (not a hash collision)
-                if mp == 0 && cand >= 16 && match_key(buf, cand, span) == k {
-                    mp = cand;
+            if x == 0 || c == bpp {
+                c = 0;
+            }
+            if matching && c == 0 && x + bpp <= st {
+                if ml == 0 {
+                    mp = 0;
                 }
-                table[h] = i as u32;
+                if i >= 16 {
+                    let k = match_key(buf, i, span);
+                    let h = ((k.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k.1.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)) >> (64 - MATCH_BITS)) as usize;
+                    let cand = table[h] as usize;
+                    // only a real repeat of the previous pixels (not a hash collision)
+                    if mp == 0 && cand >= 16 && match_key(buf, cand, span) == k {
+                        mp = cand;
+                    }
+                    table[h] = i as u32;
+                }
             }
-        }
-        let has_w = x >= bpp;
-        let has_n = i >= st;
-        let w = if has_w { buf[i - bpp] as i32 } else if has_n { buf[i - st] as i32 } else { 0 };
-        let n = if has_n { buf[i - st] as i32 } else { w };
-        let nw = if has_n && has_w { buf[i - st - bpp] as i32 } else { n };
-        let ne = if has_n && x + bpp < st { buf[i - st + bpp] as i32 } else { n };
-        let mut pred = if nw >= w.max(n) {
-            w.min(n)
-        } else if nw <= w.min(n) {
-            w.max(n)
-        } else {
-            w + n - nw
-        };
-        let grad = (w - nw).unsigned_abs() + (n - nw).unsigned_abs() + (n - ne).unsigned_abs();
-        let q = lg(grad).min(9);
-        let qe = if c == 0 { 0 } else { lg(e0.unsigned_abs()).min(3) };
-        if mode & 1 != 0 && c > 0 && c < 3 {
-            // (exp 239: dev photos 59.6 -> 58.6 %; green's error alone 59.4, three parts green 58.9)
-            let e = if wide && c == 2 { (e0 + e1) / 2 } else { e0 };
-            pred = (pred + e).clamp(0, 255);
-        }
-        // the size of the errors next to it (west and north, same channel)
-        let rw = if has_w { res[i - bpp] as u32 } else { 0 };
-        let rn = if has_n { res[i - st] as u32 } else { 0 };
-        let rne = if wide && has_n && x + bpp < st { res[i - st + bpp] as u32 } else { 0 };
-        let qx = lg(rw + rn + rne).min(15);
-        let ctx = (((c * 10 + q) * 4 + qe) * 16 + qx) * 256;
-        let z = zig(buf[i].wrapping_sub(pred as u8));
-        // (mp + c < i: mp is an earlier pixel's start)
-        let zm = if mp != 0 { zig(buf[mp + c].wrapping_sub(pred as u8)) } else { 0 };
-        let z = if mp != 0 && zm == 0 {
-            // where the match says what the predictor says, it adds nothing (exp 223: a flag there cost 2 % on photos)
-            let z = code_byte(io, &mut t[ctx..ctx + 256], z);
-            ml = if z == zm { ml + 1 } else { 0 };
-            z
-        } else if mp != 0 {
-            let nd = &mut hit[((c * 16 + ml.min(15)) * 4 + qx.min(3)) * 4 + lg(zm as u32).min(4) - 1];
-            let p = (nd.p as u32).clamp(32, 65504);
-            let yes = io.bit(u32::from(z == zm), p);
-            let target = if yes == 1 { 65535 } else { 0 };
-            nd.p = (nd.p as i32 + (((target - nd.p as i32) * RATE[nd.n as usize]) >> 16)) as u16;
-            if (nd.n as usize) < LIMIT {
-                nd.n += 1;
-            }
-            if yes == 1 {
-                ml += 1;
-                zm
+            let has_w = x >= bpp;
+            let has_n = i >= st;
+            let w = if has_w { buf[i - bpp] as i32 } else if has_n { buf[i - st] as i32 } else { 0 };
+            let n = if has_n { buf[i - st] as i32 } else { w };
+            let nw = if has_n && has_w { buf[i - st - bpp] as i32 } else { n };
+            let ne = if has_n && x + bpp < st { buf[i - st + bpp] as i32 } else { n };
+            let mut pred = if nw >= w.max(n) {
+                w.min(n)
+            } else if nw <= w.min(n) {
+                w.max(n)
             } else {
-                ml = 0;
-                code_byte(io, &mut t[ctx..ctx + 256], z)
+                w + n - nw
+            };
+            let grad = (w - nw).unsigned_abs() + (n - nw).unsigned_abs() + (n - ne).unsigned_abs();
+            let q = lg(grad).min(9);
+            let qe = if c == 0 { 0 } else { lg(e0.unsigned_abs()).min(3) };
+            if mode & 1 != 0 && c > 0 && c < 3 {
+                // (exp 239: dev photos 59.6 -> 58.6 %; green's error alone 59.4, three parts green 58.9)
+                let e = if wide && c == 2 { (e0 + e1) / 2 } else { e0 };
+                pred = (pred + e).clamp(0, 255);
             }
-        } else {
-            code_byte(io, &mut t[ctx..ctx + 256], z)
-        };
-        let v = (pred as u8).wrapping_add(unzig(z));
-        buf[i] = v;
-        res[i] = z;
-        if c == 0 {
-            e0 = v as i32 - pred;
-        } else if c == 1 {
-            e1 = v as i32 - pred + e0;
+            // the size of the errors next to it (west and north, same channel)
+            let rw = if has_w { res[i - bpp] as u32 } else { 0 };
+            let rn = if has_n { res[i - st] as u32 } else { 0 };
+            let rne = if wide && has_n && x + bpp < st { res[i - st + bpp] as u32 } else { 0 };
+            let qx = lg(rw + rn + rne).min(15);
+            let blk = (((c * 10 + q) * 4 + qe) * 16 + qx) as usize;
+            let ctx = blk * 256;
+            let init_ctx = |t: &mut [Node], gen: &mut [u32]| {
+                if gen[blk] != epoch {
+                    gen[blk] = epoch;
+                    t[ctx..ctx + 256].fill(NEW);
+                }
+            };
+            let z = zig(buf[i].wrapping_sub(pred as u8));
+            // (mp + c < i: mp is an earlier pixel's start)
+            let zm = if mp != 0 { zig(buf[mp + c].wrapping_sub(pred as u8)) } else { 0 };
+            let z = if mp != 0 && zm == 0 {
+                // where the match says what the predictor says, it adds nothing (exp 223: a flag there cost 2 % on photos)
+                init_ctx(t, gen);
+                let z = code_byte(io, &mut t[ctx..ctx + 256], z);
+                ml = if z == zm { ml + 1 } else { 0 };
+                z
+            } else if mp != 0 {
+                let nd = &mut hit[((c * 16 + ml.min(15)) * 4 + qx.min(3)) * 4 + lg(zm as u32).min(4) - 1];
+                let p = (nd.p as u32).clamp(32, 65504);
+                let yes = io.bit(u32::from(z == zm), p);
+                let target = if yes == 1 { 65535 } else { 0 };
+                nd.p = (nd.p as i32 + (((target - nd.p as i32) * RATE[nd.n as usize]) >> 16)) as u16;
+                if (nd.n as usize) < LIMIT {
+                    nd.n += 1;
+                }
+                if yes == 1 {
+                    ml += 1;
+                    zm
+                } else {
+                    ml = 0;
+                    init_ctx(t, gen);
+                    code_byte(io, &mut t[ctx..ctx + 256], z)
+                }
+            } else {
+                init_ctx(t, gen);
+                code_byte(io, &mut t[ctx..ctx + 256], z)
+            };
+            let v = (pred as u8).wrapping_add(unzig(z));
+            buf[i] = v;
+            res[i] = z;
+            if c == 0 {
+                e0 = v as i32 - pred;
+            } else if c == 1 {
+                e1 = v as i32 - pred + e0;
+            }
+            if mp != 0 && c + 1 == bpp {
+                // next pixel: follow the match while it holds (a miss ends it at the next pixel's start)
+                mp = if ml > 0 { mp + bpp } else { 0 };
+            }
         }
-        if mp != 0 && c + 1 == bpp {
-            // next pixel: follow the match while it holds (a miss ends it at the next pixel's start)
-            mp = if ml > 0 { mp + bpp } else { 0 };
+        if sc.res.capacity() > (2 << 20) {
+            sc.res = Vec::new();
         }
-    }
+    });
 }
 
 /// Contexts of an audio residual byte (zigzag, most significant first): channel x byte position x the channel's

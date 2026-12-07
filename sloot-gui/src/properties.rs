@@ -132,6 +132,7 @@ pub fn show(ctx: &egui::Context, open: &mut bool, st: &mut State, info: Option<I
         .with_position(st.pos.unwrap())
         .with_icon(style::icon());
     ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("sloot-properties"), vb, |ui, _class| {
+        crate::style::fit_tooltips(ui.ctx());
         if ui.ctx().input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
             *open = false;
         }

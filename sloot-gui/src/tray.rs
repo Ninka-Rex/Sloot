@@ -50,7 +50,7 @@ fn hwnd(v: isize) -> HWND {
     HWND(v as *mut core::ffi::c_void)
 }
 
-/// Hook the main window (`main`: its handle, from the frame it became active). Called once.
+/// Hook the main window (`main`: its handle). Called every frame; does nothing once hooked.
 pub fn attach(main: isize) {
     if main == 0 || MAIN.load(Ordering::Relaxed) != 0 {
         return;
@@ -75,16 +75,6 @@ pub fn attach(main: isize) {
     }
 }
 
-/// The handle of this thread's active window (0 if none yet).
-pub fn active_window() -> isize {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetActiveWindow() -> isize;
-    }
-    // SAFETY: no arguments, returns a handle or 0
-    unsafe { GetActiveWindow() }
-}
-
 unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
     if msg == WM_SYSCOMMAND && (wp.0 as u32 & 0xFFF0) == SC_MINIMIZE && ENABLED.load(Ordering::Relaxed) {
         if to_tray() {
@@ -105,11 +95,6 @@ pub fn windows() -> Vec<isize> {
     list
 }
 
-/// The main window's handle (0 before `attach`).
-pub fn main_window() -> isize {
-    MAIN.load(Ordering::Relaxed)
-}
-
 unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> BOOL {
     // SAFETY: `lp` is the address of the Vec in `to_tray`, alive for the enumeration
     unsafe {
@@ -122,11 +107,6 @@ unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> BOOL {
 
 /// Hide the app's windows behind a tray icon (false: no notification area, nothing was hidden).
 pub fn hide() -> bool {
-    if MAIN.load(Ordering::Relaxed) == 0 {
-        // the first frame's attach can miss (app not in the foreground at start, or the command-line job window):
-        // the window whose button was just clicked is the active one now
-        attach(active_window());
-    }
     MAIN.load(Ordering::Relaxed) != 0 && to_tray()
 }
 

@@ -18,6 +18,14 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 
 const TH: usize = 32 << 20;
 const MAXALIGN: usize = 1 << 16;
+/// Windows only (exp 243): blocks from here up to `TH` come from VirtualAlloc on ordinary pages. The default heap
+/// keeps every block of about 0.5 MB and more on one list under one lock, and with thousands of them alive (the
+/// unwrapped contents of a disk image, 8 GB in 60,000 pieces) each allocation and release slowed to a crawl: the same
+/// work took 5 times as long with 2 GB held, and a 3 GB image ran on 3 of 20 cores.
+#[cfg(windows)]
+const MID: usize = 64 << 10;
+#[cfg(not(windows))]
+const MID: usize = usize::MAX;
 
 /// Big blocks from the operating system (64 KB aligned or better), the rest from `A`.
 pub struct Big<A>(pub A);
@@ -32,6 +40,12 @@ static B_LARGE: AtomicU64 = AtomicU64::new(0);
 #[inline(always)]
 fn big(l: &Layout) -> bool {
     l.size() >= TH && l.align() <= MAXALIGN
+}
+
+/// Between `MID` and `TH`: ordinary pages straight from the system (Windows).
+#[inline(always)]
+fn mid(l: &Layout) -> bool {
+    l.size() >= MID && l.size() < TH && l.align() <= MAXALIGN
 }
 
 /// The Linux THP mode from the text of `/sys/kernel/mm/transparent_hugepage/enabled` ("always [madvise] never"):
@@ -153,6 +167,12 @@ mod os {
             }
         }
         N_SMALL.fetch_add(1, Relaxed);
+        // SAFETY: a fresh reservation
+        unsafe { VirtualAlloc(std::ptr::null_mut(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) }
+    }
+
+    /// Ordinary pages, no large pages (a block of 0.5 to 32 MB would waste most of a 2 MB page).
+    pub unsafe fn valloc_mid(size: usize) -> *mut u8 {
         // SAFETY: a fresh reservation
         unsafe { VirtualAlloc(std::ptr::null_mut(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) }
     }
@@ -298,16 +318,37 @@ mod os {
     }
 }
 
+#[cfg(windows)]
+unsafe fn valloc_mid(size: usize) -> *mut u8 {
+    unsafe { os::valloc_mid(size) }
+}
+#[cfg(not(windows))]
+unsafe fn valloc_mid(_size: usize) -> *mut u8 {
+    unreachable!("no middle tier off Windows")
+}
+
 unsafe impl<A: GlobalAlloc> GlobalAlloc for Big<A> {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if big(&l) { unsafe { os::valloc(l.size()) } } else { unsafe { self.0.alloc(l) } }
+        if big(&l) {
+            unsafe { os::valloc(l.size()) }
+        } else if mid(&l) {
+            unsafe { valloc_mid(l.size()) }
+        } else {
+            unsafe { self.0.alloc(l) }
+        }
     }
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         // the memory comes zeroed from the system
-        if big(&l) { unsafe { os::valloc(l.size()) } } else { unsafe { self.0.alloc_zeroed(l) } }
+        if big(&l) {
+            unsafe { os::valloc(l.size()) }
+        } else if mid(&l) {
+            unsafe { valloc_mid(l.size()) }
+        } else {
+            unsafe { self.0.alloc_zeroed(l) }
+        }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        if big(&l) {
+        if big(&l) || mid(&l) {
             unsafe { os::vfree(p, l.size()) };
         } else {
             unsafe { self.0.dealloc(p, l) }
@@ -315,7 +356,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Big<A> {
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
         let nl = unsafe { Layout::from_size_align_unchecked(new, l.align()) };
-        if !big(&l) && !big(&nl) {
+        if !big(&l) && !big(&nl) && !mid(&l) && !mid(&nl) {
             return unsafe { self.0.realloc(p, l, new) };
         }
         let q = unsafe { self.alloc(nl) };

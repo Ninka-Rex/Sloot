@@ -4,6 +4,12 @@ use super::*;
 
 /// Run `f(i)` for i in 0..n on `jobs` threads; results in order.
 pub(crate) fn par_map<T: Send>(n: usize, jobs: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 || jobs <= 1 {
+        return (0..n).map(f).collect();
+    }
     let next = AtomicUsize::new(0);
     let mut out: Vec<Option<T>> = (0..n).map(|_| None).collect();
     let slots = std::sync::Mutex::new(&mut out);

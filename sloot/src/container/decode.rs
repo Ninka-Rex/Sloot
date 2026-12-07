@@ -2,6 +2,44 @@
 
 use super::*;
 
+/// How deep streams may hold streams: the encoder goes to about 8, so 32 is room enough. A damaged or crafted archive
+/// that nests further would overflow the stack of the decoder.
+const MAX_NEST: u32 = 32;
+
+thread_local! {
+    static NEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// One level of nesting, given back when it goes out of scope.
+struct Nest(u32);
+
+impl Nest {
+    fn enter() -> Result<Nest, String> {
+        let d = NEST.with(|n| n.get());
+        if d >= MAX_NEST {
+            return Err("streams nested too deeply: the archive is damaged".into());
+        }
+        NEST.with(|n| n.set(d + 1));
+        Ok(Nest(d))
+    }
+}
+
+impl Drop for Nest {
+    fn drop(&mut self) {
+        NEST.with(|n| n.set(self.0));
+    }
+}
+
+/// Run `f` (in another thread) at the nesting depth `depth` of the thread that started it.
+fn at_depth<T>(depth: u32, f: impl FnOnce() -> T) -> T {
+    let _back = Nest(NEST.with(|n| n.replace(depth)));
+    f()
+}
+
+fn depth() -> u32 {
+    NEST.with(|n| n.get())
+}
+
 pub(super) fn decode_defl(s: &Stream) -> Result<Vec<u8>, String> {
     if s.params.first() != Some(&DEFL_REV) {
         return Err(format!("deflate layer revision {:?} not supported", s.params.first()));
@@ -29,11 +67,12 @@ pub(super) fn decode_defl(s: &Stream) -> Result<Vec<u8>, String> {
         ist.push(de_stream(r)?);
     }
     // the decoders produce these streams instead of the stream's own bytes (see `progress::resized`)
-    crate::progress::resized(s.raw_len, a.raw_len + b.raw_len + c.raw_len + ist.iter().map(|s| s.raw_len).sum::<u64>());
+    crate::progress::resized(s.raw_len, a.raw_len.saturating_add(b.raw_len).saturating_add(c.raw_len).saturating_add(ist.iter().fold(0u64, |t, s| t.saturating_add(s.raw_len))));
+    let d = depth();
     let (main, plains, recons, imgs) = std::thread::scope(|sc| {
-        let ha = crate::knobs::paced(sc.spawn(crate::progress::carry(|| decode_stream(&a))));
-        let hc = crate::knobs::paced(sc.spawn(crate::progress::carry(|| decode_stream(&c))));
-        let hi: Vec<_> = ist.iter().map(|s| crate::knobs::paced(sc.spawn(crate::progress::carry(move || decode_stream(s))))).collect();
+        let ha = crate::knobs::paced(sc.spawn(crate::progress::carry(|| at_depth(d, || decode_stream(&a)))));
+        let hc = crate::knobs::paced(sc.spawn(crate::progress::carry(|| at_depth(d, || decode_stream(&c)))));
+        let hi: Vec<_> = ist.iter().map(|s| crate::knobs::paced(sc.spawn(crate::progress::carry(move || at_depth(d, || decode_stream(s)))))).collect();
         let b = decode_stream(&b);
         (ha.join().unwrap(), b, hc.join().unwrap(), hi.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>())
     });
@@ -94,6 +133,7 @@ fn fast_name(params: &[u8]) -> String {
 
 /// Leaf streams of a stream tree: (role, method name, raw bytes, payload bytes). For analysis (`sloot info`).
 pub fn leaves(s: &Stream, role: &str, out: &mut Vec<(String, String, u64, usize)>) -> Result<(), String> {
+    let _nest = Nest::enter()?;
     match s.method {
         M_DEFL => {
             let mut outer = Rd { b: &s.payload, p: 0 };
@@ -133,7 +173,11 @@ pub fn leaves(s: &Stream, role: &str, out: &mut Vec<(String, String, u64, usize)
         }
         M_SPLIT => {
             let mut r = Rd::new(&s.payload);
-            for _ in 0..r.var()? {
+            let n = r.var()?;
+            if n > s.payload.len() as u64 {
+                return Err("bad piece count".into());
+            }
+            for _ in 0..n {
                 leaves(&de_stream(&mut r)?, role, out)?;
             }
         }
@@ -166,6 +210,13 @@ pub fn leaves(s: &Stream, role: &str, out: &mut Vec<(String, String, u64, usize)
 }
 
 pub fn decode_stream(s: &Stream) -> Result<Vec<u8>, String> {
+    let _nest = Nest::enter()?;
+    // An arithmetic coder with 12 to 16 bit probabilities gives at most about 45,000 bytes for each byte it writes. A
+    // header that claims 4 million times its data is damaged or crafted, and without this the decoder would run on
+    // past the end of the data (a coder reads zeros there) until the memory ran out.
+    if matches!(s.method, M_CM | M_GANG | M_FAST) && s.raw_len > (s.payload.len() as u64 + 64) << 22 {
+        return Err("damaged stream: its size does not fit its data".into());
+    }
     let out = match s.method {
         M_STORED => {
             crate::progress::credit(s.raw_len);
@@ -221,12 +272,13 @@ pub fn decode_stream(s: &Stream) -> Result<Vec<u8>, String> {
                 return Err("bad piece count".into());
             }
             let parts = (0..n).map(|_| de_stream(&mut r)).collect::<Result<Vec<_>, _>>()?;
-            if parts.iter().map(|p| p.raw_len).sum::<u64>() != s.raw_len {
+            if parts.iter().try_fold(0u64, |a, p| a.checked_add(p.raw_len)) != Some(s.raw_len) {
                 return Err("piece sizes do not add up".into());
             }
             // pieces of the main model need its memory each: as many at once as fit
             let weights: Vec<u64> = parts.iter().map(|p| if matches!(p.method, M_CM | M_DEFL | M_ROWS) { crate::archive::block_mem(p.raw_len) } else { 0 }).collect();
-            let done = crate::archive::par_map_mem(&weights, crate::archive::mem_budget(), |k| decode_stream(&parts[k]));
+            let d = depth();
+            let done = crate::archive::par_map_mem(&weights, crate::archive::mem_budget(), |k| at_depth(d, || decode_stream(&parts[k])));
             let mut out = Vec::with_capacity(crate::container::cap(s.raw_len));
             for d in done {
                 out.extend_from_slice(&d?);
@@ -281,4 +333,59 @@ pub(super) fn cm_params(params: &[u8]) -> Result<Params, String> {
         pyc: marker == 0xBA,
         lite: false,
     })
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+    use crate::container::{put_var, ser_stream};
+
+    /// `depth` derive streams one inside the other, the innermost stored.
+    fn nested(depth: usize) -> Stream {
+        let mut s = Stream { method: M_STORED, params: vec![], raw_len: 0, crc: 0, payload: vec![] };
+        for _ in 0..depth {
+            let mut payload = Vec::new();
+            put_var(&mut payload, 0); // no recon bytes
+            ser_stream(&mut payload, &s);
+            s = Stream { method: M_DERIVE, params: vec![], raw_len: 0, crc: 0, payload };
+        }
+        s
+    }
+
+    #[test]
+    fn streams_nested_too_deeply_are_an_error_not_a_stack_overflow() {
+        // 10,000 levels, as a crafted archive of 100 KB would hold
+        let s = nested(10_000);
+        let e = decode_stream(&s).unwrap_err();
+        assert!(e.contains("nested too deeply"), "{e}");
+        let mut v = Vec::new();
+        assert!(leaves(&s, "", &mut v).unwrap_err().contains("nested too deeply"));
+        // and the count is back to zero afterwards, so a normal stream still goes through
+        assert_eq!(NEST.with(|n| n.get()), 0);
+        let ok = Stream { method: M_STORED, params: vec![], raw_len: 3, crc: crc32(b"abc"), payload: b"abc".to_vec() };
+        assert_eq!(decode_stream(&ok).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn a_size_that_does_not_fit_the_data_is_refused() {
+        for m in [M_CM, M_GANG, M_FAST] {
+            let s = Stream { method: m, params: vec![], raw_len: 1 << 40, crc: 0, payload: vec![0; 8] };
+            let e = decode_stream(&s).unwrap_err();
+            assert!(e.contains("does not fit"), "{m}: {e}");
+        }
+        // M_LZ gets as far as its allocation: a size the memory cannot hold is an error too
+        let s = Stream { method: M_LZFAR, params: vec![], raw_len: u64::MAX / 2, crc: 0, payload: vec![] };
+        assert!(decode_stream(&s).is_err());
+    }
+
+    #[test]
+    fn split_sizes_that_wrap_are_refused() {
+        let part = |n: u64| Stream { method: M_STORED, params: vec![], raw_len: n, crc: 0, payload: vec![] };
+        let mut payload = Vec::new();
+        put_var(&mut payload, 2);
+        ser_stream(&mut payload, &part(u64::MAX));
+        ser_stream(&mut payload, &part(2));
+        let s = Stream { method: M_SPLIT, params: vec![], raw_len: 1, crc: 0, payload };
+        assert!(decode_stream(&s).is_err());
+    }
 }

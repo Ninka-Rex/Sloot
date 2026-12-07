@@ -141,7 +141,16 @@ fn looks(d: &[u8]) -> bool {
     if d.len() < 4096 || d[..512.min(d.len())].iter().any(|&c| c < 9 || (c > 13 && c < 32) || c > 126) {
         return false;
     }
-    let clips = d.windows(7).filter(|w| w == b" re W n").count();
+    let mut clips = 0usize;
+    let mut i = 6;
+    while i < d.len() {
+        if d[i] == b'n' && &d[i - 6..=i] == b" re W n" {
+            clips += 1;
+            i += 7;
+        } else {
+            i += 1;
+        }
+    }
     clips >= 16 && clips * 400 > d.len() / 10
 }
 

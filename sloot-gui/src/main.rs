@@ -27,6 +27,7 @@ mod properties;
 mod settings;
 mod style;
 mod sysicon;
+mod update;
 #[cfg(windows)]
 mod tray;
 #[cfg(target_os = "linux")]

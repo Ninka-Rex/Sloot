@@ -47,25 +47,40 @@ impl<'a> BitRd<'a> {
     }
     #[inline(always)]
     fn bits(&mut self, n: u32) -> Result<u32, ()> {
+        if n == 0 {
+            return Ok(0);
+        }
+        let i = self.pos >> 3;
+        let off = (self.pos & 7) as u32;
+        if i + 4 <= self.s.len() && off + n <= 32 {
+            let w = u32::from_le_bytes([self.s[i], self.s[i + 1], self.s[i + 2], self.s[i + 3]]);
+            self.pos += n as usize;
+            return Ok((w >> off) & ((1u32 << n) - 1));
+        }
         let mut v = 0;
-        for i in 0..n {
-            v |= self.bit()? << i;
+        for k in 0..n {
+            v |= self.bit()? << k;
         }
         Ok(v)
     }
 }
 
+const MAXSYM: usize = 288;
+
 /// Canonical Huffman decoding table (puff-style: counts per length + sorted symbols) + fast 9-bit lookup.
 pub struct Huff {
     count: [u16; MAXBITS + 1],
-    sym: Vec<u16>,
-    fast: Vec<u16>, // (len << 12 | sym), 0 = slow path
+    sym: [u16; MAXSYM],
+    fast: [u16; 1 << FASTB], // (len << 12 | sym), 0 = slow path
 }
 
 const FASTB: u32 = 9;
 
 impl Huff {
     pub fn new(lens: &[u8]) -> Result<Self, ()> {
+        if lens.len() > MAXSYM {
+            return Err(());
+        }
         let mut count = [0u16; MAXBITS + 1];
         for &l in lens {
             count[l as usize] += 1;
@@ -83,23 +98,37 @@ impl Huff {
         for l in 1..=MAXBITS {
             offs[l + 1] = offs[l] + count[l];
         }
-        let mut sym = vec![0u16; lens.len()];
+        let mut h = Huff { count, sym: [0; MAXSYM], fast: [0; 1 << FASTB] };
         for (s, &l) in lens.iter().enumerate() {
             if l != 0 {
-                sym[offs[l as usize] as usize] = s as u16;
+                h.sym[offs[l as usize] as usize] = s as u16;
                 offs[l as usize] += 1;
             }
         }
-        let mut h = Huff { count, sym, fast: vec![0; 1 << FASTB] };
         // fill fast table from canonical codes
-        let codes = canonical_codes(lens);
+        let mut bl_count = [0u32; MAXBITS + 1];
+        for &l in lens {
+            bl_count[l as usize] += 1;
+        }
+        bl_count[0] = 0;
+        let mut next = [0u32; MAXBITS + 2];
+        let mut code = 0u32;
+        for b in 1..=MAXBITS {
+            code = (code + bl_count[b - 1]) << 1;
+            next[b] = code;
+        }
         for (s, &l) in lens.iter().enumerate() {
-            if l != 0 && l as u32 <= FASTB {
-                let rev = reverse(codes[s], l as u32);
-                let mut i = rev as usize;
-                while i < (1 << FASTB) {
-                    h.fast[i] = (l as u16) << 12 | s as u16;
-                    i += 1 << l;
+            if l != 0 {
+                let c = next[l as usize];
+                next[l as usize] += 1;
+                if l as u32 <= FASTB {
+                    let rev = reverse(c, l as u32);
+                    let mut i = rev as usize;
+                    let entry = (l as u16) << 12 | s as u16;
+                    while i < (1 << FASTB) {
+                        h.fast[i] = entry;
+                        i += 1 << l;
+                    }
                 }
             }
         }
@@ -188,8 +217,8 @@ pub fn fixed_lens() -> (Vec<u8>, Vec<u8>) {
     (l, vec![5u8; 30])
 }
 
-/// Read the dynamic header (after BTYPE) → (literal/length lengths, distance lengths).
-fn read_dyn_header(r: &mut BitRd) -> Result<(Vec<u8>, Vec<u8>), ()> {
+/// Read the dynamic header (after BTYPE) into `lens_out` -> (nlen, ndist).
+fn read_dyn_header_into(r: &mut BitRd, lens: &mut [u8; 316]) -> Result<(usize, usize), ()> {
     let nlen = r.bits(5)? as usize + 257;
     let ndist = r.bits(5)? as usize + 1;
     let ncode = r.bits(4)? as usize + 4;
@@ -201,7 +230,6 @@ fn read_dyn_header(r: &mut BitRd) -> Result<(Vec<u8>, Vec<u8>), ()> {
         cl[o] = r.bits(3)? as u8;
     }
     let ch = Huff::new(&cl)?;
-    let mut lens = vec![0u8; nlen + ndist];
     let mut i = 0;
     while i < nlen + ndist {
         let s = ch.decode(r)?;
@@ -231,7 +259,7 @@ fn read_dyn_header(r: &mut BitRd) -> Result<(Vec<u8>, Vec<u8>), ()> {
     if lens[256] == 0 {
         return Err(());
     }
-    Ok((lens[..nlen].to_vec(), lens[nlen..].to_vec()))
+    Ok((nlen, ndist))
 }
 
 fn copy_bits(s: &[u8], from: usize, to: usize) -> Vec<u8> {
@@ -245,7 +273,18 @@ fn copy_bits(s: &[u8], from: usize, to: usize) -> Vec<u8> {
     o
 }
 
-/// Inflate a raw deflate stream starting at s[0]. `max_out` bounds the plain size (zip bombs, garbage).
+/// How many times its packed size a stream may expand to be unpacked (the same for every format): runs of zeros give
+/// 1,000 and more, and a zip bomb is a few kilobytes of them many times over. Text, documents, pixels and the like are
+/// far below it (Office XML 20 to 50, Minecraft chunks 20 to 30). A stream above it stays packed: coding its packed
+/// bytes still gives a small result, so little is lost, and nothing is inflated to find out.
+pub const MAX_RATIO: usize = 256;
+
+/// May a stream of `packed` bytes have expanded to `plain` bytes by now? The 4 KB lets a short stream through.
+pub fn within_ratio(plain: usize, packed: usize) -> bool {
+    plain <= packed.saturating_mul(MAX_RATIO).saturating_add(4096)
+}
+
+/// Inflate a raw deflate stream starting at s[0]. `max_out` bounds the plain size (zip bombs, garbage), and so does `MAX_RATIO`.
 pub fn inflate(s: &[u8], max_out: usize) -> Result<Parsed, ()> {
     let mut r = BitRd { s, pos: 0 };
     let mut p = Parsed::default();
@@ -284,10 +323,11 @@ pub fn inflate(s: &[u8], max_out: usize) -> Result<Parsed, ()> {
                     (fixl, fixd)
                 } else {
                     let st = r.pos;
-                    let (ll, dl) = read_dyn_header(&mut r)?;
+                    let mut dlens = [0u8; 316];
+                    let (nl, nd) = read_dyn_header_into(&mut r, &mut dlens)?;
                     blk.hdr = copy_bits(s, st, r.pos);
                     blk.hdr_bits = (r.pos - st) as u32;
-                    dynh = (Huff::new(&ll)?, Huff::new(&dl)?);
+                    dynh = (Huff::new(&dlens[..nl])?, Huff::new(&dlens[nl..nl + nd])?);
                     (&dynh.0, &dynh.1)
                 };
                 let mut n = 0u32;
@@ -309,7 +349,7 @@ pub fn inflate(s: &[u8], max_out: usize) -> Result<Parsed, ()> {
                             return Err(());
                         }
                         let dist = DBASE[di] as u32 + r.bits(DEXT[di] as u32)?;
-                        if dist as usize > p.plain.len() || p.plain.len() + len as usize > max_out {
+                        if dist as usize > p.plain.len() || p.plain.len() + len as usize > max_out || !within_ratio(p.plain.len() + len as usize, r.pos >> 3) {
                             return Err(());
                         }
                         let st = p.plain.len() - dist as usize;
@@ -398,14 +438,20 @@ fn dist_code(d: u32) -> usize {
 }
 
 /// Re-encode a parsed stream; must reproduce the original bytes exactly.
+#[allow(dead_code)]
 pub fn encode(p: &Parsed) -> Result<Vec<u8>, ()> {
+    encode_parts(&p.plain, &p.toks, &p.blocks, p.pad, p.pad_bits)
+}
+
+/// Re-encode from borrowed components without cloning `plain`.
+pub fn encode_parts(plain: &[u8], toks: &[Tok], blocks: &[Block], pad: u8, pad_bits: u8) -> Result<Vec<u8>, ()> {
     let mut w = BitWr::new();
     let (fl, fd) = fixed_lens();
     let mut tpos = 0usize; // token index
     let mut ppos = 0usize; // plain index
     // precomputed length/distance code lookup
     let lc: Vec<u8> = (0..=258u32).map(|l| if l < 3 { 0 } else { len_code(l) as u8 }).collect();
-    for b in &p.blocks {
+    for b in blocks {
         w.put(b.last as u32, 1);
         w.put(b.btype as u32, 2);
         if b.btype == 0 {
@@ -414,24 +460,26 @@ pub fn encode(p: &Parsed) -> Result<Vec<u8>, ()> {
             w.put(n, 16);
             w.put(!n & 0xffff, 16);
             for k in 0..n as usize {
-                w.put(p.plain[ppos + k] as u32, 8);
+                w.put(plain[ppos + k] as u32, 8);
             }
             ppos += n as usize;
             continue;
         }
-        let (ll, dl) = if b.btype == 1 {
-            (fl.clone(), fd.clone())
+        let mut dlens = [0u8; 316];
+        let (ll, dl): (&[u8], &[u8]) = if b.btype == 1 {
+            (&fl, &fd)
         } else {
             w.put_bits_from(&b.hdr, b.hdr_bits);
             let mut r = BitRd { s: &b.hdr, pos: 0 };
-            read_dyn_header(&mut r)?
+            let (nl, nd) = read_dyn_header_into(&mut r, &mut dlens)?;
+            (&dlens[..nl], &dlens[nl..nl + nd])
         };
-        let lcodes: Vec<u32> = canonical_codes(&ll).iter().zip(&ll).map(|(&c, &l)| reverse(c, l as u32)).collect();
-        let dcodes: Vec<u32> = canonical_codes(&dl).iter().zip(&dl).map(|(&c, &l)| reverse(c, l as u32)).collect();
+        let lcodes: Vec<u32> = canonical_codes(ll).iter().zip(ll).map(|(&c, &l)| reverse(c, l as u32)).collect();
+        let dcodes: Vec<u32> = canonical_codes(dl).iter().zip(dl).map(|(&c, &l)| reverse(c, l as u32)).collect();
         for _ in 0..b.ntok {
-            match *p.toks.get(tpos).ok_or(())? {
+            match *toks.get(tpos).ok_or(())? {
                 Tok::Lit => {
-                    let c = p.plain[ppos] as usize;
+                    let c = plain[ppos] as usize;
                     if ll[c] == 0 {
                         return Err(());
                     }
@@ -462,7 +510,7 @@ pub fn encode(p: &Parsed) -> Result<Vec<u8>, ()> {
         }
         w.put(lcodes[256], ll[256] as u32);
     }
-    w.put(p.pad as u32, p.pad_bits as u32);
+    w.put(pad as u32, pad_bits as u32);
     Ok(w.finish())
 }
 
@@ -691,4 +739,41 @@ pub fn zlib_dyn_header(toks: &[Tok], plain: &[u8], p0: usize) -> (Vec<u8>, u32) 
         tree_runs(&dl, dmax, &mut send);
     }
     (w.finish(), nbits)
+}
+
+#[cfg(test)]
+mod ratio_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn deflate(data: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    #[test]
+    fn a_stream_that_expands_too_much_is_refused_early() {
+        // 64 MB of zeros from about 64 KB: a thousand to one
+        let bomb = deflate(&vec![0u8; 64 << 20]);
+        assert!(bomb.len() * MAX_RATIO < 64 << 20);
+        assert!(inflate(&bomb, 1 << 28).is_err());
+        // a stream just short of the limit goes through
+        let mut x = 1u32;
+        let text: Vec<u8> = (0..200_000).map(|_| { x = x.wrapping_mul(1664525).wrapping_add(1013904223); b"abcdefgh "[(x >> 24) as usize % 9] }).collect();
+        let ok = deflate(&text);
+        assert_eq!(inflate(&ok, 1 << 28).map(|p| p.plain), Ok(text));
+        // short streams are not judged by their ratio
+        let short = deflate(&[0u8; 3000]);
+        assert!(inflate(&short, 1 << 28).is_ok());
+    }
+
+    #[test]
+    fn the_ratio_check() {
+        assert!(within_ratio(4096, 0));
+        assert!(!within_ratio(4097, 0));
+        assert!(within_ratio(4096 + 100 * MAX_RATIO, 100));
+        assert!(!within_ratio(4097 + 100 * MAX_RATIO, 100));
+        assert!(within_ratio(usize::MAX, usize::MAX));
+    }
 }

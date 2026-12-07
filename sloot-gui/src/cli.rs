@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 
 /// (name for `-p`, label), in the order of `header::PROFILES` (a test checks).
 pub const PROFILES: &[(&str, &str)] = &[
-    ("fastest", "Fastest (~5x faster than normal)"),
-    ("fast", "Fast (Normal without JPEG / MP3 recompression)"),
+    ("fastest", "Fastest (~5x faster)"),
+    ("fast", "Fast (~1.5x faster)"),
     ("normal", "Normal"),
-    ("medium", "Medium (~3x slower)"),
-    ("high", "High (~11x slower)"),
-    ("ultra", "Ultra (full model, ~100x slower)"),
+    ("medium", "Medium (~1.5x slower)"),
+    ("high", "High (~5x slower)"),
+    ("ultra", "Ultra (full model, ~30x slower)"),
 ];
 
 /// Knob strings are `name=value,name=value`: names sloot knows, whole numbers.
@@ -254,12 +254,15 @@ pub struct NewOpts {
     /// recovery record percent ("" = none)
     pub rr: String,
     pub comment: String,
+    pub comment_file: Option<PathBuf>,
     pub knobs: String,
     pub threads: u32,
     /// normal / low / idle
     pub priority: String,
     /// all / p / e / lpe
     pub cores: String,
+    /// Files and folders of the inputs to leave out (`--exclude=`)
+    pub exclude: Vec<PathBuf>,
 }
 
 /// `sloot a [-p profile] [-e=cipher [--show-names]] [--rr=N] [--comment=text] -- <out> <inputs...>`
@@ -280,8 +283,17 @@ pub fn create_cmd(out: &Path, inputs: &[PathBuf], o: &NewOpts) -> Cmd {
     if !o.rr.is_empty() {
         args.push(os(&format!("--rr={}", o.rr)));
     }
-    if !o.comment.trim().is_empty() {
+    if let Some(cf) = &o.comment_file {
+        let mut a = os("--comment-file=");
+        a.push(cf);
+        args.push(a);
+    } else if !o.comment.trim().is_empty() {
         args.push(os(&format!("--comment={}", o.comment.trim())));
+    }
+    for x in &o.exclude {
+        let mut a = os("--exclude=");
+        a.push(x);
+        args.push(a);
     }
     args.push(os("--"));
     args.push(out.into());
@@ -428,7 +440,7 @@ pub fn run_waiting(exe: &Path, cmd: &Cmd, low_priority: bool, tick: &mut dyn FnM
     }
 }
 
-/// Logical processors by kind and in all, from `sloot cpus` (run once): (performance, efficiency, ultra-efficiency, all).
+/// Logical processors by kind and in all, from `sloot cpus` (run once): (performance, efficiency, low power efficiency, all).
 pub fn cpu_kinds(exe: &Path) -> (u32, u32, u32, u32) {
     static K: std::sync::OnceLock<(u32, u32, u32, u32)> = std::sync::OnceLock::new();
     *K.get_or_init(|| {
@@ -580,6 +592,16 @@ pub struct Job {
     pos: Option<egui::Pos2>,
     /// Close was clicked in the Working window (it runs as its own viewport; the app picks this up).
     close_req: bool,
+    /// Temporary files created for this job (e.g. multiline comment file) removed on finish/drop.
+    temps: Vec<PathBuf>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        for p in &self.temps {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 /// A job shared between the app and its Working window, which is a deferred viewport: it repaints on its own, so
@@ -669,6 +691,25 @@ pub fn tray_tip() -> String {
         return "sloot-gui (click to show)".to_string();
     }
     fit_tip(&running, waiting, TIP_MAX)
+}
+
+/// What a job does while it still reads 0 % (the tray tooltip and the status bar showed "0%" for many minutes of
+/// unwrapping a big file): None once it codes. `phase`: sloot's stage, "" while coding; `reported`: sloot has
+/// printed a progress line.
+fn early_stage(phase: &str, reported: bool) -> Option<&'static str> {
+    if phase.starts_with("unwrapping") {
+        Some("unwrapping")
+    } else if phase.starts_with("reading") {
+        Some("reading files")
+    } else if phase.starts_with("finding duplicates") {
+        Some("finding duplicates")
+    } else if phase.starts_with("warming up") {
+        Some("warming up")
+    } else if phase.starts_with("indexing") || (phase.is_empty() && !reported) {
+        Some("preparing")
+    } else {
+        None
+    }
 }
 
 /// The most a tray tooltip holds (Windows: 128 UTF-16 units with the closing zero).
@@ -1063,7 +1104,13 @@ impl Job {
             eta_due: 0.0,
             pos: None,
             close_req: false,
+            temps: Vec::new(),
         }
+    }
+
+    /// Attach a temporary file to remove when this job ends or is dropped.
+    pub fn add_temp(&mut self, p: PathBuf) {
+        self.temps.push(p);
     }
 
     /// Waiting in the queue.
@@ -1082,7 +1129,7 @@ impl Job {
         self.started = Instant::now();
         self.write_control();
         let (sh, ch, ca, ctx) = (self.shared.clone(), self.child.clone(), self.cancelled.clone(), self.ctx.clone());
-        let (exe, low_priority, control) = (self.exe.clone(), self.low_priority, self.control.clone());
+        let (exe, low_priority, control, temps) = (self.exe.clone(), self.low_priority, self.control.clone(), self.temps.clone());
         let no_password = cmd.env.iter().any(|(k, v)| *k == "SLOOT_PASSWORD" && v.as_str() == NO_PASSWORD);
         std::thread::spawn(move || {
             let t0 = Instant::now();
@@ -1149,6 +1196,9 @@ impl Job {
             };
             lock(&sh).done = Some(Finish { ok, cancelled: was_cancelled, message, tail, secs: t0.elapsed().as_secs_f64() });
             let _ = std::fs::remove_file(&control);
+            for p in &temps {
+                let _ = std::fs::remove_file(p);
+            }
             ctx.request_repaint();
             // the next job in the queue
             pump_queue();
@@ -1233,7 +1283,14 @@ impl Job {
             return (0.0, "  |  waiting".to_string());
         }
         let left = self.time_left();
-        let mut t = format!("  {:.0}%", pct);
+        let stage = {
+            let s = lock(&self.shared);
+            (pct < 0.5).then(|| early_stage(&s.phase, !s.stats.is_empty())).flatten()
+        };
+        let mut t = match stage {
+            Some(w) => format!("  {w}"),
+            None => format!("  {:.0}%", pct),
+        };
         if self.paused() {
             t += "  |  paused";
         } else if let Some(l) = left {
@@ -1323,7 +1380,8 @@ impl Job {
         ctx.show_viewport_deferred(egui::ViewportId::from_hash_of(("sloot-working", self.id)), vb, move |ui, _class| {
             let mut job = lock(&me);
             #[cfg(windows)]
-            crate::winicon::sync_new();
+            crate::winicon::sync_new(ui.visuals().dark_mode);
+            crate::style::fit_tooltips(ui.ctx());
             let closing = ui.ctx().input(|i| i.viewport().close_requested());
             let mut close = false;
             egui::CentralPanel::default().show(ui, |ui| {
@@ -1360,7 +1418,7 @@ impl Job {
         }
         let hybrid = [p, e, lpe].iter().filter(|&&n| n > 0).count() >= 2;
         if hybrid {
-            for (k, n, c) in [("p", "Performance", p), ("e", "Efficiency", e), ("lpe", "Ultra-efficiency", lpe)] {
+            for (k, n, c) in [("p", "Performance", p), ("e", "Efficiency", e), ("lpe", "Low power efficiency", lpe)] {
                 if c > 0 {
                     opts.push((k.into(), format!("{n} ({c})")));
                 }
@@ -1529,7 +1587,7 @@ impl Job {
                 if f.cancelled {
                     ui.colored_label(style::ERR, egui::RichText::new("Cancelled").size(15.0));
                 } else if f.ok {
-                    ui.colored_label(style::OK, egui::RichText::new("✔ Done").size(15.0).strong());
+                    ui.colored_label(style::ok(ui), egui::RichText::new("✔ Done").size(15.0).strong());
                 } else {
                     ui.colored_label(style::ERR, egui::RichText::new("✖ Failed").size(15.0).strong());
                 }
@@ -1616,6 +1674,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn early_stages() {
+        use super::early_stage;
+        assert_eq!(early_stage("", false), Some("preparing"));
+        assert_eq!(early_stage("unwrapping formats: 2.14 GB of 3.09 GB, still on a.iso", true), Some("unwrapping"));
+        assert_eq!(early_stage("finding duplicates", true), Some("finding duplicates"));
+        assert_eq!(early_stage("", true), None);
+        assert_eq!(early_stage("coding 10 blocks", true), None);
+    }
+
     /// The tray tooltip stays within its limit and keeps every shown job's progress and time left.
     #[test]
     fn tray_tip_fits() {
@@ -1670,6 +1738,19 @@ mod tests {
         let f = job_lock(&c).finish().unwrap();
         assert!(f.cancelled);
         assert!(!job_lock(&c).running() && !job_lock(&c).waiting());
+    }
+
+    /// Left-out paths go before `--`, one `--exclude=` each, and nothing is added without them.
+    #[test]
+    fn create_command_leaves_out_paths() {
+        let a = |c: &Cmd| c.args.iter().map(|s| s.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        let mut o = NewOpts { profile: "normal".into(), ..NewOpts::default() };
+        assert_eq!(a(&create_cmd(Path::new("o.sloot"), &[PathBuf::from("dir")], &o)), "a -p normal -- o.sloot dir");
+        o.exclude = vec![PathBuf::from("dir/sub"), PathBuf::from("dir/a b.txt")];
+        assert_eq!(a(&create_cmd(Path::new("o.sloot"), &[PathBuf::from("dir")], &o)), "a -p normal --exclude=dir/sub --exclude=dir/a b.txt -- o.sloot dir");
+        o.comment = "hello\nworld".into();
+        o.comment_file = Some(PathBuf::from("c.txt"));
+        assert_eq!(a(&create_cmd(Path::new("o.sloot"), &[PathBuf::from("dir")], &o)), "a -p normal --comment-file=c.txt --exclude=dir/sub --exclude=dir/a b.txt -- o.sloot dir");
     }
 
     #[test]

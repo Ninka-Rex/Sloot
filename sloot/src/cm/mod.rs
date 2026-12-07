@@ -77,6 +77,9 @@ fn decompress_held(src: &[u8], len: usize, prm: Params) -> Vec<u8> {
     for k in 0..len {
         if k & 0x3fff == 0 {
             pg.set(k as u64);
+            if dec.overrun() {
+                break; // damaged: the output is too short, which the caller refuses
+            }
         }
         let mut c = 0u32;
         for _ in 0..8 {
@@ -516,10 +519,13 @@ pub fn decompress_gang(src: &[u8], len: usize, prm: Params) -> Result<Vec<u8>, S
         chunk,
         gang_rounds(len, head, n, chunk, al),
         head / chunk,
-        |k| (Decoder::new(parts[k]), Vec::with_capacity(gang_piece(len, head, n, k, al).1 - gang_piece(len, head, n, k, al).0)),
+        |k| (Decoder::new(parts[k]), Vec::with_capacity(crate::container::cap((gang_piece(len, head, n, k, al).1 - gang_piece(len, head, n, k, al).0) as u64))),
         |k, j, p, (dec, out)| {
             let dl = gang_piece(len, head, n, k, al).1 - gang_piece(len, head, n, k, al).0;
             let (a, b) = ((j * chunk).min(dl), ((j + 1) * chunk).min(dl));
+            if dec.overrun() {
+                return; // damaged: the piece stays short and the whole is refused
+            }
             for _ in a..b {
                 let mut c = 0u32;
                 for _ in 0..8 {

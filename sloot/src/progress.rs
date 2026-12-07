@@ -55,7 +55,7 @@ pub fn enabled() -> bool {
 /// first word), e.g. `28 blocks: 20 fast, 8 cm, 12-96%` (a list of 30 "fast 16.78MB 71%" filled the GUI window).
 fn activity(act: &[(String, u64)]) -> String {
     if act.len() <= 3 {
-        return act.iter().map(|(l, p)| format!("{l} {p}%")).collect::<Vec<_>>().join(" · ");
+        return act.iter().map(|(l, p)| format!("{l} {p}%")).collect::<Vec<_>>().join(", ");
     }
     let mut kinds: Vec<(&str, usize)> = Vec::new();
     for (l, _) in act {

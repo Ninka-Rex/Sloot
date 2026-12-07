@@ -119,7 +119,9 @@ impl Model {
             } else {
                 3
             };
-            s = fm.mix_k::<V>(&self.sx[..nf], self.c0 as usize);
+            // (the final mixer has four groups of 256 sets: code, comment, string by the code tracker's lexical state)
+            let fsel = self.cdx.as_ref().map_or(0, |x| match x.lex { 0 => 0, 1 | 2 => 1, _ => 2 }) * 256 + self.c0 as usize;
+            s = fm.mix_k::<V>(&self.sx[..nf], fsel);
         } else {
             s = self.mx.mix_k::<V>(&self.x[..self.nx], sel1);
             if let Some(m2) = &mut self.mx2 {

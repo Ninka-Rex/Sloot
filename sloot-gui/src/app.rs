@@ -150,6 +150,7 @@ enum Act {
     Benchmark,
     Jobs,
     About,
+    CheckUpdates,
     Theme(Theme),
     Quit,
     /// Rows dragged out of the list (archive paths).
@@ -180,6 +181,8 @@ pub struct App {
     show_settings: bool,
     show_jobs: bool,
     show_about: bool,
+    /// Help > Check for updates, while its window is open.
+    update: Option<crate::update::UpdateCheck>,
     #[cfg(any(windows, target_os = "linux"))]
     large_pages: crate::largepages::State,
     /// Where the settings window opens: over the main window, fixed when it opens (the user may move it after).
@@ -189,9 +192,6 @@ pub struct App {
     title: String,
     /// The first frame was drawn (the tray is attached then).
     started: bool,
-    /// Linux: whether the main window's icon shows the padlock.
-    #[cfg(target_os = "linux")]
-    icon_locked: bool,
     /// Closing was asked for while a job runs: the "quit anyway?" question is on screen.
     quit_ask: bool,
     /// The user answered Quit: the next close goes through.
@@ -222,6 +222,7 @@ impl App {
             show_settings: false,
             show_jobs: false,
             show_about: false,
+            update: None,
             #[cfg(any(windows, target_os = "linux"))]
             large_pages: Default::default(),
             settings_pos: None,
@@ -229,8 +230,6 @@ impl App {
             hovering: false,
             title: String::new(),
             started: false,
-            #[cfg(target_os = "linux")]
-            icon_locked: false,
             quit_ask: false,
             quit_ok: false,
         };
@@ -686,9 +685,23 @@ impl App {
         part.push(".part");
         let part = PathBuf::from(part);
         let _ = std::fs::remove_file(&part);
-        let cmd = cli::create_cmd(&part, &n.inputs, &n.opts());
+        let mut opts = n.opts();
+        let mut temp_comment: Option<PathBuf> = None;
+        if !opts.comment.trim().is_empty() {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let k = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let file = std::env::temp_dir().join(format!("sloot-gui-new-comment-{}-{k}.txt", std::process::id()));
+            if std::fs::write(&file, opts.comment.trim().as_bytes()).is_ok() {
+                opts.comment_file = Some(file.clone());
+                temp_comment = Some(file);
+            }
+        }
+        let cmd = cli::create_cmd(&part, &n.inputs, &opts);
         let title = format!("Creating {}", style::file_name(&out));
-        let job = Job::new(ctx, title, JobTag::Create(out.clone()), exe, cmd, n.low_priority(), Some((part, out)));
+        let mut job = Job::new(ctx, title, JobTag::Create(out.clone()), exe, cmd, n.low_priority(), Some((part, out)));
+        if let Some(cf) = temp_comment {
+            job.add_temp(cf);
+        }
         self.push_job(job);
     }
 
@@ -840,6 +853,10 @@ impl App {
                     }
                 });
                 ui.menu_button("Help", |ui| {
+                    if ui.button("Check for updates...").on_hover_text("Ask GitHub whether a newer version has been released").clicked() {
+                        act = Act::CheckUpdates;
+                        ui.close();
+                    }
                     if ui.button("About sloot-gui").clicked() {
                         act = Act::About;
                         ui.close();
@@ -899,6 +916,7 @@ impl App {
                 }
             }
             Act::About => self.show_about = true,
+            Act::CheckUpdates => self.update = Some(crate::update::UpdateCheck::start(ctx)),
             Act::Theme(t) => {
                 self.settings.theme = t;
                 self.settings.save();
@@ -1082,6 +1100,7 @@ impl App {
         }
         let Some(open) = self.open.as_mut() else { return self.welcome(ui, &ctx) };
         let mut close = false;
+        let mut view_comment = false;
         let mut retry: Option<Secret> = None;
         match &mut open.state {
             State::Loading(_) => {
@@ -1093,7 +1112,8 @@ impl App {
             State::NeedPassword { wrong } => {
                 ui.add_space(40.0);
                 ui.vertical_centered(|ui| {
-                    ui.heading("🔒 This archive is encrypted");
+                    style::padlock(ui, 28.0);
+                    ui.heading("This archive is encrypted");
                     if *wrong {
                         ui.colored_label(style::ERR, "Wrong password (or the archive is damaged).");
                     }
@@ -1121,13 +1141,18 @@ impl App {
             State::Ready(Loaded::Folder(l)) => {
                 nav_bar(ui, &mut self.view, &style::file_name(&open.path));
                 if !l.comment.is_empty() {
-                    ui.collapsing("Comment", |ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(&l.comment).monospace()).wrap());
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Comment:").weak());
+                        ui.add(egui::Label::new(egui::RichText::new(style::comment_preview(&l.comment)).monospace()).truncate());
+                        if ui.small_button("View...").clicked() {
+                            view_comment = true;
+                        }
                     });
                 }
                 if l.locked() {
                     ui.horizontal(|ui| {
-                        ui.label(if self.pending_test { "🔒 Enter the password to test this archive:" } else { "🔒 Locked: the file data needs the password." });
+                        style::padlock(ui, 14.0);
+                        ui.label(if self.pending_test { "Enter the password to test this archive:" } else { "Locked: the file data needs the password." });
                         let r = style::password_field(ui, &mut open.password_input, false, "password", 180.0);
                         if self.pending_test {
                             r.request_focus();
@@ -1176,6 +1201,10 @@ impl App {
                     }
                 });
             }
+        }
+        if view_comment {
+            self.show_props = true;
+            self.props.tab = properties::Tab::Comment;
         }
         if close {
             self.open = None;
@@ -1302,6 +1331,9 @@ impl App {
         if self.show_jobs {
             self.jobs_window(ctx);
         }
+        if self.update.as_ref().is_some_and(|u| !u.window(ctx)) {
+            self.update = None;
+        }
         if self.show_about {
             self.about_window(ctx);
         }
@@ -1324,6 +1356,7 @@ impl App {
             .with_position(self.settings_pos.unwrap())
             .with_icon(style::icon());
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("sloot-settings"), vb, |ui, _class| {
+            crate::style::fit_tooltips(ui.ctx());
         let ctx = ui.ctx().clone();
         if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
             open = false;
@@ -1805,7 +1838,7 @@ impl App {
                                 ui.colored_label(style::ERR, "Cancelled");
                             }
                             Some(f) if f.ok => {
-                                ui.colored_label(style::OK, "Done");
+                                ui.colored_label(style::ok(ui), "Done");
                             }
                             Some(_) => {
                                 ui.colored_label(style::ERR, "Failed");
@@ -1909,34 +1942,24 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        crate::style::fit_tooltips(&ctx);
+        // the main window, as eframe knows it: the active window can be a progress window, which then got the main
+        // window's padlock. Does nothing once attached.
+        #[cfg(windows)]
+        crate::tray::attach(root_window(frame));
+        #[cfg(not(windows))]
+        let _ = frame;
         if !self.started {
             self.started = true;
             #[cfg(windows)]
-            {
-                // the same frame: the main window is the active one
-                crate::tray::attach(crate::tray::active_window());
-                crate::tray::set_enabled(self.settings.tray);
-            }
+            crate::tray::set_enabled(self.settings.tray);
             #[cfg(target_os = "linux")]
             crate::tray::attach(&ctx);
         }
-        // the main window's icon gets a padlock while the open archive is encrypted
-        let locked = match self.open.as_ref().map(|o| &o.state) {
-            Some(State::NeedPassword { .. }) => true,
-            Some(State::Ready(Loaded::Folder(l))) => l.encrypted.is_some(),
-            _ => false,
-        };
         #[cfg(windows)]
-        crate::winicon::sync(locked);
-        #[cfg(target_os = "linux")]
-        if self.icon_locked != locked {
-            self.icon_locked = locked;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(style::app_icon(locked))));
-        }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        let _ = locked;
+        crate::winicon::sync(ui.visuals().dark_mode);
         self.quit_check(&ctx);
         cli::set_at_once(self.settings.at_once);
         cli::pump_queue();
@@ -1979,6 +2002,16 @@ impl eframe::App for App {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
+    }
+}
+
+/// The main window's Win32 handle (0 if eframe has none).
+#[cfg(windows)]
+fn root_window(frame: &eframe::Frame) -> isize {
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    match frame.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+        _ => 0,
     }
 }
 

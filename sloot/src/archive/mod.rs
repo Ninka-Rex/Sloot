@@ -209,7 +209,11 @@ fn name_key(p: &str) -> String {
 }
 
 /// Everything under `p`, as (archive path, disk path, is folder), folders before their contents, names sorted.
-fn walk(p: &Path, rel: &str, out: &mut Vec<(String, PathBuf, bool)>) -> Result<(), String> {
+/// A path in `skip` (a file or a whole folder, as `std::fs::canonicalize` writes it) is left out.
+fn walk(p: &Path, rel: &str, skip: &std::collections::HashSet<PathBuf>, out: &mut Vec<(String, PathBuf, bool)>) -> Result<(), String> {
+    if skip.contains(p) {
+        return Ok(());
+    }
     let md = std::fs::symlink_metadata(p).map_err(|e| format!("{}: {e}", shown(p)))?;
     if md.file_type().is_symlink() {
         eprintln!("sloot: skipping link {}", shown(p));
@@ -233,7 +237,7 @@ fn walk(p: &Path, rel: &str, out: &mut Vec<(String, PathBuf, bool)>) -> Result<(
                     s
                 }
             };
-            walk(&p.join(&n), &format!("{rel}/{s}"), out)?;
+            walk(&p.join(&n), &format!("{rel}/{s}"), skip, out)?;
         }
     } else if md.is_file() {
         out.push((rel.to_string(), p.to_path_buf(), false));
@@ -513,7 +517,15 @@ pub(crate) fn shown(p: &Path) -> String {
 }
 
 /// Every entry below the inputs: (archive path, disk path, is folder), folders before their contents.
+#[cfg(test)]
 pub fn listing(inputs: &[PathBuf]) -> Result<Vec<(String, PathBuf, bool)>, String> {
+    listing_without(inputs, &[])
+}
+
+/// `listing` without the files and folders in `skip` (and everything below a folder in it). A path that does not
+/// exist is not an error: there is nothing to leave out.
+pub fn listing_without(inputs: &[PathBuf], skip: &[PathBuf]) -> Result<Vec<(String, PathBuf, bool)>, String> {
+    let skip: std::collections::HashSet<PathBuf> = skip.iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect();
     let mut list = Vec::new();
     for p in inputs {
         let p = std::fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -522,7 +534,7 @@ pub fn listing(inputs: &[PathBuf]) -> Result<Vec<(String, PathBuf, bool)>, Strin
         // levels deep overflowed the main thread's 1 MB; Windows allows paths of 32767 characters, some 16000 levels.
         // The stack is reserved, not used, until needed)
         std::thread::scope(|sc| {
-            std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(sc, || walk(&p, &name, &mut list)).map_err(|e| e.to_string())?.join().map_err(|_| "internal error: the folder walk failed".to_string())?
+            std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(sc, || walk(&p, &name, &skip, &mut list)).map_err(|e| e.to_string())?.join().map_err(|_| "internal error: the folder walk failed".to_string())?
         })?;
     }
     let mut seen = std::collections::HashSet::new();
@@ -728,10 +740,13 @@ pub fn prepare(list: &[(String, PathBuf, bool)], prior: Option<&Prior>, opt: &Op
         if !recipe.is_empty() {
             // the rebuild must give the file back; if it does not, retry without the zip fields, then keep the
             // file as it is
-            if !check(&recipe, &units) {
+            // (once: a file that passes is not rebuilt a second time, which for a disk image took as long again)
+            let mut ok = check(&recipe, &units);
+            if !ok {
                 (recipe, units) = explode(&data[i], &exts[i], false);
+                ok = check(&recipe, &units);
             }
-            if !check(&recipe, &units) {
+            if !ok {
                 eprintln!("sloot: {}: rebuild check failed, stored without unwrapping", entries[i].path);
                 return (Vec::new(), vec![Unit { user: data[i].len() as u64, data: data[i].clone(), key: None, depth: MAX_DEPTH, hint: None }]);
             }
@@ -1440,6 +1455,23 @@ mod tests {
         assert_eq!((ix.blocks.len(), ix.blocks[0].raw), (1, keep.len() as u64));
         assert_eq!(test(&b, &ix, None).unwrap(), (1, 0, keep.len() as u64));
         assert!(b.len() < a.len() - 1500);
+    }
+
+    /// Files and folders can be left out of an input folder; a path that is not there is no error.
+    #[test]
+    fn excluded_paths_are_left_out() {
+        let dir = std::env::temp_dir().join(format!("sloot-exclude-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("top/sub/deep")).unwrap();
+        for f in ["top/a.txt", "top/b.txt", "top/sub/c.txt", "top/sub/deep/d.txt"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let names = |skip: &[PathBuf]| -> Vec<String> { listing_without(&[dir.join("top")], skip).unwrap().into_iter().map(|e| e.0).collect() };
+        assert_eq!(names(&[]).len(), 7);
+        assert_eq!(names(&[dir.join("top/a.txt")]), ["top", "top/b.txt", "top/sub", "top/sub/c.txt", "top/sub/deep", "top/sub/deep/d.txt"]);
+        assert_eq!(names(&[dir.join("top/sub")]), ["top", "top/a.txt", "top/b.txt"]);
+        assert_eq!(names(&[dir.join("top/sub/deep"), dir.join("top/missing")]).len(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A file whose name is not valid text is stored under a readable name, not refused.

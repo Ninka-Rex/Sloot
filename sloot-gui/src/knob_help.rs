@@ -22,7 +22,7 @@ pub struct KnobDef {
 }
 
 const CM: &[&str] = &["ultra"];
-const TABLES: &[&str] = &["high", "ultra"];
+const TABLES: &[&str] = &["medium", "high", "ultra"];
 const FORMATS: &[&str] = &["normal", "medium", "high", "ultra", "fast"];
 const UNPACKING: &[&str] = &["fastest", "fast", "normal", "medium", "high", "ultra"];
 

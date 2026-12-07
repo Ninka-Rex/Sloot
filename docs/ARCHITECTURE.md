@@ -3,8 +3,8 @@
 The design of the compressor. Change it in the same commit as a design change. Where each part lives is in
 [`sloot/README.md`](../sloot/README.md).
 
-Format numbers: archive `BUILD_REV` 89 · CM model `MODEL_REV` 33 · deflate layer 3 · fast engine 11 · LZ 2 ·
-PPMd 2 · BWT 1.
+Format numbers: archive `BUILD_REV` 93 · CM model `MODEL_REV` 33 · deflate layer 3 · fast engine 12 · LZ 2 ·
+PPMd 2 · BWT 1 · sample coder 1.
 
 ## 1. Pipeline
 
@@ -70,6 +70,13 @@ payload. Methods nest, and a decoder refuses numbers and revisions it does not k
 | 11 | main model, gang |
 | 12, 13 | brotli, LZMA2 |
 | 16 | fast engine, forked over several cores |
+| 17 | sample coder (pixels and audio, `fastest`) |
+
+Hostile input: an archive or a file to pack may be made to blow up. Packing leaves a stream packed when it would
+expand more than 256 times (`deflate::MAX_RATIO`, also bzip2 and LZMA), and the format scan stops opening streams once
+what it holds passes 16 times the input (`precomp::scan_cap`). Unpacking limits nesting (32), checks sizes against the
+data they claim to come from, reserves memory without aborting, and stops a range decoder that reads more than 16
+bytes past its data (`Decoder::overrun`); the stream checksum refuses what is left.
 
 Before coding a stream, in this order: derived fields are blanked; repeated image rows are dropped; the format
 scan runs (nesting at most 3 deep); long runs that look random are stored or coded lightly. One-file archives
@@ -92,7 +99,7 @@ archive= "SLT" 2 | block records | index | index_pos:u64 index_len:u64 crc32:u32
 - **Unwrap, then deduplicate, then compress.** Non-text files go through the format scanner; a file becomes units
   and a recipe, checked by rebuilding it. Units are cut into content-defined chunks (8 KB and up) and a repeated
   chunk becomes a reference. A `.sloot` archive found among the files is left as it is, not unpacked again.
-- **Blocks.** Small units share solid blocks (by extension, or by kind of content with `agrp`); larger ones stand
+- **Blocks.** Small units share solid blocks (by extension, or by kind of content with `group_by_kind`); larger ones stand
   alone. LZ profiles put whole files together in large blocks. Blocks are independent.
 - **One index.** Always packed with Brotli, whatever the profile, so listing is quick. A file holds exactly one
   index. Every change writes a complete new file beside the old one and renames it into place, so an interrupted
@@ -134,13 +141,31 @@ parser mistake costs compression, not data.
 |---|---|
 | Deflate and images | `deflate`, `redeflate`, `png`, `gif`, `psd`, `raster`, `planes` |
 | Sound, video, photos | `jpeg`, `mp3`, `wav`, `flac`, `lms`, `mp4` |
-| Other packers and containers | `bz2`, `lz4`, `qtlz4`, `relzma`, `sevenz`, `tar` |
+| Other packers and containers | `bz2`, `lz4`, `qtlz4`, `relzma`, `xzenc`, `sevenz`, `tar` |
 | Programs and system files | `exe`, `net`, `nls`, `pym`, `bitcode`, `mcbits` |
 | Text | `wiki`, `wdict`, `eol`, `utf16`, `b64`, `csvcol`, `pdfpath` |
 | Databases, model files, fonts | `sqlite`, `hdf5`, `gguf`, `type1` |
 
 Whole-file transforms (MediaWiki dump, tar, the word dictionary, .NET tables) run first; the scan of their result
 does the rest. `fastest` skips the formats that are slow to rebuild (LZMA, bzip2, FLAC). A `.sloot` file is never opened up.
+In a buffer with many `.xz` streams (a squashfs filesystem) the small ones are not judged one at a time (they would
+nearly all be refused, after a long trial): `high` takes them all, `medium` those liblzma made (below), `fast` and
+`normal` leave them packed, `ultra` still judges them.
+
+`xzenc` is liblzma's LZMA2 encoder (normal mode, presets 4 to 9, with or without the extreme flag) in Rust, byte for
+byte: a stream made by it (xz, squashfs) is kept as its plain data and a 4 to 9 byte recipe (`recon` kind 40, version
+2: the preset code and the dictionary size). `relzma` tries it first, comparing chunk by chunk, so a stream made by
+another encoder is found out within its first chunk; those go on to the token path as before. Tested against the C
+library on 1,445 mixed cases and 1,623 real squashfs blocks.
+
+`sevenenc` does the same for 7-Zip's encoders (LZMA and LZMA2, `LzmaEnc.c`, `LzFind.c`, `Lzma2Enc.c`), run on one
+thread: the bytes of a `.7z` stream follow from its plain data and a recipe of about ten bytes (`recon` kind 40,
+version 3: LZMA or LZMA2, lc/lp/pb, fast or normal mode, tree or hash chain, hash bytes, fast bytes, match cut value,
+dictionary, block size, and a flag for the threaded finder). The settings are not in the stream, so `find_recipe` tries the ones people use (7-Zip's levels
+and `-mfb`, `-mf`), the likeliest first: the first half of the output for the first 32 KB, then the whole stream. 7-Zip's
+own threads give the same bytes, except once the match cut value runs out in the tree: its threaded finder (4 and 5
+byte trees) then lists other matches, which the flag models. Not matched: a 3 byte tree with threads and a small cut
+value (the stream is then left as it is). Tested against 7-Zip's C code (`tools/sevenenc`) on thousands of mixed cases, and on real archives.
 
 Typed parts carry a hint so the right model is picked: image rows, x86 or ARM64 code, JPEG coefficients, MP3
 values, audio residuals.
@@ -244,4 +269,4 @@ table. Members also search each other's text for matches.
 
 Archives store the profile and knobs they were made with, and the decoder uses them. Any change to how data is decoded needs
 a `BUILD_REV` bump, plus the engine's own revision when its predictions change. This is experimental software: old
-formats are dropped, not carried along (`OLDEST_REV`).
+formats are dropped, not carried along (`OLDEST_REV`, now 89).

@@ -529,7 +529,8 @@ pub(crate) fn encode_stream_h(data: &[u8], depth: u32, hint: Option<(u32, u8)>) 
             return s;
         }
     }
-    if depth < MAX_DEPTH && data.len() >= 64 {
+    // (knob `unpack` off: the folder archive left the files packed, and so does this second look at its streams)
+    if depth < MAX_DEPTH && data.len() >= 64 && crate::knobs::cfg().unpack {
         if depth == 0 {
             crate::progress::phase_stream("scanning formats");
         }

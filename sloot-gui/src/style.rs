@@ -2,6 +2,10 @@
 
 use crate::settings::Theme;
 
+/// The mint green of the snake icon, and a darker shade of it that reads on light backgrounds.
+const MINT: egui::Color32 = egui::Color32::from_rgb(0x4F, 0xDE, 0xA9);
+const MINT_DARK: egui::Color32 = egui::Color32::from_rgb(0x0E, 0x7C, 0x5A);
+
 pub fn apply_theme(ctx: &egui::Context, theme: Theme) {
     let pref = match theme {
         Theme::System => egui::ThemePreference::System,
@@ -21,7 +25,15 @@ pub fn apply_theme(ctx: &egui::Context, theme: Theme) {
         s.visuals.menu_corner_radius = egui::CornerRadius::same(8);
         s.visuals.window_corner_radius = egui::CornerRadius::same(8);
     });
-    // Windows 11 dark: neutral greys with a light blue accent
+    // green accent in both themes (egui's own light theme is blue)
+    ctx.style_mut_of(egui::Theme::Light, |s| {
+        let v = &mut s.visuals;
+        v.selection.bg_fill = egui::Color32::from_rgb(184, 240, 218);
+        v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(8, 90, 66));
+        v.hyperlink_color = MINT_DARK;
+        v.text_cursor.stroke.color = MINT_DARK;
+    });
+    // Windows 11 dark: neutral greys with a light green accent
     ctx.style_mut_of(egui::Theme::Dark, |s| {
         let v = &mut s.visuals;
         v.panel_fill = egui::Color32::from_rgb(32, 32, 32);
@@ -36,15 +48,35 @@ pub fn apply_theme(ctx: &egui::Context, theme: Theme) {
         v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(80, 80, 80));
         v.widgets.active.bg_fill = egui::Color32::from_rgb(70, 70, 70);
         v.widgets.active.weak_bg_fill = egui::Color32::from_rgb(70, 70, 70);
-        v.selection.bg_fill = egui::Color32::from_rgb(0, 84, 133);
-        v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(96, 205, 255));
-        v.hyperlink_color = egui::Color32::from_rgb(96, 205, 255);
+        v.selection.bg_fill = egui::Color32::from_rgb(24, 100, 76);
+        v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(150, 240, 207));
+        v.hyperlink_color = MINT;
+        v.text_cursor.stroke.color = MINT;
     });
 }
 
-/// The accent colour (light blue on dark, a deeper blue on light).
+/// The accent colour: mint on dark, the darker shade on light.
 pub fn accent(ui: &egui::Ui) -> egui::Color32 {
-    if ui.visuals().dark_mode { egui::Color32::from_rgb(96, 205, 255) } else { egui::Color32::from_rgb(0, 103, 192) }
+    if ui.visuals().dark_mode { MINT } else { MINT_DARK }
+}
+
+/// A padlock `h` high in the text colour, drawn rather than taken from a font (the emoji looked squashed on Linux).
+pub fn padlock(ui: &mut egui::Ui, h: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(h * 0.8, h), egui::Sense::hover());
+    let color = ui.visuals().text_color();
+    let at = |x: f32, y: f32| egui::pos2(rect.left() + x * h, rect.top() + y * h);
+    let p = ui.painter();
+    // the shackle: two legs joined by a half circle
+    let (cx, cy, r) = (0.4, 0.31, 0.21);
+    let mut line = vec![at(cx - r, 0.52)];
+    line.extend((0..=12).map(|k| {
+        let a = std::f32::consts::PI * (1.0 + k as f32 / 12.0);
+        at(cx + r * a.cos(), cy + r * a.sin())
+    }));
+    line.push(at(cx + r, 0.52));
+    p.add(egui::Shape::line(line, egui::Stroke::new((h * 0.11).max(1.2), color)));
+    // the body
+    p.rect_filled(egui::Rect::from_min_max(at(0.06, 0.45), at(0.74, 0.98)), h * 0.1, color);
 }
 
 /// "1.4 MB"
@@ -102,30 +134,24 @@ pub fn file_name(p: &std::path::Path) -> String {
 }
 
 /// The window icon for a new window. Windows: none (an empty icon tells eframe not to set its own; `winicon` loads the
-/// exe's icons at the sizes the window asks for). Linux: the sloot icon.
+/// exe's icon at the sizes the window asks for). Linux: the sloot icon.
 pub fn icon() -> std::sync::Arc<egui::IconData> {
-    app_icon(false)
-}
-
-/// `icon`, with a padlock when `locked` (the main window while an encrypted archive is open; Linux).
-pub fn app_icon(locked: bool) -> std::sync::Arc<egui::IconData> {
     #[cfg(target_os = "linux")]
     {
-        static ICONS: [std::sync::OnceLock<std::sync::Arc<egui::IconData>>; 2] = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
-        ICONS[locked as usize].get_or_init(|| std::sync::Arc::new(render_icon(locked, 128).unwrap_or_default())).clone()
+        static ICON: std::sync::OnceLock<std::sync::Arc<egui::IconData>> = std::sync::OnceLock::new();
+        ICON.get_or_init(|| std::sync::Arc::new(render_icon(128).unwrap_or_default())).clone()
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = locked;
         std::sync::Arc::new(egui::IconData::default())
     }
 }
 
-/// The sloot icon at `px` x `px` (at most 256), from the 256 px pictures the Windows icons are made with
+/// The sloot icon at `px` x `px` (at most 256), from the 256 px picture the Windows icon is made with
 /// (`sloot/assets`, made from `docs/favicon.png`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn render_icon(locked: bool, px: u32) -> Option<egui::IconData> {
-    let png: &[u8] = if locked { include_bytes!("../../sloot/assets/sloot-locked-256.png") } else { include_bytes!("../../sloot/assets/sloot-256.png") };
+pub fn render_icon(px: u32) -> Option<egui::IconData> {
+    let png: &[u8] = include_bytes!("../../sloot/assets/sloot-256.png");
     let big = eframe::icon_data::from_png_bytes(png).ok()?;
     if px == 0 || px > big.width || big.width != big.height || big.rgba.len() != (big.width * big.height * 4) as usize {
         return None;
@@ -170,8 +196,27 @@ fn shrink(rgba: &[u8], from: u32, to: u32) -> Vec<u8> {
     out
 }
 
-pub const OK: egui::Color32 = egui::Color32::from_rgb(46, 160, 67);
+/// Success text ("Done", "OK"): the accent.
+pub fn ok(ui: &egui::Ui) -> egui::Color32 {
+    accent(ui)
+}
 pub const ERR: egui::Color32 = egui::Color32::from_rgb(218, 54, 51);
+
+/// Explanatory caption text under form controls (a step larger than egui's 10 pt small text so it reads easily).
+pub fn note(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).weak().size(12.0)
+}
+
+/// First non-empty line of a comment, with line count when there are multiple lines.
+pub fn comment_preview(comment: &str) -> String {
+    let lines: Vec<&str> = comment.lines().collect();
+    let first = lines.iter().find(|s| !s.trim().is_empty()).copied().unwrap_or("").trim();
+    if lines.len() > 1 {
+        format!("{first} ({} lines)", lines.len())
+    } else {
+        first.to_string()
+    }
+}
 
 /// Add system fonts as fallbacks, for symbols and for file names in other
 /// scripts (egui's own fonts cover Latin text only).
@@ -228,19 +273,17 @@ pub fn password_field(ui: &mut egui::Ui, secret: &mut crate::cli::Secret, shown:
 
 #[cfg(test)]
 mod icon_tests {
-    /// The icon pictures decode, at the sizes the window and the tray ask for.
+    /// The icon picture decodes, at the sizes the window and the tray ask for.
     #[test]
     fn icons_render() {
-        for locked in [false, true] {
-            for px in [16, 22, 24, 32, 48, 64, 128, 256] {
-                let i = super::render_icon(locked, px).expect("icon");
-                assert_eq!((i.width, i.height, i.rgba.len()), (px, px, (px * px * 4) as usize));
-                // the snake covers part of it and the corners are clear
-                assert!(i.rgba.chunks(4).any(|p| p[3] == 255) || px < 24);
-                assert_eq!(i.rgba[3], 0);
-            }
+        for px in [16, 22, 24, 32, 48, 64, 128, 256] {
+            let i = super::render_icon(px).expect("icon");
+            assert_eq!((i.width, i.height, i.rgba.len()), (px, px, (px * px * 4) as usize));
+            // the snake covers part of it and the corners are clear
+            assert!(i.rgba.chunks(4).any(|p| p[3] == 255) || px < 24);
+            assert_eq!(i.rgba[3], 0);
         }
-        assert!(super::render_icon(false, 300).is_none());
+        assert!(super::render_icon(300).is_none());
     }
 
     /// Shrinking keeps a flat colour flat and averages coverage.
@@ -251,5 +294,51 @@ mod icon_tests {
         // left half opaque white, right half clear: one pixel of half alpha, white
         let half: Vec<u8> = (0..4).flat_map(|i| if i % 2 == 0 { [255, 255, 255, 255] } else { [0, 0, 0, 0] }).collect();
         assert_eq!(super::shrink(&half, 2, 1), [255, 255, 255, 128]);
+    }
+}
+
+/// Keep tooltips inside the window drawing now: egui lets them be 500 wide and cuts them off at the edge of a
+/// narrower window (the progress window is 440). Called at the top of every window.
+pub fn fit_tooltips(ctx: &egui::Context) {
+    let w = (ctx.content_rect().width() - 24.0).clamp(120.0, 500.0);
+    if ctx.global_style().spacing.tooltip_width != w {
+        ctx.all_styles_mut(|s| s.spacing.tooltip_width = w);
+    }
+}
+
+#[cfg(test)]
+mod tooltip_tests {
+    /// Hover a line of the progress window with the text that was cut off: every piece of text drawn stays in it.
+    #[test]
+    fn tooltips_stay_inside_a_narrow_window() {
+        let ctx = egui::Context::default();
+        super::apply_theme(&ctx, crate::settings::Theme::Dark);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440.0, 248.0));
+        let tip = "10 blocks: 10 data, 0-67%
+unwrapping formats: 2.14 GB of 3.09 GB, still on linuxmint-22.3-cinnamon-64bit.iso (3.09 GB, 13:50)";
+        let (mut right, mut seen) = (0.0f32, false);
+        for frame in 0..40 {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            input.time = Some(frame as f64 * 0.1);
+            if frame == 2 {
+                input.events.push(egui::Event::PointerMoved(egui::pos2(20.0, 14.0)));
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                super::fit_tooltips(ui.ctx());
+                ui.label("10 blocks: 10 data, 0-67%").on_hover_text(tip);
+            });
+            for s in &out.shapes {
+                if let egui::Shape::Text(t) = &s.shape {
+                    if t.galley.text().starts_with("10 blocks") && t.galley.text().len() == tip.len() {
+                        seen = true;
+                        right = t.visual_bounding_rect().max.x;
+                    }
+                }
+            }
+            out.textures_delta.clear();
+        }
+        assert!(seen, "the tooltip never showed");
+        assert!(right <= screen.max.x, "tooltip text ends at {right}, the window at {}", screen.max.x);
     }
 }

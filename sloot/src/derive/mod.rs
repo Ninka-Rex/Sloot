@@ -205,7 +205,7 @@ fn unruns(b: &[u8]) -> Option<Vec<bool>> {
     let mut want = true;
     while !r.done() {
         let n = r.var().ok()? as usize;
-        if n > 1 << 28 {
+        if n > 1 << 28 || o.len() + n > 1 << 30 {
             return None;
         }
         o.resize(o.len() + n, want);

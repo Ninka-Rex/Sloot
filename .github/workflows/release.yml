@@ -98,12 +98,6 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
-      - name: Both systems in one zip
-        run: |
-          mkdir sloot-all-x64
-          for z in sloot-windows-x64.zip sloot-linux-x64.zip; do unzip -q "$z" -d sloot-all-x64; done
-          zip -qr sloot-all-x64.zip sloot-all-x64
-          rm -r sloot-all-x64
       - name: Checksums
         run: sha256sum sloot-*.zip > SHA256SUMS
       - uses: softprops/action-gh-release@v2

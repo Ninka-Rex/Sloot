@@ -21,6 +21,8 @@ pub mod qtlz4;
 pub mod bitcode;
 pub mod pdfpath;
 pub mod psd;
+pub mod xzenc;
+pub mod sevenenc;
 pub mod mcbits;
 pub mod tar;
 pub mod relzma;
@@ -88,6 +90,45 @@ thread_local! {
     /// Set while scanning a file whose streams are worth inflating whatever they expand to (Minecraft region files:
     /// every chunk is a zlib stream of sparse block arrays, 20-30x).
     static NOCAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the buffer being scanned does with its small `.xz` streams (`small_xz`).
+    static SMALL_XZ: std::cell::Cell<SmallXz> = const { std::cell::Cell::new(SmallXz::Judge) };
+}
+
+/// A buffer holding at least this many `.xz` streams is a container of small blocks (a squashfs filesystem has tens
+/// of thousands) ...
+const XZ_MANY: usize = 64;
+/// ... and its streams under this size are not judged one by one: each trial codes a block alone with a cold model,
+/// which cannot see what the blocks give together, and refused 1,167 of 1,169 on slices of a Linux install image
+/// (~97 % of the scan's time). `high` takes them all (15 to 50 % smaller than leaving them, exp 242); the quicker
+/// profiles leave them packed (0.4 % larger on a 120 MB slice than the trials gave, in a seventieth of the time).
+const XZ_SMALL: usize = 1 << 20;
+
+/// What to do with the small `.xz` streams of a buffer.
+#[derive(Clone, Copy, PartialEq)]
+enum SmallXz {
+    /// Few of them: each is judged like any stream.
+    Judge,
+    /// fast and normal: they stay packed.
+    Leave,
+    /// medium: only those that liblzma's encoder made (their plain data gives them back, exp 243).
+    Exact,
+    /// high: all of them.
+    Take,
+}
+
+/// The rule for `data`: `Judge` unless it holds many `.xz` streams (and always under `ultra`).
+fn small_xz(data: &[u8]) -> SmallXz {
+    let k = crate::knobs::cfg();
+    let many = || data.iter().enumerate().filter(|&(i, &b)| b == 0xfd && data[i..].starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00])).take(XZ_MANY).count() == XZ_MANY;
+    if (k.fast == 0 && k.lz.is_none()) || !many() {
+        SmallXz::Judge
+    } else if k.fast == 2 && k.lz.is_none() {
+        SmallXz::Take
+    } else if k.fast == 1 && k.lz.is_none() {
+        SmallXz::Exact
+    } else {
+        SmallXz::Leave
+    }
 }
 
 /// Speed profiles (knob dxmax): a deflate stream that expands more than dxmax times is left compressed. Highly
@@ -109,12 +150,71 @@ let m = crate::knobs::cfg().unpack_limit;
     txt * 100 >= n * 95
 }
 
+// ---- the scan's memory: zip bombs ----
+//
+// Every stream a scan opens keeps its unpacked data until the scan is done. `deflate::MAX_RATIO` stops the streams that
+// expand the most, but many streams just under it still add up: 400 entries of 100 MB make 40 GB. So the scan counts
+// what it holds, across all its workers, and past `scan_cap` it stops opening streams: the rest of the data stays
+// packed, which is always correct. (A file that comes near the cap is not a normal one; with it, which streams are
+// opened can depend on how the workers happened to run. The archive is valid either way.)
+
+/// Unpacked bytes the scan in progress holds, over all its workers.
+static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How many scans are running inside each other (a scan of the contents of a file found in a file).
+static SCAN_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CAP_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Counts the scans in progress, and clears `HELD` when the outermost one is done.
+struct ScanGuard;
+
+impl ScanGuard {
+    fn enter() -> Self {
+        use std::sync::atomic::Ordering::SeqCst;
+        if SCAN_DEPTH.fetch_add(1, SeqCst) == 0 {
+            HELD.store(0, SeqCst);
+            CAP_TOLD.store(false, SeqCst);
+        }
+        ScanGuard
+    }
+}
+
+impl Drop for ScanGuard {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if SCAN_DEPTH.fetch_sub(1, SeqCst) == 1 {
+            HELD.store(0, SeqCst);
+        }
+    }
+}
+
+/// The most unpacked data a scan of `len` bytes holds: 16 times the data (a whole file that unpacks to more than that
+/// is not an ordinary one: Office files and PDFs reach 5 to 10, game worlds 20 to 30 for their chunks only), 512 MB at
+/// least, and never more than a quarter of the memory budget (the blocks made of it are copied, and then coded).
+fn scan_cap(len: usize) -> u64 {
+    let wanted = (len as u64).saturating_mul(16).max(512 << 20);
+    wanted.min((crate::archive::mem_budget() / 4).max(512 << 20))
+}
+
+/// Add what a scan worker has found since the last call, and say whether the scan holds too much now.
+fn held_too_much(out: &[Seg], counted: &mut usize, len: usize) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let new: u64 = out[*counted..].iter().map(|s| s.plain.len() as u64).sum();
+    *counted = out.len();
+    let held = HELD.fetch_add(new, SeqCst) + new;
+    let cap = scan_cap(len);
+    let over = held > cap;
+    if over && !CAP_TOLD.swap(true, SeqCst) {
+        eprintln!("sloot: this data unpacks to more than {} MB, so the rest of it is kept packed", cap >> 20);
+    }
+    over
+}
+
 fn zlib_hdr_ok(a: u8, b: u8) -> bool {
     a & 0x0f == 8 && a >> 4 <= 7 && ((a as u32) << 8 | b as u32) % 31 == 0 && b & 0x20 == 0
 }
 
-/// Parse a zlib stream at z; returns (bytes used, plain, recon-without-kind).
-fn try_zlib(z: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
+/// Parse a zlib stream at z; returns (bytes used, parsed deflate stream, recon-without-kind).
+fn try_zlib_p(z: &[u8]) -> Option<(usize, deflate::Parsed, Vec<u8>)> {
     if z.len() < 8 || !zlib_hdr_ok(z[0], z[1]) {
         return None;
     }
@@ -134,17 +234,17 @@ fn try_zlib(z: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
     LAST.with(|l| l.set((st.toks, st.misses, st.cfg.level, st.cfg.mem)));
     let mut r = vec![z[0], z[1]];
     r.extend_from_slice(&d);
-    Some((end + 4, p.plain, r))
+    Some((end + 4, p, r))
 }
 
-fn try_raw(z: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
+fn try_raw_p(z: &[u8]) -> Option<(usize, deflate::Parsed, Vec<u8>)> {
     let p = deflate::inflate(z, MAX_OUT).ok()?;
     if !expansion_ok(p.used, &p.plain) {
         return None;
     }
     let (d, st) = redeflate::describe(&p, 15);
     LAST.with(|l| l.set((st.toks, st.misses, st.cfg.level, st.cfg.mem)));
-    Some((p.used, p.plain, d))
+    Some((p.used, p, d))
 }
 
 /// Rebuild many segments (plain, recon) on all cores; results in order. Re-deflating is the slow part of unpacking
@@ -178,10 +278,12 @@ pub fn rebuild_all(items: &[(&[u8], &[u8])]) -> Vec<Result<Vec<u8>, ()>> {
 /// spot (`implode_check`), and rebuilds only where that fails. Rebuilding is a fixed function of plain and recon, so
 /// this is the same check without doing the work twice (about 1 s of 9 for fastest on dev). Off while unpacking.
 static REBUILT: std::sync::Mutex<Option<std::collections::HashMap<[u8; 32], ([u8; 16], usize)>>> = std::sync::Mutex::new(None);
+static REBUILT_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Remember rebuilds from now on (packing).
 pub fn remember_rebuilds() {
     REBUILT.lock().unwrap().get_or_insert_with(Default::default);
+    REBUILT_ON.store(true, std::sync::atomic::Ordering::Release);
 }
 
 fn rebuilt_key(plain: &[u8], recon: &[u8]) -> [u8; 32] {
@@ -201,18 +303,16 @@ pub fn rebuilt_hash(d: &[u8]) -> [u8; 16] {
 
 /// What `plain` and `recon` rebuilt before (its hash and length), if they were rebuilt while packing.
 pub fn rebuilt_before(plain: &[u8], recon: &[u8]) -> Option<([u8; 16], usize)> {
-    if REBUILT.lock().unwrap().is_none() {
+    if !REBUILT_ON.load(std::sync::atomic::Ordering::Acquire) {
         return None;
     }
     let k = rebuilt_key(plain, recon);
     REBUILT.lock().unwrap().as_ref().and_then(|m| m.get(&k).copied())
 }
 
-/// Rebuild the original bytes of one segment.
-pub fn rebuild(plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
-    let out = rebuild_once(plain, recon)?;
-    if REBUILT.lock().unwrap().is_some() {
-        let (k, h) = (rebuilt_key(plain, recon), rebuilt_hash(&out));
+fn record_rebuilt(plain: &[u8], recon: &[u8], out: &[u8]) {
+    if REBUILT_ON.load(std::sync::atomic::Ordering::Acquire) {
+        let (k, h) = (rebuilt_key(plain, recon), rebuilt_hash(out));
         if let Some(m) = REBUILT.lock().unwrap().as_mut() {
             if m.len() >= 1 << 20 {
                 m.clear(); // (a bound on memory: only a lookup is lost)
@@ -220,7 +320,40 @@ pub fn rebuild(plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
             m.insert(k, (h, out.len()));
         }
     }
+}
+
+/// Rebuild the original bytes of one segment.
+pub fn rebuild(plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
+    let out = rebuild_once(plain, recon)?;
+    record_rebuilt(plain, recon, &out);
     Ok(out)
+}
+
+fn wrap_png_idat(z: &[u8], lens: &[usize]) -> Result<Vec<u8>, ()> {
+    if lens.iter().sum::<usize>() != z.len() {
+        return Err(());
+    }
+    let mut o = Vec::with_capacity(z.len() + 12 * lens.len());
+    let mut q = 0;
+    for &l in lens {
+        o.extend_from_slice(&(l as u32).to_be_bytes());
+        let st = o.len();
+        o.extend_from_slice(b"IDAT");
+        o.extend_from_slice(&z[q..q + l]);
+        let c = crc32(&o[st..]);
+        o.extend_from_slice(&c.to_be_bytes());
+        q += l;
+    }
+    Ok(o)
+}
+
+fn read_png_lens(r: &mut Rd) -> Result<Vec<usize>, ()> {
+    let n = r.var()? as usize;
+    let mut lens = Vec::with_capacity(n.min(1 << 16));
+    for _ in 0..n {
+        lens.push(r.var()? as usize);
+    }
+    Ok(lens)
 }
 
 fn rebuild_once(plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
@@ -232,27 +365,9 @@ fn rebuild_once(plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
         1 => rebuild_zlib(plain, &recon[1..]),
         2 => {
             let mut r = Rd { b: recon, p: 1 };
-            let n = r.var()? as usize;
-            let mut lens = Vec::with_capacity(n.min(1 << 16));
-            for _ in 0..n {
-                lens.push(r.var()? as usize);
-            }
+            let lens = read_png_lens(&mut r)?;
             let z = rebuild_zlib(plain, &recon[r.p..])?;
-            if lens.iter().sum::<usize>() != z.len() {
-                return Err(());
-            }
-            let mut o = Vec::with_capacity(z.len() + 12 * n);
-            let mut q = 0;
-            for l in lens {
-                o.extend_from_slice(&(l as u32).to_be_bytes());
-                let st = o.len();
-                o.extend_from_slice(b"IDAT");
-                o.extend_from_slice(&z[q..q + l]);
-                let c = crc32(&o[st..]);
-                o.extend_from_slice(&c.to_be_bytes());
-                q += l;
-            }
-            Ok(o)
+            wrap_png_idat(&z, &lens)
         }
         3 => Ok(plain.to_vec()),
         8 => crate::precomp::jpeg::rebuild(plain, &recon[1..]).ok_or(()),
@@ -341,6 +456,72 @@ fn rebuild_zlib(plain: &[u8], r: &[u8]) -> Result<Vec<u8>, ()> {
 
 fn accept(data: &[u8], pos: usize, clen: usize, plain: Vec<u8>, recon: Vec<u8>, out: &mut Vec<Seg>) -> bool {
     accept_h(data, pos, clen, plain, recon, out, None)
+}
+
+fn wrap_zlib_from_raw(plain: &[u8], raw_deflate: &[u8], r: &[u8]) -> Result<Vec<u8>, ()> {
+    if r.len() < 2 {
+        return Err(());
+    }
+    let mut o = Vec::with_capacity(2 + raw_deflate.len() + 4);
+    o.extend_from_slice(&r[..2]);
+    o.extend_from_slice(raw_deflate);
+    o.extend_from_slice(&adler32(plain).to_be_bytes());
+    Ok(o)
+}
+
+fn verify_deflate_recon(raw_deflate: &[u8], filtered_plain: &[u8], plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
+    match *recon.first().ok_or(())? {
+        0 => Ok(raw_deflate.to_vec()),
+        1 => wrap_zlib_from_raw(filtered_plain, raw_deflate, &recon[1..]),
+        2 => {
+            let mut r = Rd { b: recon, p: 1 };
+            let lens = read_png_lens(&mut r)?;
+            let z = wrap_zlib_from_raw(filtered_plain, raw_deflate, &recon[r.p..])?;
+            wrap_png_idat(&z, &lens)
+        }
+        4 => {
+            let mut r = Rd { b: recon, p: 1 };
+            let bpp = r.u8()? as usize;
+            let rb = r.var()? as usize;
+            if rb == 0 || plain.len() % rb != 0 {
+                return Err(());
+            }
+            let h = plain.len() / rb;
+            let f = r.bytes(h)?;
+            let refiltered = png_refilter(plain, f, rb, bpp).ok_or(())?;
+            if refiltered != filtered_plain {
+                return Err(());
+            }
+            verify_deflate_recon(raw_deflate, filtered_plain, &refiltered, &recon[r.p..])
+        }
+        _ => Err(()),
+    }
+}
+
+/// Fast accept for a deflate/zlib/PNG segment whose `Parsed` tokens were just obtained by inflating & describing:
+/// encodes from `parsed` directly instead of running `redeflate::Emu` a second time.
+fn accept_deflate(data: &[u8], pos: usize, clen: usize, parsed: &deflate::Parsed, plain: Vec<u8>, recon: Vec<u8>, out: &mut Vec<Seg>, hint: Option<(u32, u8)>) -> bool {
+    if clen < MIN_CLEN {
+        return false;
+    }
+    let (toks, misses, ..) = LAST.with(|l| l.get());
+    if misses * 200 > toks && !worth_expanding(&data[pos..pos + clen], &plain, &recon, hint) {
+        return false;
+    }
+    let Ok(raw_deflate) = deflate::encode_parts(&parsed.plain, &parsed.toks, &parsed.blocks, parsed.pad, parsed.pad_bits) else {
+        return false;
+    };
+    let Ok(built) = verify_deflate_recon(&raw_deflate, &parsed.plain, &plain, &recon) else {
+        return false;
+    };
+    if built == data[pos..pos + clen] {
+        debug_assert_eq!(rebuild(&plain, &recon).as_deref(), Ok(&data[pos..pos + clen]));
+        record_rebuilt(&plain, &recon, &built);
+        out.push(Seg { pos, clen, plain, recon, hint });
+        true
+    } else {
+        false
+    }
 }
 
 fn accept_h(data: &[u8], pos: usize, clen: usize, plain: Vec<u8>, recon: Vec<u8>, out: &mut Vec<Seg>, hint: Option<(u32, u8)>) -> bool {
@@ -528,13 +709,17 @@ pub fn find_r(data: &[u8], report: bool) -> Vec<Seg> {
     }
     let mut segs = scan_all(data, &code, report);
     // PDF content streams with outlined text: glyph coordinates made relative (kind 35 wraps the segment)
-    {
+    let cands: Vec<usize> = (0..segs.len()).filter(|&k| segs[k].hint.is_none() && segs[k].plain.len() >= 4096).collect();
+    if !cands.is_empty() {
         let wrapped: Vec<Option<(Vec<u8>, Vec<u8>)>> =
-            crate::archive::par_map(segs.len(), crate::knobs::threads(), |k| if segs[k].hint.is_none() { crate::precomp::pdfpath::wrap(&segs[k].plain, &segs[k].recon) } else { None });
-        for (s, w) in segs.iter_mut().zip(wrapped) {
+            crate::archive::par_map(cands.len(), crate::knobs::threads(), |j| {
+                let s = &segs[cands[j]];
+                crate::precomp::pdfpath::wrap(&s.plain, &s.recon)
+            });
+        for (k, w) in cands.into_iter().zip(wrapped) {
             if let Some((p, r)) = w {
-                s.plain = p;
-                s.recon = r;
+                segs[k].plain = p;
+                segs[k].recon = r;
             }
         }
     }
@@ -546,22 +731,31 @@ pub fn find_r(data: &[u8], report: bool) -> Vec<Seg> {
 /// result arrives at a position a worker also visited, that worker's segments from there on are the same ones.
 #[allow(non_snake_case)]
 fn scan_all(data: &[u8], code: &[(usize, usize, u32, u8)], report: bool) -> Vec<Seg> {
-    let n = data.len();
     let threads = crate::knobs::threads();
     // chunk size (exp 111): fixed 4 MB gave a 7.7 MB block of unwrapped PDF / zip contents two workers, and that
-    // block's nested scan ran alone at the end of corpus/dev (14 s): n / (threads x 4), at least 256 KB. The join
-    // below gives the same segments for any chunk size.
-    let CH: usize = (n / (threads * 4)).max(256 << 10);
+    // block's nested scan ran alone at the end of corpus/dev (14 s): n / (threads x 4), at least 256 KB. At most
+    // 4 MB (exp 243): a 3 GB disk image gave chunks of 64 MB, about a minute each when they hold thousands of .xz
+    // streams, and the last few ran alone. The join below gives the same segments for any chunk size.
+    scan_chunks(data, code, report, (data.len() / (threads * 4)).clamp(256 << 10, 4 << 20))
+}
+
+/// `scan_all` with the chunk size given.
+#[allow(non_snake_case)]
+fn scan_chunks(data: &[u8], code: &[(usize, usize, u32, u8)], report: bool, CH: usize) -> Vec<Seg> {
+    let _guard = ScanGuard::enter();
+    let n = data.len();
+    let threads = crate::knobs::threads();
     let mut out = Vec::new();
     let nocap = crate::knobs::cfg().unpack_limit > 0 && crate::derive::mcr::chunks(data).is_some();
+    let xz = small_xz(data);
     if n < 2 * CH || threads < 2 {
-        scan(data, code, 0, n, &mut out, report, nocap);
+        scan(data, code, 0, n, &mut out, report, (nocap, xz));
         return out;
     }
     let chunks = n.div_ceil(CH);
     let mut res: Vec<(Vec<Seg>, usize)> = crate::archive::par_map(chunks, threads, |k| {
         let mut o = Vec::new();
-        let e = scan(data, code, k * CH, ((k + 1) * CH).min(n), &mut o, report, nocap);
+        let e = scan(data, code, k * CH, ((k + 1) * CH).min(n), &mut o, report, (nocap, xz));
         (o, e)
     });
     let mut i = 0;
@@ -574,7 +768,7 @@ fn scan_all(data: &[u8], code: &[(usize, usize, u32, u8)], report: bool) -> Vec<
             i = end;
         } else {
             // inside something a worker started mid-way took for a segment: step on until the two agree again
-            i = scan(data, code, i, i + 1, &mut out, false, nocap);
+            i = scan(data, code, i, i + 1, &mut out, false, (nocap, xz));
         }
     }
     out
@@ -582,13 +776,15 @@ fn scan_all(data: &[u8], code: &[(usize, usize, u32, u8)], report: bool) -> Vec<
 
 /// One pass over data[start..], until the position reaches `stop` (a segment may end beyond it). Returns the end
 /// position. Segments are appended to `out`.
-fn scan(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, stop: usize, out: &mut Vec<Seg>, report: bool, nocap: bool) -> usize {
+fn scan(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, stop: usize, out: &mut Vec<Seg>, report: bool, (nocap, xz): (bool, SmallXz)) -> usize {
     memo_clear();
     MEMO_ON.with(|m| m.set(data.len() < 512 << 10));
     NOCAP.with(|c| c.set(nocap));
+    SMALL_XZ.with(|c| c.set(xz));
     let before = out.len();
     let e = scan_capped(data, ranges, start, stop, out, report);
     NOCAP.with(|c| c.set(false));
+    SMALL_XZ.with(|c| c.set(SmallXz::Judge));
     // a segment's buffers keep only what they hold: a reader that sized one from the data after it would otherwise
     // keep that reservation for as long as the segment lives (sloot-lab: ~450 MB per bitcode member, 180 GB)
     for s in &mut out[before..] {
@@ -602,14 +798,52 @@ fn scan(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, stop: usi
     e
 }
 
+const FIRST_BYTE: [bool; 256] = {
+    let mut t = [false; 256];
+    let exact = [0x00u8, 0x0C, 0x1F, 0x37, 0x89, 0xE3, 0xFD, 0xFF, b'8', b'B', b'F', b'G', b'P', b'R', b'e', b'+', b'/'];
+    let mut i = 0;
+    while i < exact.len() {
+        t[exact[i] as usize] = true;
+        i += 1;
+    }
+    // zlib_hdr_ok: a & 0x0f == 8 && a >> 4 <= 7
+    let mut c = 0x08usize;
+    while c <= 0x78 {
+        t[c] = true;
+        c += 0x10;
+    }
+    // b64::is_char remaining ASCII ranges
+    let mut b = b'0';
+    while b <= b'9' {
+        t[b as usize] = true;
+        b += 1;
+    }
+    let mut b = b'A';
+    while b <= b'Z' {
+        t[b as usize] = true;
+        b += 1;
+    }
+    let mut b = b'a';
+    while b <= b'z' {
+        t[b as usize] = true;
+        b += 1;
+    }
+    t
+};
+
 fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, stop: usize, out: &mut Vec<Seg>, report: bool) -> usize {
     let n = data.len();
     let mut i = start;
     let mut code: Vec<(usize, usize, u32, u8)> = ranges.iter().rev().copied().filter(|r| r.0 >= start).collect();
     let mut told = start;
-    let (want_jpeg, want_mp3) = (crate::knobs::cfg().jpeg, crate::knobs::cfg().mp3);
+    let cfg = crate::knobs::cfg();
+    let (want_jpeg, want_mp3, slow) = (cfg.jpeg, cfg.mp3, cfg.slow_formats);
     let mut pending_lzma: Vec<crate::precomp::sevenz::LzmaSeg> = Vec::new();
+    let mut counted = out.len();
     while i + 8 <= n && (i < stop || !pending_lzma.is_empty()) {
+        if held_too_much(out, &mut counted, n) {
+            return n;
+        }
         if i >= stop {
             let next_off = pending_lzma.last().unwrap().off;
             if next_off > i {
@@ -624,8 +858,20 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
             if i == seg.off {
                 pending_lzma.pop();
                 if out.last().is_none_or(|p| p.pos + p.clen <= i) && i + seg.clen <= n {
-                    if let Some((plain, recon)) = crate::precomp::relzma::describe(&data[i..i + seg.clen], seg.spec) {
-                        LAST.with(|l| l.set((1, 1, 0, 0)));
+                    // a small stream among many is taken where liblzma's encoder made it (its plain data alone gives
+                    // it back), and by the quicker profiles only then
+                    let small = seg.clen < XZ_SMALL;
+                    let mode = SMALL_XZ.with(|c| c.get());
+                    if let Some((plain, recon)) = crate::precomp::relzma::describe_with(&data[i..i + seg.clen], seg.spec, small && mode == SmallXz::Exact) {
+                        if crate::precomp::relzma::last_was_exact() {
+                            // (made again from `plain` and found equal while describing)
+                            out.push(Seg { pos: i, clen: seg.clen, plain, recon, hint: None });
+                            i += seg.clen;
+                            continue;
+                        }
+                        // (misses 0: no trial, see `small_xz`; the rebuild is still compared)
+                        let take = small && mode == SmallXz::Take;
+                        LAST.with(|l| l.set((1, !take as _, 0, 0)));
                         if accept(data, i, seg.clen, plain, recon, out) {
                             i += seg.clen;
                             continue;
@@ -641,8 +887,6 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
             crate::progress::scanned((i - told) as u64);
             told = i;
         }
-        LAST.with(|l| l.set((0, 0, 0, 0)));
-        crate::precomp::relzma::clear_last_chunks();
         while code.last().is_some_and(|r| r.0 < i) {
             code.pop();
         }
@@ -675,8 +919,26 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
                 }
             }
         }
+        if i > 0 {
+            let next_pending = pending_lzma.last().map_or(usize::MAX, |s| s.off);
+            let next_code = code.last().map_or(usize::MAX, |r| r.0);
+            let lim = stop.min(next_pending).min(next_code).min(n - 7);
+            if data[i] == 0 && i + 8 <= lim && data[i..i + 8] == [0u8; 8] {
+                let mut p = i + 8;
+                while p + 8 <= lim && data[p..p + 8] == [0u8; 8] {
+                    p += 8;
+                }
+                i = p - 3;
+                continue;
+            }
+            if !FIRST_BYTE[data[i] as usize] {
+                i += 1;
+                continue;
+            }
+        }
+        LAST.with(|l| l.set((0, 0, 0, 0)));
+        crate::precomp::relzma::clear_last_chunks();
         let w = &data[i..];
-        let slow = crate::knobs::cfg().slow_formats;
         // Standalone .lzma at offset 0 (kind 40)
         if i == 0 && slow {
             if let Some(seg) = crate::precomp::sevenz::scan_lzma_whole(data) {
@@ -692,7 +954,10 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
         // 7z archive or .xz stream (kind 40): queue each inner LZMA1/LZMA2 payload so container framing stays in main
         if slow && ((w[0] == 0x37 && w[1] == 0x7a && w[2] == 0xbc && w[3] == 0xaf && w[4] == 0x27 && w[5] == 0x1c) || (w[0] == 0xfd && w[1] == 0x37 && w[2] == 0x7a && w[3] == 0x58 && w[4] == 0x5a && w[5] == 0x00)) {
             let found = if w[0] == 0x37 { crate::precomp::sevenz::scan_7z(w) } else { crate::precomp::sevenz::scan_xz(w) };
-            if let Some((_, segs)) = found {
+            // (a small one among many stays packed under fast and normal; the position still moves on by 6, as the join
+            // of the parallel scan needs the same steps from every start)
+            let left = |used: usize| w[0] == 0xfd && used < XZ_SMALL && SMALL_XZ.with(|c| c.get()) == SmallXz::Leave;
+            if let Some((_, segs)) = found.filter(|f| !left(f.0)) {
                 for seg in segs {
                     let abs_off = i + seg.off;
                     if abs_off + seg.clen <= n {
@@ -926,10 +1191,10 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
             let el = u16::from_le_bytes([w[28], w[29]]) as usize;
             let st = i + 30 + nl + el;
             if st < n {
-                if let Some((used, plain, d)) = try_raw(&data[st..]) {
+                if let Some((used, parsed, d)) = try_raw_p(&data[st..]) {
                     let mut recon = vec![0u8];
                     recon.extend_from_slice(&d);
-                    if accept(data, st, used, plain, recon, out) {
+                    if accept_deflate(data, st, used, &parsed, parsed.plain.clone(), recon, out, None) {
                         i = st + used;
                         continue;
                     }
@@ -953,34 +1218,34 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
                 st += 2;
             }
             if st < w.len() && flg & 0xe0 == 0 {
-                if let Some((used, plain, d)) = try_raw(&w[st..]) {
+                if let Some((used, parsed, d)) = try_raw_p(&w[st..]) {
                     let mut recon = vec![0u8];
                     recon.extend_from_slice(&d);
-                    if accept(data, i + st, used, plain, recon, out) {
+                    if accept_deflate(data, i + st, used, &parsed, parsed.plain.clone(), recon, out, None) {
                         i = i + st + used;
                         continue;
                     }
                 }
             }
         } else if zlib_hdr_ok(w[0], w[1]) {
-            if let Some((used, plain, rz)) = try_zlib(w) {
+            if let Some((used, parsed, rz)) = try_zlib_p(w) {
                 let mut recon = vec![1u8];
                 recon.extend_from_slice(&rz);
                 let before = &data[i.saturating_sub(1024)..i];
-                if let Some((rb, ch)) = pdf_predictor_geom(before, plain.len()) {
-                    if let Some((px, fl)) = png_unfilter(&plain, rb, ch) {
+                if let Some((rb, ch)) = pdf_predictor_geom(before, parsed.plain.len()) {
+                    if let Some((px, fl)) = png_unfilter(&parsed.plain, rb, ch) {
                         let mut r4 = vec![4u8, ch as u8];
                         put_var(&mut r4, rb as u64);
                         r4.extend_from_slice(&fl);
                         r4.extend_from_slice(&recon);
-                        if accept_h(data, i, used, px, r4, out, Some((rb as u32, ch as u8))) {
+                        if accept_deflate(data, i, used, &parsed, px, r4, out, Some((rb as u32, ch as u8))) {
                             i += used;
                             continue;
                         }
                     }
                 }
-                let hint = pdf_image_hint(before, plain.len());
-                if accept_h(data, i, used, plain, recon, out, hint) {
+                let hint = pdf_image_hint(before, parsed.plain.len());
+                if accept_deflate(data, i, used, &parsed, parsed.plain.clone(), recon, out, hint) {
                     i += used;
                     continue;
                 }
@@ -992,4 +1257,55 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
         crate::progress::scanned((i.min(n) - told.min(i.min(n))) as u64);
     }
     i
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    /// The parallel scan gives the same segments whatever the chunk size. Real data: the first `SLOOT_SCAN_MB`
+    /// megabytes of the file `SLOOT_SCAN_FILE` (a piece of a disk image full of .xz streams), when both are set.
+    #[test]
+    fn chunk_size_does_not_change_the_segments() {
+        let (Ok(path), Ok(mb)) = (std::env::var("SLOOT_SCAN_FILE"), std::env::var("SLOOT_SCAN_MB")) else { return };
+        let mut d = std::fs::read(path).unwrap();
+        d.truncate(mb.parse::<usize>().unwrap() << 20);
+        let key = |v: &[super::Seg]| v.iter().map(|s| (s.pos, s.clen, s.hint, s.recon.clone(), crate::precomp::rebuilt_hash(&s.plain))).collect::<Vec<_>>();
+        let t = std::time::Instant::now();
+        let want = key(&super::scan_chunks(&d, &[], false, 1 << 30));
+        let serial = t.elapsed();
+        assert!(!want.is_empty());
+        let mut times = Vec::new();
+        for ch in [256 << 10, 1 << 20, 4 << 20, 16 << 20] {
+            let t = std::time::Instant::now();
+            let got = key(&super::scan_chunks(&d, &[], false, ch));
+            times.push((ch >> 10, t.elapsed().as_secs_f64()));
+            assert!(got == want, "chunk {ch} differs");
+        }
+        println!("SCAN {} segments identical for every chunk size; serial {:.1} s; (KB, s) {:?}", want.len(), serial.as_secs_f64(), times);
+    }
+}
+
+#[cfg(test)]
+mod bomb_tests {
+    use super::*;
+
+    #[test]
+    fn the_scan_cap_has_a_floor_and_follows_the_input() {
+        assert_eq!(scan_cap(0), 512 << 20);
+        assert_eq!(scan_cap(1 << 20), 512 << 20);
+        assert!(scan_cap(1 << 30) >= scan_cap(64 << 20));
+        assert!(scan_cap(usize::MAX) <= (crate::archive::mem_budget() / 4).max(512 << 20));
+    }
+
+    #[test]
+    fn the_guard_counts_what_workers_found_once() {
+        let seg = |n: usize| Seg { pos: 0, clen: 30, plain: vec![0; n], recon: Vec::new(), hint: None };
+        let _g = ScanGuard::enter();
+        let out = vec![seg(1000), seg(2000)];
+        let mut counted = 0;
+        assert!(!held_too_much(&out, &mut counted, 1 << 20));
+        assert_eq!(counted, 2);
+        let before = HELD.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(!held_too_much(&out, &mut counted, 1 << 20));
+        assert_eq!(HELD.load(std::sync::atomic::Ordering::SeqCst), before, "nothing new, nothing added");
+    }
 }

@@ -1,7 +1,7 @@
 //! Where and how urgently sloot runs: process priority and which kind of core it may use.
 //!
 //! Environment (set by the GUI, or by hand): `SLOOT_PRIORITY=normal|low|idle` and
-//! `SLOOT_CORES=all|p|e|lpe` (performance cores; efficiency cores; the low-power "ultra efficiency" cores some
+//! `SLOOT_CORES=all|p|e|lpe` (performance cores; efficiency cores; the "low power efficiency" cores some
 //! chips have, like Intel Core Ultra's two LP-E cores). On a chip with one kind of core, `SLOOT_CORES` does nothing.
 //! The worker count (`knobs::threads`) follows the cores allowed, so `e` on an 8-E-core chip runs 8 workers.
 //! Archives do not depend on any of this.

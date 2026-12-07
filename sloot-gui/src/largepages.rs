@@ -78,7 +78,7 @@ mod lin {
             }
             match mode {
                 Thp::Always | Thp::Madvise => {
-                    ui.colored_label(crate::style::OK, "Available: sloot uses them for big jobs.");
+                    ui.colored_label(crate::style::ok(ui), "Available: sloot uses them for big jobs.");
                 }
                 Thp::Never => {
                     ui.label("Off on this system. An administrator can turn them on with this command:");
@@ -251,7 +251,7 @@ try {
                 changed = true;
             }
             if present {
-                ui.colored_label(crate::style::OK, "Available: sloot uses them for big jobs.");
+                ui.colored_label(crate::style::ok(ui), "Available: sloot uses them for big jobs.");
             } else {
                 ui.label("Not available yet: this account does not hold the Windows right \"Lock pages in memory\" in its current sign-in.");
                 ui.horizontal(|ui| {

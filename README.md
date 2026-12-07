@@ -42,7 +42,6 @@ Get the latest release from the [Releases page](https://github.com/Ninka-Rex/Slo
 |---|---|
 | [sloot for Windows](https://github.com/Ninka-Rex/Sloot/releases/latest/download/sloot-windows-x64.zip) | `sloot` and `sloot-gui`, 64-bit |
 | [sloot for Linux](https://github.com/Ninka-Rex/Sloot/releases/latest/download/sloot-linux-x64.zip) | `sloot` and `sloot-gui`, 64-bit |
-| [Windows and Linux](https://github.com/Ninka-Rex/Sloot/releases/latest/download/sloot-all-x64.zip) | both in one zip |
 
 ## Usage
 

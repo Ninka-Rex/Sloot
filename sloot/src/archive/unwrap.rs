@@ -155,7 +155,9 @@ pub(super) fn explode_inner(data: &[u8], ext: &str, zip: bool) -> (Vec<u8>, Vec<
     // zip members (raw deflate streams): checksum and size fields are regenerated from the data
     let mut zflags = vec![0u8; segs.len()];
     let mut patched: Option<Vec<u8>> = None;
-    if zip && data.windows(4).any(|w| w == b"PK\x03\x04") {
+    // (only deflate streams get zip fields: without one there is nothing to look for, and a disk image of 3 GB is
+    // not read through for it)
+    if zip && segs.iter().any(|s| s.hint.is_none() && s.recon.first() == Some(&0)) && data.windows(4).any(|w| w == b"PK\x03\x04") {
         let zs: Vec<(usize, usize, u32, usize)> =
             segs.iter().map(|s| if s.hint.is_none() && s.recon.first() == Some(&0) { (s.pos, s.clen, crc32(&s.plain), s.plain.len()) } else { (0, 0, 0, 0) }).collect();
         let mut d2 = data.to_vec();
@@ -169,6 +171,9 @@ pub(super) fn explode_inner(data: &[u8], ext: &str, zip: bool) -> (Vec<u8>, Vec<
     let (mut main, mut plains, mut recons, mut typed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut table = Vec::new();
     let mut plain_from = 0u64; // compressed bytes the shared plain unit was inflated from
+    // the shared plain unit is built at its final size: growing it by doubling copied it again and again and held up to
+    // twice its size (8 GB of unwrapped squashfs)
+    let plain_total: usize = segs.iter().filter(|s| s.hint.is_none()).map(|s| s.plain.len()).sum();
     put_var(&mut table, segs.len() as u64);
     let mut last = 0;
     for (k, s) in segs.into_iter().enumerate() {
@@ -185,12 +190,15 @@ pub(super) fn explode_inner(data: &[u8], ext: &str, zip: bool) -> (Vec<u8>, Vec<
                 let k = if grp && matches!(h, (0, 0xE0..=0xE2)) && small(&s.plain) { class(&format!("x{:x}", h.1)) } else { None };
                 typed.push(Unit { user: s.clen as u64, data: s.plain, key: k, depth: MAX_DEPTH, hint: Some(h) })
             }
-            None if plains.is_empty() => {
+            None if plains.is_empty() && s.plain.len() == plain_total => {
                 plain_from += s.clen as u64;
-                plains = s.plain
+                plains = s.plain // (the only one: no copy)
             }
             None => {
                 plain_from += s.clen as u64;
+                if plains.capacity() == 0 {
+                    plains.reserve_exact(plain_total);
+                }
                 plains.extend_from_slice(&s.plain)
             }
         }

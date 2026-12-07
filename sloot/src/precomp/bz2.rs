@@ -12,7 +12,7 @@
 use bzip2::{Action, Compress, Compression, Decompress, Status};
 
 /// Streams whose decoded size passes this are left alone (memory: input + output + the check's copy).
-const MAX_PLAIN: usize = 1 << 30;
+const MAX_PLAIN: usize = 1 << 28;
 
 fn encode(plain: &[u8], level: u32) -> Option<Vec<u8>> {
     let mut c = Compress::new(Compression::new(level), 30);
@@ -43,9 +43,14 @@ pub fn analyse(w: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
         }
         let (i0, o0) = (d.total_in(), plain.len());
         match d.decompress_vec(&w[i0 as usize..], &mut plain).ok()? {
-            Status::StreamEnd => break,
+            Status::StreamEnd => {
+                if plain.len() > MAX_PLAIN || !super::deflate::within_ratio(plain.len(), d.total_in() as usize) {
+                    return None;
+                }
+                break;
+            }
             _ => {
-                if plain.len() > MAX_PLAIN || (d.total_in() == i0 && plain.len() == o0 && plain.capacity() > plain.len()) {
+                if plain.len() > MAX_PLAIN || !super::deflate::within_ratio(plain.len(), d.total_in() as usize) || (d.total_in() == i0 && plain.len() == o0 && plain.capacity() > plain.len()) {
                     return None; // too large, or truncated
                 }
             }
@@ -69,6 +74,16 @@ pub fn rebuild(plain: &[u8], recon: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_that_expands_too_much_is_left_packed() {
+        // 4 MB of one repeated line: about 1,300 bytes of bzip2, three thousand to one
+        let text: Vec<u8> = b"the same line again and again
+".iter().copied().cycle().take(4_000_000).collect();
+        let z = encode(&text, 9).unwrap();
+        assert!(z.len() * super::super::deflate::MAX_RATIO < text.len());
+        assert!(analyse(&z).is_none());
+    }
 
     #[test]
     fn round_trip() {

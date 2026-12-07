@@ -20,13 +20,7 @@ pub fn analyse(d: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
     if d.len() < 1024 {
         return None;
     }
-    let lf = d.iter().filter(|&&b| b == b'\n').count();
-    let crlf = d.windows(2).filter(|w| w == b"\r\n").count();
-    // the saving is ~0.02-0.045 bytes per line end against ~100 bytes of segment overhead: long, consistent files only
-    if crlf < 2500 || (lf - crlf) * 100 > lf {
-        return None;
-    }
-    // text only: mostly printable (the CR removal would also be exact on binary data, but pointless)
+    // text only: mostly printable (check the sampled prefix before scanning the whole stream for line ends)
     let step = (d.len() / 65536).max(1);
     let (mut n, mut t) = (0usize, 0usize);
     for &b in d.iter().step_by(step) {
@@ -34,6 +28,19 @@ pub fn analyse(d: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
         t += (b == 9 || b == 10 || b == 13 || (32..127).contains(&b) || b >= 0xC2) as usize;
     }
     if t * 100 < n * 90 {
+        return None;
+    }
+    let (mut lf, mut crlf) = (0usize, 0usize);
+    for (i, &b) in d.iter().enumerate() {
+        if b == b'\n' {
+            lf += 1;
+            if i > 0 && d[i - 1] == b'\r' {
+                crlf += 1;
+            }
+        }
+    }
+    // the saving is ~0.02-0.045 bytes per line end against ~100 bytes of segment overhead: long, consistent files only
+    if crlf < 2500 || (lf - crlf) * 100 > lf {
         return None;
     }
     let mut plain = Vec::with_capacity(d.len() - crlf);

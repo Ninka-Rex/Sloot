@@ -45,7 +45,7 @@ impl ksni::Tray for Item {
         [22, 32, 48]
             .into_iter()
             .filter_map(|n| {
-                let i = crate::style::render_icon(false, n)?;
+                let i = crate::style::render_icon(n)?;
                 // ARGB, high byte first
                 let data = i.rgba.chunks_exact(4).flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
                 Some(ksni::Icon { width: n as i32, height: n as i32, data })

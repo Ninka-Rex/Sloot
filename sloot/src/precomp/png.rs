@@ -14,6 +14,7 @@ pub(crate) fn paeth(a: i32, b: i32, c: i32) -> i32 {
     }
 }
 
+#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn png_pred(f: u8, a: i32, b: i32, c: i32) -> i32 {
     match f {
@@ -33,17 +34,62 @@ pub(crate) fn png_unfilter(d: &[u8], rb: usize, bpp: usize) -> Option<(Vec<u8>, 
     let h = d.len() / (rb + 1);
     let mut px = vec![0u8; h * rb];
     let mut fl = Vec::with_capacity(h);
+    let split = bpp.min(rb);
     for y in 0..h {
+        let src = &d[y * (rb + 1) + 1..y * (rb + 1) + 1 + rb];
         let f = d[y * (rb + 1)];
         if f > 4 {
             return None;
         }
         fl.push(f);
-        for x in 0..rb {
-            let a = if x >= bpp { px[y * rb + x - bpp] as i32 } else { 0 };
-            let b = if y > 0 { px[(y - 1) * rb + x] as i32 } else { 0 };
-            let c = if x >= bpp && y > 0 { px[(y - 1) * rb + x - bpp] as i32 } else { 0 };
-            px[y * rb + x] = (d[y * (rb + 1) + 1 + x] as i32 + png_pred(f, a, b, c)) as u8;
+        let (prev_rows, cur_rows) = px.split_at_mut(y * rb);
+        let dst = &mut cur_rows[..rb];
+        let prev = if y > 0 { Some(&prev_rows[(y - 1) * rb..]) } else { None };
+        match (f, prev) {
+            (0, _) => dst.copy_from_slice(src),
+            (1, _) => {
+                dst[..split].copy_from_slice(&src[..split]);
+                for x in split..rb {
+                    dst[x] = src[x].wrapping_add(dst[x - bpp]);
+                }
+            }
+            (2, None) => dst.copy_from_slice(src),
+            (2, Some(p)) => {
+                for x in 0..rb {
+                    dst[x] = src[x].wrapping_add(p[x]);
+                }
+            }
+            (3, None) => {
+                dst[..split].copy_from_slice(&src[..split]);
+                for x in split..rb {
+                    dst[x] = src[x].wrapping_add(dst[x - bpp] >> 1);
+                }
+            }
+            (3, Some(p)) => {
+                for x in 0..split {
+                    dst[x] = src[x].wrapping_add(p[x] >> 1);
+                }
+                for x in split..rb {
+                    dst[x] = src[x].wrapping_add(((dst[x - bpp] as u32 + p[x] as u32) >> 1) as u8);
+                }
+            }
+            (_, None) => {
+                dst[..split].copy_from_slice(&src[..split]);
+                for x in split..rb {
+                    dst[x] = src[x].wrapping_add(dst[x - bpp]);
+                }
+            }
+            (_, Some(p)) => {
+                for x in 0..split {
+                    dst[x] = src[x].wrapping_add(p[x]);
+                }
+                for x in split..rb {
+                    let a = dst[x - bpp] as i32;
+                    let b = p[x] as i32;
+                    let c = p[x - bpp] as i32;
+                    dst[x] = src[x].wrapping_add(paeth(a, b, c) as u8);
+                }
+            }
         }
     }
     Some((px, fl))
@@ -51,18 +97,60 @@ pub(crate) fn png_unfilter(d: &[u8], rb: usize, bpp: usize) -> Option<(Vec<u8>, 
 
 pub(crate) fn png_refilter(px: &[u8], fl: &[u8], rb: usize, bpp: usize) -> Option<Vec<u8>> {
     let h = px.len() / rb;
-    let mut o = Vec::with_capacity(h * (rb + 1));
+    let mut o = vec![0u8; h * (rb + 1)];
+    let split = bpp.min(rb);
     for y in 0..h {
         let f = fl[y];
         if f > 4 {
             return None;
         }
-        o.push(f);
-        for x in 0..rb {
-            let a = if x >= bpp { px[y * rb + x - bpp] as i32 } else { 0 };
-            let b = if y > 0 { px[(y - 1) * rb + x] as i32 } else { 0 };
-            let c = if x >= bpp && y > 0 { px[(y - 1) * rb + x - bpp] as i32 } else { 0 };
-            o.push((px[y * rb + x] as i32 - png_pred(f, a, b, c)) as u8);
+        let src = &px[y * rb..(y + 1) * rb];
+        let prev = if y > 0 { Some(&px[(y - 1) * rb..y * rb]) } else { None };
+        let row = &mut o[y * (rb + 1)..(y + 1) * (rb + 1)];
+        row[0] = f;
+        let dst = &mut row[1..];
+        match (f, prev) {
+            (0, _) => dst.copy_from_slice(src),
+            (1, _) => {
+                dst[..split].copy_from_slice(&src[..split]);
+                for x in split..rb {
+                    dst[x] = src[x].wrapping_sub(src[x - bpp]);
+                }
+            }
+            (2, None) => dst.copy_from_slice(src),
+            (2, Some(p)) => {
+                for x in 0..rb {
+                    dst[x] = src[x].wrapping_sub(p[x]);
+                }
+            }
+            (3, None) => {
+                dst[..split].copy_from_slice(&src[..split]);
+                for x in split..rb {
+                    dst[x] = src[x].wrapping_sub(src[x - bpp] >> 1);
+                }
+            }
+            (3, Some(p)) => {
+                for x in 0..split {
+                    dst[x] = src[x].wrapping_sub(p[x] >> 1);
+                }
+                for x in split..rb {
+                    dst[x] = src[x].wrapping_sub(((src[x - bpp] as u32 + p[x] as u32) >> 1) as u8);
+                }
+            }
+            (_, None) => {
+                dst[..split].copy_from_slice(&src[..split]);
+                for x in split..rb {
+                    dst[x] = src[x].wrapping_sub(src[x - bpp]);
+                }
+            }
+            (_, Some(p)) => {
+                for x in 0..split {
+                    dst[x] = src[x].wrapping_sub(p[x]);
+                }
+                for x in split..rb {
+                    dst[x] = src[x].wrapping_sub(paeth(src[x - bpp] as i32, p[x] as i32, p[x - bpp] as i32) as u8);
+                }
+            }
         }
     }
     Some(o)
@@ -107,7 +195,7 @@ pub(crate) fn try_png(data: &[u8], i: usize, out: &mut Vec<Seg>) -> Option<usize
                 z.extend_from_slice(&data[q + 8..q + 8 + l]);
                 q += 12 + l;
             }
-            let (used, plain, rz) = try_zlib(&z)?;
+            let (used, parsed, rz) = try_zlib_p(&z)?;
             if used != z.len() {
                 return None;
             }
@@ -118,16 +206,16 @@ pub(crate) fn try_png(data: &[u8], i: usize, out: &mut Vec<Seg>) -> Option<usize
             }
             recon.extend_from_slice(&rz);
             if let Some((rb, ch)) = geom {
-                if let Some((px, fl)) = png_unfilter(&plain, rb, ch) {
+                if let Some((px, fl)) = png_unfilter(&parsed.plain, rb, ch) {
                     let mut r4 = vec![4u8, ch as u8];
                     put_var(&mut r4, rb as u64);
                     r4.extend_from_slice(&fl);
                     r4.extend_from_slice(&recon);
-                    accept_h(data, start, q - start, px, r4, out, Some((rb as u32, ch as u8)));
+                    accept_deflate(data, start, q - start, &parsed, px, r4, out, Some((rb as u32, ch as u8)));
                     return Some(q);
                 }
             }
-            accept(data, start, q - start, plain, recon, out);
+            accept_deflate(data, start, q - start, &parsed, parsed.plain.clone(), recon, out, None);
             return Some(q);
         }
         if ty == b"IEND" {

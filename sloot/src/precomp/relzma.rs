@@ -5,8 +5,16 @@
 //! runs and miss payloads in columnar sections so `sloot` compresses both the unpacked payload and the token
 //! corrections while `rebuild` reproduces the original LZMA1/LZMA2 bytes bit-for-bit.
 
+use super::sevenenc;
+
 const KIND_LZMA: u8 = 40;
 const RECON_VER: u8 = 1;
+/// recon[1] of a stream that liblzma's encoder makes exactly (`xzenc`): recon = 40, 2, the preset code, the dictionary
+/// size. The plain data alone gives the stream back.
+const RECON_EXACT: u8 = 2;
+/// recon[1] of a stream that 7-Zip's encoder makes exactly (`sevenenc`): recon = 40, 3, then the settings
+/// (`sevenenc::Recipe`). The plain data alone gives the stream back.
+const RECON_SEVEN: u8 = 3;
 const FLAG_LZMA2: u8 = 1;
 const FLAG_END: u8 = 2;
 
@@ -16,7 +24,13 @@ const PRED_DEPTH: usize = 8;
 const PRED_DEPTH_V1: usize = 32;
 
 thread_local! {
+    static EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LAST_CHUNKS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Was the stream `describe` looked at last made by liblzma's encoder (and checked to come back from its plain data)?
+pub(crate) fn last_was_exact() -> bool {
+    EXACT.with(|e| e.get())
 }
 
 pub(crate) fn clear_last_chunks() {
@@ -857,14 +871,20 @@ pub(crate) fn get_uvar(b: &[u8], p: &mut usize) -> Option<u64> {
 
 /// Decode an LZMA1/LZMA2 stream and build `(plain, recon)` for `precomp`.
 pub(crate) fn describe(raw: &[u8], spec: LzmaSpec) -> Option<(Vec<u8>, Vec<u8>)> {
+    describe_with(raw, spec, false)
+}
+
+/// `describe`; with `exact_only`, only a stream that liblzma's encoder made is taken (nothing else is worth the time).
+pub(crate) fn describe_with(raw: &[u8], spec: LzmaSpec, exact_only: bool) -> Option<(Vec<u8>, Vec<u8>)> {
     clear_last_chunks();
+    EXACT.with(|e| e.set(false));
     let mut plain = Vec::new();
     let mut metas = Vec::new();
     let mut chunk_toks: Vec<(usize, usize, usize, Vec<Tok>)> = Vec::new();
     let mut cum_chunks: Vec<(usize, usize)> = Vec::new();
     let (dict, flags, init_prop) = match spec {
         LzmaSpec::Lzma1 { props, dict, unpack_size } => {
-            if unpack_size > MAX_PLAIN {
+            if unpack_size > MAX_PLAIN || !super::deflate::within_ratio(unpack_size, raw.len()) {
                 return None;
             }
             plain.reserve(unpack_size.min(1 << 20));
@@ -903,7 +923,7 @@ pub(crate) fn describe(raw: &[u8], spec: LzmaSpec) -> Option<(Vec<u8>, Vec<u8>)>
                     };
                     let src = raw.get(p..p.checked_add(pk)?)?;
                     p += pk;
-                    if plain.len().checked_add(un)? > MAX_PLAIN {
+                    if plain.len().checked_add(un)? > MAX_PLAIN || !super::deflate::within_ratio(plain.len() + un, p) {
                         return None;
                     }
                     match rst {
@@ -946,6 +966,33 @@ pub(crate) fn describe(raw: &[u8], spec: LzmaSpec) -> Option<(Vec<u8>, Vec<u8>)>
             (dict, FLAG_LZMA2 | if has_end { FLAG_END } else { 0 }, 0)
         }
     };
+
+    // made by liblzma (xz, squashfs, most .xz files): the plain data and the settings are all there is to keep
+    if let LzmaSpec::Lzma2 { dict } = spec {
+        if let Some(code) = crate::precomp::xzenc::find_params(&plain, dict, raw) {
+            let mut recon = vec![KIND_LZMA, RECON_EXACT, code];
+            put_uvar(&mut recon, dict as u64);
+            LAST_CHUNKS.with(|c| *c.borrow_mut() = cum_chunks);
+            EXACT.with(|e| e.set(true));
+            return Some((plain, recon));
+        }
+    }
+    // made by 7-Zip (.7z files, and what other programs make with its code)
+    let seven = match spec {
+        LzmaSpec::Lzma1 { props, .. } if flags & FLAG_END == 0 => sevenenc::find_recipe(&plain, false, dict, props, raw),
+        LzmaSpec::Lzma2 { .. } => sevenenc::find_recipe(&plain, true, dict, 0, raw),
+        _ => None,
+    };
+    if let Some(r) = seven {
+        let mut recon = vec![KIND_LZMA, RECON_SEVEN];
+        r.write(&mut recon);
+        LAST_CHUNKS.with(|c| *c.borrow_mut() = cum_chunks);
+        EXACT.with(|e| e.set(true));
+        return Some((plain, recon));
+    }
+    if exact_only {
+        return None;
+    }
 
     // Predict tokens and emit miss corrections across all compressed chunks.
     let mut pr = Predictor::new(dict);
@@ -1060,6 +1107,19 @@ pub(crate) fn describe(raw: &[u8], spec: LzmaSpec) -> Option<(Vec<u8>, Vec<u8>)>
 
 /// Rebuild exact LZMA1/LZMA2 bytes from `(plain, recon)` (`recon[0] == 40`).
 pub(crate) fn rebuild(plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
+    if recon.len() >= 4 && recon[0] == KIND_LZMA && recon[1] == RECON_EXACT {
+        let mut p = 3usize;
+        let dict = u32::try_from(get_uvar(recon, &mut p).ok_or(())?).map_err(|_| ())?;
+        if p != recon.len() {
+            return Err(());
+        }
+        let params = crate::precomp::xzenc::params(recon[2]).ok_or(())?;
+        return crate::precomp::xzenc::lzma2(plain, dict, params, None).ok_or(());
+    }
+    if recon.len() >= 4 && recon[0] == KIND_LZMA && recon[1] == RECON_SEVEN {
+        let r = sevenenc::Recipe::read(&recon[2..]).ok_or(())?;
+        return Ok(r.encode(plain));
+    }
     if recon.len() < 8 || recon[0] != KIND_LZMA || !(1..=RECON_VER).contains(&recon[1]) {
         return Err(());
     }
@@ -1326,5 +1386,126 @@ mod tests {
         let last = bad.len() - 1;
         bad[last] ^= 0xff;
         assert!(rebuild(&p2, &bad).is_err() || rebuild(&p2, &bad).unwrap() != enc2);
+    }
+}
+
+#[cfg(test)]
+mod exact_tests {
+    use super::*;
+
+    /// A text made by a fixed recipe, and what liblzma 5.x (preset 6, 128 KB dictionary) made of it.
+    fn plain() -> Vec<u8> {
+        let words = ["alpha", "beta", "gamma", "delta", "archive", "stream", "window", "match", "literal", "chunk", "range", "coder", "price", "table", "block", "header", "filter"];
+        let (mut x, mut out) = (12345u32, Vec::new());
+        while out.len() < 6000 {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            out.extend_from_slice(words[(x >> 16) as usize % words.len()].as_bytes());
+            out.extend_from_slice(((x >> 8) % 37).to_string().as_bytes());
+            out.push(b' ');
+        }
+        out
+    }
+
+    const LIBLZMA: &str = concat!(
+        "e01774063d5d00319bc8b05776aa32874ec2ac796309092437e340cbe68fea400df0e35c4f9e13a219bb587c9254ba6f",
+        "967967d0a897a53a5c904ebb652c49ba7a9e5d67d4740078dd910fe8b68f8485bb6bc52504282e275ddb2e3c04d642e8",
+        "bf46e9511ac78a0646383070334c074e32cde8e69670a23acc6aa5db99be6c06ff8a3be8c09d7a110379ee58158797af",
+        "e22fc3a96b3637259a0b529241e2aea886048286c2cd741ed420480f26639fa141a9ccbcdcc7a2edf79fe49c08e46593",
+        "f197a353d53c226719676dbf512da55cf68d763898ec6a7f0768eb11504ded388c0a81a9f79e423da10d9430728cc7a3",
+        "1f849313f890d9dbbac1479634f057f841c63e687b60cf4ea56101cee205f85b063d9d0e9f9de2f51e4226d1349931e9",
+        "baf87955ff5cb676c191f084dfd525b24c6bf3a7799e25bd0076f2a3799963c310d77ec83ce1bd887de9df40796231af",
+        "083833a4938191fdbd849d337ba2f4294b11b316cd735537b349892ec19abdd49a2039133d5d4a5cbe7f342e2ade370e",
+        "abc1a8393a408c99ad1c420471862313763a5e2c1cc0fdab92aa31742a1cb1e0f9d957b7bd964682f8b3a37463f80af5",
+        "a3cbd7ec73eed3341b8af744f5f34d40721fa02a347a1bdcce5cf5713fb6972cd875e6f690f0f49e3ccf62c4679b2a11",
+        "711280fbdd11a4aca46f1959bdec9a9685e9f53f076d3aa49a18b528485dadf74a2c2b1a9729c23ee028ae848d730bf5",
+        "e3c5aeab1efdc8ff81fd6b9602d9bc1230e6a33c363708b9778713c5bbea3ccf37622152aa638578e320e625e29c9e96",
+        "4918fe01ca6b10aebbcd6f745f55dd4f88a1dd41da8e7cf1f1a1e61f2793836997aba27c65975fc0c22412b7c173c59b",
+        "74a80f5a74150043c155c51b2f4ba514445166375a6d6c45e3048c5af965c14008f598727783e4ef6fa90b7b5eb905d8",
+        "c5137fba576574964796bae11721a1b0d964c4a469d9aefab3832897f5c46df908dab452ac633b5bbb0e7902e43edda5",
+        "ddbd525b8fdd294f209cb213cd553acd1ce2abee546e49d1c8c7ce1de6526c463055fca21128f8f87f712dfbaffd41e0",
+        "434512c2b0df8ddfde4add9e65e1ead33aed5e8457da601f5bed31d8a4ffedc339efba9142e25d56810ff051ee779c11",
+        "8d10423642ecb7e34a200c0a096675b68c7c0509355e63455ac3143b28d5b864a16fd588506589ef0ff4f0ea6fe9f833",
+        "02a2825d4928e70b09b936537019e6156afa8535c6022b87ab0abbd0c6324a46c22d5873e3b44ed28e1b48d7d0c7ff55",
+        "ff5b6b1f80d67e47d147cae6cdf0adb16752bec7b254d29b2c8ef9bb207dde30dc274d83acb877ffd3ee43954d8e04e6",
+        "ff9db4eb257cbecfed7d336a01460dfe4e167c4cc9388e1bcac9b53aac7f5f60f69b010a9864f6a315f59f4809b0c60d",
+        "4bf327103d019e88e696f843a6f08bee3c676b4aca0034755c1ca45714e2002e6f41e207c1f4a1308c4b9d327c148eb9",
+        "e3cc6bfa96d6222ae06d13d060e0f674198b3483b566ef96eeb48c85424e2525616234d69d66fd8d138810db643e7cd8",
+        "ca4d0a2ac2541c7a0cb449329091d03b6d0eb98461935d4ce5de05ceaaf86c7b55c94eea1cfcbcda42100402aa08cce9",
+        "e4adc526abc7147f1dbfe4e11383cf237cef3e821a46b815d12fd92463278f62704d465933fd36a0dd480cfb20fd5f51",
+        "a315b445cd7bf43414a7eed7080f9a4088cdb5372bb7b30d4104c574878a25bf6feb00af38a1bad4ea1e8cc008606b0f",
+        "cce7786e6a869e3ebd15c14ecd8e45865f85c4d4a53f7bfa9888c0737ccc4d9d464d7bdef86141836c0737681ffe92f0",
+        "d1ac39adcc3e5f485527bab6573afff1b4e0488fad2190e19b670c77973e9b0a299010f956d07446c3a6015e93c910a2",
+        "b13ed193d9b1f72ff9c2b3514beef9d73fbbb770bf64a36002068367f3ffe5380e6c072e495d35b74a08cd90d08ffbfa",
+        "bbbf0aa2c6768bb0171357137b464c05e956e2593b48f3368c8921be50d7a3ac2178088b35c246de8597d6c3a79aba62",
+        "db22bc0d4598eb79151d5b513250b924f44b600387369a904f2ba1fd4e778fa1564811b2c4b306a86eb6f2b05838d6c6",
+        "f66f748fca74531fefd5e238fb6979b941cc9d74cc89e334e0daf3e190442eafe3176d48c37bc8e351680d1f80a2aceb",
+        "e45fa77e2dc98aecc78eff48a9467c59d416ba6e5e627d2801df8f0b051aa020262cfc0300c808f976ef2db4ede1cdb1",
+        "2aa8963d83b54e654b2a2eaeb374f9e75b29680000",
+    );
+
+    fn liblzma() -> Vec<u8> {
+        (0..LIBLZMA.len()).step_by(2).map(|i| u8::from_str_radix(&LIBLZMA[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_liblzma_stream_comes_back_from_its_plain_data_alone() {
+        let (plain, raw) = (plain(), liblzma());
+        let (p, recon) = describe(&raw, LzmaSpec::Lzma2 { dict: 131072 }).expect("described");
+        assert_eq!(p, plain);
+        assert!(last_was_exact());
+        assert!(recon.len() < 8, "recon is the settings only: {} bytes", recon.len());
+        assert_eq!(rebuild(&p, &recon).unwrap(), raw);
+        // exact-only takes it as well
+        assert!(describe_with(&raw, LzmaSpec::Lzma2 { dict: 131072 }, true).is_some());
+    }
+
+    #[test]
+    fn another_encoders_stream_is_not_taken_as_exact() {
+        use lzma_rust2::{Lzma2Options, Lzma2Writer};
+        use std::io::Write;
+        let plain = plain();
+        let mut enc = Vec::new();
+        {
+            let mut w = Lzma2Writer::new(&mut enc, Lzma2Options::with_preset(6));
+            w.write_all(&plain).unwrap();
+            w.finish().unwrap();
+        }
+        assert!(describe_with(&enc, LzmaSpec::Lzma2 { dict: 8 << 20 }, true).is_none());
+        let (p, recon) = describe(&enc, LzmaSpec::Lzma2 { dict: 8 << 20 }).expect("the token path still takes it");
+        assert!(!last_was_exact());
+        assert_eq!(rebuild(&p, &recon).unwrap(), enc);
+    }
+
+    #[test]
+    fn damaged_exact_recons_are_refused() {
+        let plain = plain();
+        // made by 7-Zip's encoder: the plain data and the settings give the stream back, and damaged settings do not
+        let words = ["alpha ", "beta ", "gamma ", "delta
+", "epsilon ", "zeta ", "eta ", "theta
+"];
+        let mut x = 7u32;
+        let seven_plain: Vec<u8> = (0..30_000usize)
+            .flat_map(|_| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                words[(x >> 24) as usize % 8].bytes()
+            })
+            .collect();
+        let r = sevenenc::Recipe { lzma2: true, lc: 3, lp: 0, pb: 2, algo: 0, bt: false, mt: false, hash_bytes: 5, fb: 32, mc: 16, dict: 1 << 20, block: 0 };
+        let stream = r.encode(&seven_plain);
+        let (back, recon) = describe_with(&stream, LzmaSpec::Lzma2 { dict: 1 << 20 }, true).expect("describe");
+        assert_eq!(back, seven_plain);
+        assert_eq!(&recon[..2], &[KIND_LZMA, RECON_SEVEN]);
+        assert!(last_was_exact());
+        assert_eq!(rebuild(&back, &recon).unwrap(), stream);
+        assert!(rebuild(&back, &recon[..recon.len() - 1]).is_err());
+        assert!(rebuild(&back, &[recon.clone(), vec![0]].concat()).is_err());
+        let mut bad = recon.clone();
+        bad[3] = 0xff; // lc/lp/pb out of range
+        assert!(rebuild(&back, &bad).is_err());
+        assert_ne!(rebuild(&back[..back.len() - 1], &recon).unwrap(), stream);
+        assert!(rebuild(&plain, &[KIND_LZMA, RECON_EXACT]).is_err());
+        assert!(rebuild(&plain, &[KIND_LZMA, RECON_EXACT, 99, 0x80, 0x80, 0x08]).is_err()); // no such setting
+        assert!(rebuild(&plain, &[KIND_LZMA, RECON_EXACT, 0, 0x80, 0x80, 0x08, 0]).is_err()); // trailing byte
+        assert!(rebuild(&plain, &[KIND_LZMA, RECON_EXACT, 0, 1]).is_err()); // a dictionary of 1 byte
     }
 }

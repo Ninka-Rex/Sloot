@@ -40,6 +40,11 @@ pub fn analyse(d: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
     // a 256 KB sample from the middle, both ways
     let at = (d.len() / 2) / 4 * 4;
     let s = &d[at - (128 << 10)..at + (128 << 10)];
+    // constant bytes: split(s) == s, so b == a and the 1.5 % gain test always rejects
+    let b0 = s[0];
+    if s.iter().all(|&b| b == b0) {
+        return None;
+    }
     let est = |x: &[u8]| crate::progress::quiet(|| crate::fast::compress(x, 1, None)).1.len();
     let (a, b) = (est(s), est(&split(s)));
     if b * 1000 > a * 985 {

@@ -184,7 +184,7 @@ impl Dialog {
                         }
                     });
                     ui.checkbox(show_names, "Keep file names readable without the password");
-                    let mismatch = !pw2.is_empty() && pw != pw2;
+                    let mismatch = !pw2.is_empty() && !pw.as_str().starts_with(pw2.as_str());
                     if mismatch {
                         ui.colored_label(style::ERR, "The two passwords differ.");
                     }

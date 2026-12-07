@@ -157,24 +157,19 @@ impl<'a> Emu<'a> {
         if nice > lookahead {
             nice = lookahead;
         }
-        let at = |i: usize| -> u8 { if i < self.n { d[i] } else { 0 } };
-        // whole 258-byte windows inside the data (candidates are always before strstart): compare 8 bytes at a time,
-        // same lengths as the byte loop
-        let inside = strstart + 258 <= self.n;
-        loop {
-            let m = cur as usize;
-            let b = best as usize;
-            // (inside: m + b < strstart + 258 <= n, so plain loads of two bytes do; the same test)
-            let maybe = if inside {
-                let w = |i: usize| u16::from_le_bytes([d[i], d[i + 1]]);
-                w(m + b - 1) == w(strstart + b - 1) && w(m) == w(strstart)
-            } else {
-                at(m + b) == at(strstart + b) && at(m + b - 1) == at(strstart + b - 1) && at(m) == at(strstart) && at(m + 1) == at(strstart + 1)
-            };
-            if maybe {
-                let mut len = 2usize;
-                if inside {
-                    let (x, y) = (&d[m..m + 258], &d[strstart..strstart + 258]);
+        if strstart + 258 <= self.n {
+            let win = &d[..strstart + 258];
+            let s0 = u16::from_le_bytes([win[strstart], win[strstart + 1]]);
+            let mut b = best as usize;
+            let mut se = u16::from_le_bytes([win[strstart + b - 1], win[strstart + b]]);
+            let y = &win[strstart..strstart + 258];
+            let prev = &self.prev;
+            let wmask = self.wmask;
+            loop {
+                let m = cur as usize;
+                if u16::from_le_bytes([win[m + b - 1], win[m + b]]) == se && u16::from_le_bytes([win[m], win[m + 1]]) == s0 {
+                    let x = &win[m..m + 258];
+                    let mut len = 2usize;
                     while len + 8 <= 258 {
                         let a = u64::from_le_bytes(x[len..len + 8].try_into().unwrap());
                         let c = u64::from_le_bytes(y[len..len + 8].try_into().unwrap());
@@ -189,10 +184,35 @@ impl<'a> Emu<'a> {
                             len += 1;
                         }
                     }
-                } else {
-                    while len < 258 && at(m + len) == at(strstart + len) {
-                        len += 1;
+                    if len as u32 > best {
+                        best_start = m;
+                        best = len as u32;
+                        if len as u32 >= nice {
+                            break;
+                        }
+                        b = best as usize;
+                        se = u16::from_le_bytes([win[strstart + b - 1], win[strstart + b]]);
                     }
+                }
+                cur = prev[m & wmask];
+                if cur == NIL || cur as usize <= limit {
+                    break;
+                }
+                chain -= 1;
+                if chain == 0 {
+                    break;
+                }
+            }
+            return (best.min(lookahead), best_start);
+        }
+        let at = |i: usize| -> u8 { if i < self.n { d[i] } else { 0 } };
+        loop {
+            let m = cur as usize;
+            let b = best as usize;
+            if at(m + b) == at(strstart + b) && at(m + b - 1) == at(strstart + b - 1) && at(m) == at(strstart) && at(m + 1) == at(strstart + 1) {
+                let mut len = 2usize;
+                while len < 258 && at(m + len) == at(strstart + len) {
+                    len += 1;
                 }
                 if len as u32 > best {
                     best_start = m;
@@ -641,6 +661,5 @@ pub fn rebuild(plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
         pp += toks[ti..ti + n].iter().map(|&t| tlen(t)).sum::<usize>();
         ti += n;
     }
-    let p = Parsed { plain: plain.to_vec(), toks, blocks, pad, pad_bits, used: 0 };
-    deflate::encode(&p)
+    deflate::encode_parts(plain, &toks, &blocks, pad, pad_bits)
 }

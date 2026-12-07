@@ -17,6 +17,39 @@
 //! Plain = MAGIC, the dictionary (per class: words joined by '\n', then 0), the coded text. Recon = [19].
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let v = u64::from_le_bytes(c.try_into().unwrap());
+            h = (h.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
+#[inline]
+fn fx_bytes(s: &[u8]) -> u64 {
+    let mut h = FxHasher(0);
+    h.write(s);
+    h.0
+}
 
 pub const MAGIC: &[u8; 4] = b"\0WD\x01";
 const K: usize = 64;
@@ -316,13 +349,16 @@ fn analyse_inner(d: &[u8], gate: bool) -> Option<(Vec<u8>, usize)> {
     }
     let vocab = {
     // 1. count the words (lower-cased)
-    // per chunk on every core, each chunk's counts split into PARTS maps by a hash of the word; the parts are
-    // merged on every core and only the words that make the vocabulary leave them (exp 051: one merge of millions
-    // of entries took ~1.5 s on enwik9). Same vocabulary: it is sorted below.
+    // per chunk on every core, each chunk's counts split into PARTS flat open-addressed tables backed by one arena;
+    // the parts are merged on every core and only the words that make the vocabulary leave them. Sorted below.
     const PARTS: usize = 64;
-    let part = |w: &[u8]| (w.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193)) as usize) % PARTS;
-    let count = |d: &[u8]| -> Vec<HashMap<Box<[u8]>, u32>> {
-        let mut cnt: Vec<HashMap<Box<[u8]>, u32>> = (0..PARTS).map(|_| HashMap::new()).collect();
+    struct Part {
+        entries: Vec<(u64, u8, u32)>,
+        slots: Vec<u32>,
+    }
+    let count = |d: &[u8]| -> (Vec<u8>, Vec<Part>) {
+        let mut arena = Vec::with_capacity((d.len() / 8).min(2 << 20));
+        let mut cnt: Vec<Part> = (0..PARTS).map(|_| Part { entries: Vec::new(), slots: vec![0; 64] }).collect();
         let mut buf = [0u8; MAXW];
         words(d, |a, b| {
             let w = &d[a..b];
@@ -330,26 +366,54 @@ fn analyse_inner(d: &[u8], gate: bool) -> Option<(Vec<u8>, usize)> {
                 let l = &mut buf[..w.len()];
                 l.copy_from_slice(w);
                 l.make_ascii_lowercase();
-                let m = &mut cnt[part(l)];
-                match m.get_mut(&*l) {
-                    Some(c) => *c += 1,
-                    None => {
-                        m.insert(l.to_vec().into_boxed_slice(), 1);
+                let h = fx_bytes(l);
+                let pt = &mut cnt[(h as usize) & (PARTS - 1)];
+                if pt.entries.len() * 2 >= pt.slots.len() {
+                    let ncap = pt.slots.len() * 2;
+                    let mut ns = vec![0u32; ncap];
+                    let nmask = ncap - 1;
+                    for (idx, &(off, len, _)) in pt.entries.iter().enumerate() {
+                        let s = &arena[off as usize..off as usize + len as usize];
+                        let mut p = ((fx_bytes(s) >> 6) as usize) & nmask;
+                        while ns[p] != 0 {
+                            p = (p + 1) & nmask;
+                        }
+                        ns[p] = idx as u32 + 1;
                     }
+                    pt.slots = ns;
+                }
+                let mask = pt.slots.len() - 1;
+                let mut p = ((h >> 6) as usize) & mask;
+                loop {
+                    let slot = pt.slots[p];
+                    if slot == 0 {
+                        let off = arena.len() as u64;
+                        arena.extend_from_slice(l);
+                        pt.entries.push((off, l.len() as u8, 1));
+                        pt.slots[p] = pt.entries.len() as u32;
+                        break;
+                    }
+                    let e = &mut pt.entries[slot as usize - 1];
+                    if &arena[e.0 as usize..e.0 as usize + e.1 as usize] == l {
+                        e.2 += 1;
+                        break;
+                    }
+                    p = (p + 1) & mask;
                 }
             }
         });
-        cnt
+        (arena, cnt)
     };
     let ch = line_chunks(d, crate::knobs::threads());
     let parts = par_items(ch.len(), |k| count(&d[ch[k].0..ch[k].1]));
     // words that save more than their dictionary entry costs (seen at least MIN_COUNT times)
     let keep = |w: &[u8], t: u32| t >= MIN_COUNT && t as usize * (w.len() + 1) > w.len() + 6;
     let merged: Vec<Vec<(Box<[u8]>, u32)>> = par_items(PARTS, |q| {
-        let mut m: HashMap<&[u8], u32> = HashMap::new();
-        for p in &parts {
-            for (w, c) in &p[q] {
-                *m.entry(&**w).or_insert(0) += c;
+        let mut m: FastMap<&[u8], u32> = FastMap::default();
+        for (arena, cnt) in &parts {
+            for &(off, len, c) in &cnt[q].entries {
+                let w = &arena[off as usize..off as usize + len as usize];
+                *m.entry(w).or_insert(0) += c;
             }
         }
         m.into_iter().filter(|(w, c)| keep(w, *c)).map(|(w, c)| (w.to_vec().into_boxed_slice(), c)).collect()
@@ -365,7 +429,7 @@ fn analyse_inner(d: &[u8], gate: bool) -> Option<(Vec<u8>, usize)> {
     if v < K {
         return None;
     }
-    let ids: HashMap<&[u8], u32> = vocab.iter().enumerate().map(|(i, (w, _))| (&**w, i as u32)).collect();
+    let ids: FastMap<&[u8], u32> = vocab.iter().enumerate().map(|(i, (w, _))| (&**w, i as u32)).collect();
     let freq: Vec<u32> = vocab.iter().map(|x| x.1).collect();
     let lookup = |w: &[u8], buf: &mut [u8; MAXW]| -> (u8, u32) {
         if w.len() > MAXW {

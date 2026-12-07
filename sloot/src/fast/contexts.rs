@@ -309,6 +309,40 @@ impl Model {
                     cx[k + 1] = hash(83, (x.scope as u64) << 32 | cur);
                     cx[k + 2] = hash(84, lex | (c4 & 0xffff) << 4);
                     cx[k + 3] = hash(85, ((x.parent ^ x.ltok.rotate_left(7)) as u64) << 32 | (cur ^ kt << 27));
+                    // line state: the previous line's last byte, the change of indent, the token index and the lexical
+                    // state, with the line's first token and the word / the last two bytes (the main model's 153 to 155)
+                    let dl = ((x.indent as i32 - x.pind as i32).clamp(-8, 8) as u32 & 31) as u64;
+                    let ls = x.plast as u64 | dl << 8 | kt << 13 | lex << 17;
+                    cx[k + 4] = hash(120, ls << 40 ^ (x.ltok as u64) << 8 ^ (cur.rotate_left(3) & 0xffff_ffff));
+                    cx[k + 5] = hash(121, ls << 40 ^ self.word);
+                    cx[k + 6] = hash(122, (x.plast as u64 | dl << 8 | lex << 13) << 32 | (c4 & 0xffff));
+                    // the candidates of the second and third source, the bracket frame (callee, argument index, tokens
+                    // in the argument) with them and with the last byte (the main model's 145, 146, 149)
+                    let f = x.frame();
+                    let (f0, f1, f2) = (f[0] as u64, f[1] as u64, f[2] as u64);
+                    cx[k + 7] = hash(123, (e(1) | lb(1) << 9 | e(0) << 12) << 32 | (e(2) | lb(2) << 9));
+                    cx[k + 8] = hash(124, f0 << 32 | f1.min(15) | f2.min(15) << 4 | e(2) << 8 | lb(2) << 17);
+                    // the last punctuation byte within 64 bytes and how far back, and the last two (the main model's
+                    // searched features 16 and 23)
+                    let n = self.buf.len();
+                    let (mut p1, mut d1, mut p2) = (0u64, 0u64, 0u64);
+                    let mut seen = 0;
+                    for j in 1..=n.min(64) {
+                        let b = self.buf[n - j];
+                        if b.is_ascii_punctuation() {
+                            if seen == 0 {
+                                p1 = b as u64;
+                                d1 = j.min(15) as u64;
+                            } else {
+                                p2 = b as u64;
+                                break;
+                            }
+                            seen += 1;
+                        }
+                    }
+                    cx[k + 10] = hash(126, p1 | d1 << 8 | (c4 & 0xff) << 16);
+                    cx[k + 11] = hash(127, p1 | p2 << 8 | self.word << 16);
+                    cx[k + 9] = hash(125, (f0 ^ 0x149) << 32 | f1.min(255) | f2.min(255) << 8 | (c4 & 0xff) << 16 | (x.in_tok as u64) << 24);
                 }
             }
         }

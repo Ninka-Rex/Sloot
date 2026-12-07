@@ -341,6 +341,9 @@ fn uncode(payload: &[u8], n: usize) -> Vec<u8> {
     for (i, o) in out.iter_mut().enumerate() {
         if i & 0xffff == 0 {
             pg.set(i as u64);
+            if d.overrun() {
+                break; // damaged: the rest stays zero and the checksum fails
+            }
         }
         let same = d.decode(m.pf());
         m.uf(same);

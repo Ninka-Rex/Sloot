@@ -131,6 +131,10 @@ impl<'a> Dec<'a> {
         }
         d
     }
+    /// Read well past the data (an honest stream never does): damaged.
+    fn overrun(&self) -> bool {
+        self.pos > self.src.len() + 16
+    }
     #[inline(always)]
     fn next(&mut self) -> u32 {
         let b = self.src.get(self.pos).copied().unwrap_or(0);
@@ -241,9 +245,44 @@ struct Model {
     state: usize, // bit 0: previous token was a match, bit 1: the one before
 }
 
+thread_local! {
+    static LZ_MODEL_POOL: std::cell::RefCell<Vec<(Vec<u16>, Vec<u16>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static LZ_FINDER_POOL: std::cell::RefCell<Vec<(Vec<u32>, Vec<u32>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Drop for Model {
+    fn drop(&mut self) {
+        if self.o2.capacity() <= 512 && self.o1.capacity() <= 131_072 {
+            let mut o1 = std::mem::take(&mut self.o1);
+            let mut o2 = std::mem::take(&mut self.o2);
+            o1.fill(HALF);
+            o2.fill(HALF);
+            LZ_MODEL_POOL.with(|p| {
+                let mut p = p.borrow_mut();
+                if p.len() < 2 {
+                    p.push((o1, o2));
+                }
+            });
+        }
+    }
+}
+
 impl Model {
     fn new(o2b: u8) -> Model {
         let o2b = if o2b == 0 { 0 } else { (o2b as u32).clamp(8, 20) };
+        let o2len = if o2b == 0 { 256 } else { 256 << o2b };
+        let (o1, o2) = if o2b == 0 {
+            LZ_MODEL_POOL
+                .with(|p| p.borrow_mut().pop())
+                .map(|(mut a, mut b)| {
+                    a.resize(256 * 256, HALF);
+                    b.resize(256, HALF);
+                    (a, b)
+                })
+                .unwrap_or_else(|| (vec![HALF; 256 * 256], vec![HALF; o2len]))
+        } else {
+            (vec![HALF; 256 * 256], vec![HALF; o2len])
+        };
         Model {
             is_match: [[HALF; 4]; 4],
             is_rep: [HALF; 4],
@@ -254,8 +293,8 @@ impl Model {
             slot: [[HALF; 64]; 4],
             spec: [[HALF; 32]; 14],
             align: [HALF; 16],
-            o1: vec![HALF; 256 * 256],
-            o2: vec![HALF; if o2b == 0 { 256 } else { 256 << o2b }],
+            o1,
+            o2,
             o2b,
             mb: [HALF; 6 * 256],
             w: [22000; 24 * 3],
@@ -444,9 +483,51 @@ struct Finder<'a> {
     lim: usize,  // matches end here (the next raw chunk)
 }
 
+impl Drop for Finder<'_> {
+    fn drop(&mut self) {
+        if self.head.len() <= (1 << 18) && self.chain.capacity() <= (1 << 20) {
+            let mut head = std::mem::take(&mut self.head);
+            let mut chain = std::mem::take(&mut self.chain);
+            let upto = self.next.min(self.d.len().saturating_sub(3));
+            if upto > self.base && (upto - self.base) * 8 < head.len() {
+                for p in self.base..upto {
+                    let h = (u32::from_le_bytes(self.d[p..p + 4].try_into().unwrap()).wrapping_mul(0x9E37_79B1) >> (32 - self.c.hbits)) as usize;
+                    head[h] = 0;
+                }
+            } else {
+                head.fill(0);
+            }
+            chain.clear();
+            LZ_FINDER_POOL.with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < 2 {
+                    pool.push((head, chain));
+                }
+            });
+        }
+    }
+}
+
 impl<'a> Finder<'a> {
     fn new(d: &'a [u8], base: usize, end: usize, c: Cfg, far: Option<&'a Far>) -> Finder<'a> {
-        Finder { d, base, far, head: vec![0; 1 << c.hbits], chain: if c.depth > 1 { vec![0; end - base] } else { Vec::new() }, c, next: base, miss: 0, lim: end }
+        let hlen = 1 << c.hbits;
+        let clen = if c.depth > 1 { end - base } else { 0 };
+        let (head, chain) = if hlen <= (1 << 18) && clen <= (1 << 20) {
+            LZ_FINDER_POOL
+                .with(|pool| pool.borrow_mut().pop())
+                .map(|(mut h, mut ch)| {
+                    if h.len() != hlen {
+                        h.resize(hlen, 0);
+                        h.fill(0);
+                    }
+                    ch.resize(clen, 0);
+                    (h, ch)
+                })
+                .unwrap_or_else(|| (vec![0; hlen], vec![0; clen]))
+        } else {
+            (vec![0; hlen], vec![0; clen])
+        };
+        Finder { d, base, far, head, chain, c, next: base, miss: 0, lim: end }
     }
     #[inline(always)]
     fn hash(&self, p: usize) -> usize {
@@ -571,10 +652,6 @@ pub fn compress_at(data: &[u8], start: usize, end: usize, lvl: u8, far: Option<&
     let c = cfg(lvl);
     let data = &data[..end];
     let n = end;
-    let mut m = Model::new(c.o2b);
-    let mut rc = Enc::new((n - start) / 3 + 64);
-    let mut f = Finder::new(data, start, end, c, far);
-    f.lim = start; // set at the first coded position
     let pg = crate::progress::task(format!("lz {}", crate::progress::short((n - start) as u64)), (n - start) as u64);
     // raw chunks: random-looking 64 KB (JPEG, packed data inside a solid block) cost as much coded as stored, and
     // coding them is the slow path (every byte a literal)
@@ -588,10 +665,24 @@ pub fn compress_at(data: &[u8], start: usize, end: usize, lvl: u8, far: Option<&
     };
     let raw: Vec<bool> = (0..nch).map(|k| { let (a, b) = (start + k * CH, (start + (k + 1) * CH).min(n)); thr > 0 && entropy_milli(&data[a..b]) >= thr && !repeats(a, b) }).collect();
     let mut bits = vec![0u8; if raw.iter().any(|&r| r) { nch.div_ceil(8) } else { 0 }];
-    let mut raws = Vec::new();
     for (k, _) in raw.iter().enumerate().filter(|x| *x.1) {
         bits[k / 8] |= 1 << (k % 8);
     }
+    if nch > 0 && raw.iter().all(|&r| r) {
+        let rc_tail = Enc::new(0).finish();
+        let mut out = Vec::with_capacity(bits.len() + (n - start) + rc_tail.len() + 16);
+        put_var(&mut out, bits.len() as u64);
+        out.extend_from_slice(&bits);
+        out.extend_from_slice(&data[start..n]);
+        out.extend_from_slice(&rc_tail);
+        pg.out((n - start) as u64, out.len() as u64);
+        return (vec![LZ_REV, c.o2b], out);
+    }
+    let mut m = Model::new(c.o2b);
+    let mut rc = Enc::new((n - start) / 3 + 64);
+    let mut f = Finder::new(data, start, end, c, far);
+    f.lim = start; // set at the first coded position
+    let mut raws = Vec::new();
     // first raw chunk at or after a position
     let next_raw = |p: usize| -> usize {
         let k0 = (p - start).div_ceil(CH);
@@ -718,7 +809,10 @@ pub fn decompress_pieces(pieces: &[(usize, &[u8], &[u8])]) -> Result<Vec<u8>, St
         a += p.0;
     }
     starts.push(a);
-    let mut buf = vec![0u8; total];
+    // (a size from the archive: too big for the memory is an error, not an abort)
+    let mut buf: Vec<u8> = Vec::new();
+    buf.try_reserve_exact(total).map_err(|_| "damaged LZ stream: its size does not fit the memory")?;
+    buf.resize(total, 0);
     let sh = Shared { p: buf.as_mut_ptr(), done: starts[..pieces.len()].iter().map(|&s| AtomicUsize::new(s)).collect(), starts, bad: AtomicBool::new(false) };
     let res = crate::archive::par_map(pieces.len(), crate::knobs::threads(), |k| {
         let r = decode_piece(&sh, k, pieces[k].1[1], pieces[k].2);
@@ -803,6 +897,9 @@ fn decode_piece(sh: &Shared, k: usize, o2b: u8, payload: &[u8]) -> Result<(), St
             sh.done[k].store(pos, Ordering::Release);
             pg.set((pos - s) as u64);
             tick = pos + (1 << 12);
+            if rc.overrun() {
+                return Err("damaged LZ stream".into());
+            }
         }
         if (pos - s) % CH == 0 && is_raw((pos - s) / CH) {
             let l = CH.min(e - pos);

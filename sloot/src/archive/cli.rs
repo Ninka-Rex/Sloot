@@ -36,6 +36,7 @@ Options:
   --rr=<percent>                  add a recovery record (e.g. 3 or 0.5); --rr=0 removes it
   --sfx                           with a: make a self-extracting .exe (run it to unpack next to it)
   --purge                         with rm: delete for good (rewrites the archive now; recodes shared blocks)
+  --exclude=<path>                with a: leave out this file or folder of the inputs (a disk path; repeatable)
   --only=<path>                   with x: only this file or folder (as `sloot l` prints it; repeatable)
   --from=<folder>                 with x: write paths relative to this archive folder (--only entries inside it)
   --args-temp=<file>              take the arguments in <file> in its place, then delete the file (for programs
@@ -57,6 +58,7 @@ struct Flags {
     purge: bool,
     details: bool,
     only: Vec<String>,
+    exclude: Vec<PathBuf>,
     from: String,
 }
 
@@ -135,6 +137,7 @@ fn parse_flags(args: &[String]) -> Result<(Flags, Vec<String>), String> {
             "--sfx" => f.sfx = true,
             "--purge" => f.purge = true,
             "-v" | "--details" => f.details = true,
+            "--exclude" => f.exclude.push(PathBuf::from(v.ok_or("--exclude=<file or folder on disk>")?)),
             "--only" => f.only.push(v.ok_or("--only=<path in the archive>")?.to_string()),
             "--from" => f.from = v.ok_or("--from=<folder in the archive>")?.to_string(),
             "--rr" => {
@@ -363,7 +366,7 @@ fn create(out: &Path, inputs: &[String], f: &Flags) -> Result<(), String> {
         Some(l) => Some((l.index(key.as_ref())?, super::index_pos(l.arc())?)),
         None => None,
     };
-    let mut list = super::listing(&inputs.iter().map(PathBuf::from).collect::<Vec<_>>())?;
+    let mut list = super::listing_without(&inputs.iter().map(PathBuf::from).collect::<Vec<_>>(), &f.exclude)?;
     let out_dir = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     if let Ok(dir) = std::fs::canonicalize(out_dir) {
         let name = name_of(out);

@@ -11,22 +11,29 @@ pub fn run(profile: &str, paths: &[String]) -> Result<(), String> {
 knobs::set_named(profile, &knobs::env())?;
     let s = knobs::cfg();
     let lz = s.lz.is_some();
-    fn walk(p: &std::path::Path, sizes: &mut Vec<u64>) {
+    // (`--exclude=<path>` among the paths: left out, as with `a`)
+    let skip: std::collections::HashSet<std::path::PathBuf> =
+        paths.iter().filter_map(|p| p.strip_prefix("--exclude=")).filter_map(|p| std::fs::canonicalize(p).ok()).collect();
+    fn walk(p: &std::path::Path, skip: &std::collections::HashSet<std::path::PathBuf>, sizes: &mut Vec<u64>) {
+        if skip.contains(p) {
+            return;
+        }
         if let Ok(m) = std::fs::metadata(p) {
             if m.is_file() {
                 sizes.push(m.len());
             } else if m.is_dir() {
                 if let Ok(rd) = std::fs::read_dir(p) {
                     for e in rd.flatten() {
-                        walk(&e.path(), sizes);
+                        walk(&e.path(), skip, sizes);
                     }
                 }
             }
         }
     }
     let mut sizes = Vec::new();
-    for p in paths {
-        walk(std::path::Path::new(p), &mut sizes);
+    for p in paths.iter().filter(|p| !p.starts_with("--exclude=")) {
+        let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+        walk(&p, &skip, &mut sizes);
     }
     sizes.sort_unstable_by(|a, b| b.cmp(a));
     let big = sizes.first().copied().unwrap_or(0);

@@ -64,5 +64,5 @@ bar reads.
 ## Icons
 
 File and folder icons come from the system (Windows: the shell's icons; Linux: the user's icon theme). The program
-icon is `sloot/assets/sloot.ico` (and `sloot-locked.ico`, shown while an encrypted archive is open), made from the
+icon is `sloot/assets/sloot.ico`, made from the
 project page's `docs/favicon.png`.

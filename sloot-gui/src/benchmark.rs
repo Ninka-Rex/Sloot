@@ -393,6 +393,7 @@ impl Benchmark {
             .with_icon(style::icon());
         let mut open = true;
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("sloot-benchmark"), vb, |ui, _class| {
+            crate::style::fit_tooltips(ui.ctx());
             if ui.ctx().input(|i| i.viewport().close_requested()) {
                 open = false;
             }
@@ -582,7 +583,7 @@ fn results_table(ui: &mut Ui, rows: &[Row], current: usize, done: bool) {
                 });
                 row.col(|ui| {
                     match r.ok {
-                        Some(true) => ui.colored_label(style::OK, "OK"),
+                        Some(true) => ui.colored_label(style::ok(ui), "OK"),
                         Some(false) => ui
                             .colored_label(style::ERR, if r.note.is_empty() { "Mismatch".to_string() } else { format!("Failed: {}", shorten(&r.note, 10)) })
                             .on_hover_text(&r.note),

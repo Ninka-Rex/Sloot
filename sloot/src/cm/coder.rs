@@ -51,6 +51,14 @@ impl<'a> Decoder<'a> {
         d
     }
 
+    /// Has the decoder read well past its data? An honest stream needs a few bytes of the 0xFF padding (see
+    /// `Encoder::finish`), never more, so a stream that goes on is damaged. Its output is wrong then (the stream
+    /// checksum says so), and the callers stop work on it instead of decoding endless padding.
+    #[inline(always)]
+    pub fn overrun(&self) -> bool {
+        self.pos > self.src.len() + 16
+    }
+
     #[inline(always)]
     fn byte(&mut self) -> u32 {
         let b = if self.pos < self.src.len() { self.src[self.pos] as u32 } else { 255 };
@@ -74,5 +82,30 @@ impl<'a> Decoder<'a> {
             self.x = (self.x << 8) | self.byte();
         }
         bit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An honest stream ends inside the padding allowance; one that is read on and on is flagged.
+    #[test]
+    fn reading_far_past_the_data_is_noticed() {
+        let mut e = Encoder::new();
+        let bits: Vec<u32> = (0..5000u32).map(|i| (i * 7 % 3 == 0) as u32).collect();
+        for &b in &bits {
+            e.encode(b, 20000);
+        }
+        let out = e.finish();
+        let mut d = Decoder::new(&out);
+        for &b in &bits {
+            assert_eq!(d.decode(20000), b);
+        }
+        assert!(!d.overrun(), "an honest stream must not look damaged");
+        for _ in 0..4000 {
+            d.decode(32768);
+        }
+        assert!(d.overrun());
     }
 }
