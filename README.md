@@ -43,6 +43,8 @@ Get the latest release from the [Releases page](https://github.com/Ninka-Rex/Slo
 | [sloot for Windows](https://github.com/Ninka-Rex/Sloot/releases/latest/download/sloot-windows-x64.zip) | `sloot` and `sloot-gui`, 64-bit |
 | [sloot for Linux](https://github.com/Ninka-Rex/Sloot/releases/latest/download/sloot-linux-x64.zip) | `sloot` and `sloot-gui`, 64-bit |
 
+<img src="docs/sloot-gui.png" alt="sloot-gui showing an open archive's folders and files, with size, packed size, ratio, method, CRC, and live progress" width="560">
+
 ## Usage
 
 ```sh
