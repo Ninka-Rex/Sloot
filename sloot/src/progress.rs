@@ -194,16 +194,18 @@ pub fn begin_block(user: u64, raw: u64) {
     }
 }
 
-/// `f` to run on another thread, carrying this thread's archive block, quiet flag, and pool lease.
+/// `f` to run on another thread, carrying this thread's archive block, quiet flag, pool lease and batch share.
 pub fn carry<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
     let b = BLOCK.with(|b| b.get());
     let q = QUIET.with(|q| q.get());
     // ... and the memory reservation of the task it works for (`archive::pool::Lease`)
     let l = crate::archive::lease();
+    let share = crate::archive::batch_share();
     move || {
         BLOCK.with(|x| x.set(b));
         QUIET.with(|x| x.set(q));
         crate::archive::set_lease(l);
+        crate::archive::set_batch_share(share);
         f()
     }
 }
@@ -385,7 +387,8 @@ fn phase_text(p: &str) -> String {
     let shorten = |it: &str| -> String {
         let n = it.chars().count();
         let s: String = if n > 48 { "...".to_string() + &it.chars().skip(n - 45).collect::<String>() } else { it.to_string() };
-        s.replace("  ", " ")
+        // (a name from the archive: no control characters on the one status line, `printable`)
+        crate::printable(&s, &[]).replace("  ", " ")
     };
     let slow = ACTIVE.lock().unwrap().iter().min_by_key(|x| x.3).filter(|x| x.3.elapsed().as_secs_f64() >= 3.0).map(|x| (x.1.clone(), x.2, x.3.elapsed().as_secs_f64()));
     if let Some((name, size, secs)) = slow {
@@ -408,6 +411,84 @@ fn phase_text(p: &str) -> String {
     o
 }
 
+/// Share of each stage before coding (exp 247): reading the files, unwrapping formats, finding duplicates. Measured
+/// on a 3.8 GB folder of 37,000 files (high, files in the disk cache): 4 s, 9 s, 2 s.
+const PREP_W: [f64; 3] = [0.25, 0.6, 0.15];
+
+/// How far the stages before coding are (0 to 1), from the phase and its counts; None in any other phase.
+/// Unwrapping counts half by the bytes scanned and half by the files finished: the scan reaches the end while the
+/// last big files are still being taken apart and checked.
+fn prep_done(p: &str) -> Option<f64> {
+    let f = |d: u64, t: u64| if t > 0 { d.min(t) as f64 / t as f64 } else { 0.0 };
+    let ph = f(PH_DONE.load(Relaxed), PH_TOT.load(Relaxed));
+    if p.starts_with("reading files") {
+        Some(PREP_W[0] * ph)
+    } else if p.starts_with("unwrapping") {
+        let scan = f(SCAN_DONE.load(Relaxed), SCAN_TOT.load(Relaxed));
+        Some(PREP_W[0] + PREP_W[1] * (0.5 * scan + 0.5 * ph))
+    } else if p.starts_with("finding duplicates") || p.starts_with("checking against") {
+        Some(PREP_W[0] + PREP_W[1] + PREP_W[2] * ph)
+    } else {
+        None
+    }
+}
+
+/// Coding speed per worker thread assumed before any coding was measured (bytes/s), by profile (`PROFILES` order):
+/// from timed runs of the `tiny` set. Only the progress shown before coding starts depends on it.
+const NOMINAL_SPEED: [f64; 6] = [2.0e6, 0.32e6, 0.2e6, 0.12e6, 0.06e6, 0.007e6];
+
+/// File bytes prepared so far and how many of them were duplicates (never coded): `prepared`.
+static PREP_RAW: AtomicU64 = AtomicU64::new(0);
+static PREP_DUP: AtomicU64 = AtomicU64::new(0);
+
+/// A batch of `raw` file bytes was prepared, `dup` of them duplicates of data already in the archive or the batch.
+pub fn prepared(raw: u64, dup: u64) {
+    PREP_RAW.fetch_add(raw, Relaxed);
+    PREP_DUP.fetch_add(dup.min(raw), Relaxed);
+}
+
+/// Seconds the coding of `bytes` is assumed to take before it has begun: less the share found to be duplicates
+/// so far (a folder that was 70 % copies was guessed at 53 minutes and took 7).
+fn code_secs_guess(bytes: u64) -> f64 {
+    let p = crate::knobs::config_now().profile.min(NOMINAL_SPEED.len() - 1);
+    let (raw, dup) = (PREP_RAW.load(Relaxed), PREP_DUP.load(Relaxed));
+    let unique = if raw > 0 { 1.0 - dup as f64 / raw as f64 } else { 1.0 };
+    bytes as f64 * unique / (NOMINAL_SPEED[p] * crate::knobs::threads().max(1) as f64)
+}
+
+/// One bar for the whole job (exp 247). Before coding, the stages that prepare the files move it: their share is
+/// their time against the time coding is assumed to take (`code_secs_guess`), so a folder that takes minutes to
+/// unwrap shows real progress and a time left. Once coding starts, the coded share fills what is left of the bar
+/// from where the stages stopped: it never fills up and then starts again at 0, and never moves back.
+#[derive(Default)]
+struct Overall {
+    bar: f64,
+    prep_max: f64,
+    at_code: Option<f64>,
+}
+
+impl Overall {
+    /// `prep`: `prep_done` of the current phase; `coded`: share of the coding done (0 to 1), `coding`: coding has
+    /// begun; `el`: seconds since the start; `code_secs`: assumed time of the coding. Gives the bar (0 to 1) and,
+    /// before coding, an estimate of the time left.
+    fn step(&mut self, prep: Option<f64>, coded: f64, coding: bool, el: f64, code_secs: f64) -> (f64, Option<f64>) {
+        if coding {
+            let b0 = *self.at_code.get_or_insert(self.bar);
+            self.bar = self.bar.max((b0 + (1.0 - b0) * coded.clamp(0.0, 1.0)).min(1.0));
+            return (self.bar, None);
+        }
+        if let Some(p) = prep {
+            self.prep_max = self.prep_max.max(p.clamp(0.0, 1.0));
+        }
+        if self.prep_max < 0.01 || el < 2.0 {
+            return (self.bar, None);
+        }
+        let total = el / self.prep_max + code_secs;
+        self.bar = self.bar.max(el / total);
+        (self.bar, Some(total - el))
+    }
+}
+
 fn fmt_bytes(n: f64) -> String {
     if n >= 1e9 {
         format!("{:.2} GB", n / 1e9)
@@ -423,6 +504,24 @@ fn fmt_bytes(n: f64) -> String {
 fn fmt_time(s: f64) -> String {
     let s = s.max(0.0).round() as u64;
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+/// True while `hold` has the status line off the terminal (and the lock that keeps the line from being drawn halfway).
+static LINE: Mutex<bool> = Mutex::new(false);
+
+/// Run `f` (a question put to the person at the terminal) with the status line cleared and not redrawn, so the
+/// question is not written over. The line comes back when `f` ends.
+pub fn hold<T>(f: impl FnOnce() -> T) -> T {
+    if std::io::stderr().is_terminal() {
+        let mut held = LINE.lock().unwrap_or_else(|e| e.into_inner());
+        *held = true;
+        let mut e = std::io::stderr().lock();
+        let _ = write!(e, "\r\x1b[2K");
+        let _ = e.flush();
+    }
+    let out = f();
+    *LINE.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    out
 }
 
 /// Starts the reporter thread; `stop` it to clear the line.
@@ -451,6 +550,7 @@ pub fn start(verb: &'static str, name: String) -> Reporter {
         let mut code_t0: Option<f64> = None;
         let mut eta_s: Option<f64> = None;
         let mut last_el = 0f64;
+        let mut overall = Overall::default();
         let mut emit = |k: usize| {
             let st = ST.lock().unwrap();
             let (mut tot, mut done, mut outb) = (0u64, 0u64, 0u64);
@@ -511,19 +611,39 @@ pub fn start(verb: &'static str, name: String) -> Reporter {
             let speed = done as f64 / ce.max(1e-3);
             let dt = el - last_el;
             last_el = el;
-            if done > 0 && tot > done && ce >= 30.0 {
+            let coding = code_t0.is_some();
+            let prep = if coding { None } else { prep_done(&st.phase) };
+            let (bar, prep_eta) = overall.step(prep, pct / 100.0, coding, el, code_secs_guess(tot));
+            if let Some(e) = prep_eta {
+                // before coding: the stages' pace plus the assumed coding time, moved 10 % of the way per second
+                eta_s = Some(match eta_s {
+                    None => e,
+                    Some(o) => {
+                        let o = (o - dt).max(0.0);
+                        o + (e - o) * (0.1 * dt).min(1.0)
+                    }
+                });
+            } else if done > 0 && tot > done && ce >= 30.0 {
                 let raw = (tot - done) as f64 / speed;
                 eta_s = Some(match eta_s {
                     None => raw,
-                    // count down, and close 2 % of the gap to the fresh estimate per second
+                    // count down, and close 2 % of the gap to the fresh estimate per second (8 % in the first
+                    // minute of coding: the estimate carried over from before coding was a guess)
                     Some(e) => {
                         let e = (e - dt).max(0.0);
-                        e + (raw - e) * (0.02 * dt).min(1.0)
+                        e + (raw - e) * ((if ce < 90.0 { 0.08 } else { 0.02 }) * dt).min(1.0)
                     }
                 });
             } else if tot <= done {
                 eta_s = None;
+            } else if let Some(e) = eta_s {
+                // the first 30 s of coding: the estimate made before it counts down until coding has its own,
+                // moving towards the guess for what is left (it now knows the share of duplicates)
+                let e = (e - dt).max(0.0);
+                let g = code_secs_guess(tot.saturating_sub(done));
+                eta_s = Some(e + (g - e) * (0.1 * dt).min(1.0));
             }
+            let pct = bar * 100.0;
             let eta = eta_s.map_or("-".to_string(), fmt_time);
             hist.push_back((el, done, coded_in, outb));
             while hist.len() > 2 && hist[0].0 < el - 10.0 {
@@ -566,9 +686,13 @@ pub fn start(verb: &'static str, name: String) -> Reporter {
                 line = line.chars().take(width - 1).collect::<String>() + "…";
             }
             if tty {
-                let mut e = std::io::stderr().lock();
-                let _ = write!(e, "\r\x1b[2K{line}");
-                let _ = e.flush();
+                // (not while a question is on the screen: see `hold`)
+                let held = LINE.lock().unwrap_or_else(|e| e.into_inner());
+                if !*held {
+                    let mut e = std::io::stderr().lock();
+                    let _ = write!(e, "\r\x1b[2K{line}");
+                    let _ = e.flush();
+                }
             }
         };
         while !s2.load(Relaxed) {
@@ -612,4 +736,43 @@ impl Drop for Reporter {
 /// Compact size for task labels.
 pub fn short(n: u64) -> String {
     fmt_bytes(n as f64).replace(' ', "")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Overall;
+
+    /// The bar moves during the stages before coding, then coding fills the rest from there: it never goes back
+    /// and reaches 100 % only at the end (exp 247).
+    #[test]
+    fn one_bar_for_the_whole_job() {
+        let mut o = Overall::default();
+        let mut last = 0.0;
+        let mut eta_seen = false;
+        for k in 0..=100 {
+            let (b, eta) = o.step(Some(k as f64 / 100.0), 0.0, false, 2.0 + k as f64, 600.0);
+            assert!(b >= last && b < 0.5, "{k}: {b}");
+            eta_seen |= eta.is_some_and(|e| e > 500.0);
+            last = b;
+        }
+        assert!(eta_seen && last > 0.1, "{last}");
+        // a phase the stages do not know (prep None), or a lower count, does not move it back
+        assert_eq!(o.step(None, 0.0, false, 103.0, 600.0).0, o.step(Some(0.1), 0.0, false, 103.0, 600.0).0);
+        let b0 = o.step(Some(1.0), 0.0, true, 104.0, 600.0).0;
+        assert!(b0 >= last && b0 < 0.5);
+        for k in 0..=100 {
+            let (b, eta) = o.step(None, k as f64 / 100.0, true, 105.0 + k as f64, 600.0);
+            assert!(b >= last && eta.is_none());
+            last = b;
+        }
+        assert!((last - 1.0).abs() < 1e-9);
+    }
+
+    /// A job with no stages before coding (one file) reads the coded share, as before.
+    #[test]
+    fn without_stages_the_bar_is_the_coded_share() {
+        let mut o = Overall::default();
+        assert_eq!(o.step(None, 0.0, false, 5.0, 100.0), (0.0, None));
+        assert!((o.step(None, 0.4, true, 6.0, 100.0).0 - 0.4).abs() < 1e-9);
+    }
 }

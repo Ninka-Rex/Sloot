@@ -188,7 +188,8 @@ pub fn rebuild(plain: &[u8], recon: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let body = &plain[head_len..plain.len() - tail_len];
-    let ncells = ncols.checked_mul(nrows)?;
+    // (each cell ends with a newline in the body: a count beyond its length is damaged, and is not reserved)
+    let ncells = ncols.checked_mul(nrows).filter(|&n| n <= body.len())?;
     let mut cells: Vec<&[u8]> = Vec::with_capacity(ncells);
     let mut s = 0usize;
     for pos in memchr::memchr_iter(b'\n', body) {
@@ -222,6 +223,18 @@ pub fn rebuild(plain: &[u8], recon: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A damaged cell count is refused before anything is reserved for it.
+    #[test]
+    fn a_cell_count_beyond_the_body_is_refused() {
+        let mut recon = vec![41, 1, b',', 0];
+        for v in [1u64 << 31, 1 << 31, 0, 0] {
+            crate::container::put_var(&mut recon, v);
+        }
+        assert!(rebuild(b"a
+b
+", &recon).is_none());
+    }
 
     #[test]
     fn round_trip_csv() {

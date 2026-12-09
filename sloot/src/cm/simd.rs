@@ -5,11 +5,6 @@
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-v3fn!(
-    /// sum(x[i] * w[i]) with wrapping i32 accumulation.
-    #[allow(dead_code)] // the mixer calls the `_k` kernels inside its own dispatch
-    pub fn dot16(x: &[i16], w: &[i16]) -> i32 => dot16_k
-);
 #[inline(always)]
 pub(crate) fn dot16_k<const V: bool>(x: &[i16], w: &[i16]) -> i32 {
     debug_assert!(x.len() == w.len() && x.len() % 16 == 0);
@@ -39,11 +34,6 @@ pub(crate) fn dot16_k<const V: bool>(x: &[i16], w: &[i16]) -> i32 {
     x.iter().zip(w).fold(0i32, |acc, (&a, &b)| acc.wrapping_add(a as i32 * b as i32))
 }
 
-v3fn!(
-    /// sum(x[i] as i64 * w[i] as i64) (exact; 64-bit wrapping sum in any order).
-    #[allow(dead_code)] // the mixer calls the `_k` kernels inside its own dispatch
-    pub fn dot_i32_i64(x: &[i32], w: &[i32]) -> i64 => dot_i32_i64_k
-);
 #[inline(always)]
 pub(crate) fn dot_i32_i64_k<const V: bool>(x: &[i32], w: &[i32]) -> i64 {
     #[cfg(target_arch = "x86_64")]
@@ -75,12 +65,6 @@ pub(crate) fn dot_i32_i64_k<const V: bool>(x: &[i32], w: &[i32]) -> i64 {
     x.iter().zip(w).fold(0i64, |acc, (&a, &b)| acc.wrapping_add(a as i64 * b as i64))
 }
 
-v3fn!(
-    /// w[i] += ((x[i] as i64 * e + 2^15) >> 16) as i32 (wrapping), for |e| < 2^31 and |x| such that the shifted
-    /// value fits 32 bits (true for the mixer: |x| <= 2^12, |e| <= 2^30).
-    #[allow(dead_code)] // the mixer calls the `_k` kernels inside its own dispatch
-    pub fn train_i32(w: &mut [i32], x: &[i32], e: i64) => train_i32_k
-);
 #[inline(always)]
 pub(crate) fn train_i32_k<const V: bool>(w: &mut [i32], x: &[i32], e: i64) {
     debug_assert!(e >= i32::MIN as i64 && e <= i32::MAX as i64);
@@ -116,11 +100,6 @@ pub(crate) fn train_i32_k<const V: bool>(w: &mut [i32], x: &[i32], e: i64) {
     }
 }
 
-v3fn!(
-    /// w[i] = saturate(w[i] + ((x[i] * e + 2^14) >> 15)).
-    #[allow(dead_code)] // the mixer calls the `_k` kernels inside its own dispatch
-    pub fn train16(w: &mut [i16], x: &[i16], e: i16) => train16_k
-);
 #[inline(always)]
 pub(crate) fn train16_k<const V: bool>(w: &mut [i16], x: &[i16], e: i16) {
     debug_assert!(x.len() == w.len() && x.len() % 16 == 0);
@@ -145,25 +124,43 @@ pub(crate) fn train16_k<const V: bool>(w: &mut [i16], x: &[i16], e: i16) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// The AVX2 kernels give the plain ones' results bit for bit (only where the CPU has AVX2).
     #[test]
     fn kernels_match_scalar() {
         let mut s: u32 = 12345;
         let mut r = || {
             s = s.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            (s >> 8) as i16
+            s >> 8
         };
-        let x: Vec<i16> = (0..64).map(|_| r()).collect();
-        let w: Vec<i16> = (0..64).map(|_| r()).collect();
-        let d = super::dot16(&x, &w);
+        let x: Vec<i16> = (0..64).map(|_| r() as i16).collect();
+        let w: Vec<i16> = (0..64).map(|_| r() as i16).collect();
+        let xi: Vec<i32> = (0..61).map(|_| r() as i32 - (1 << 23)).collect();
+        let wi: Vec<i32> = (0..61).map(|_| r() as i32 - (1 << 23)).collect();
         let e = x.iter().zip(&w).fold(0i32, |a, (&p, &q)| a.wrapping_add(p as i32 * q as i32));
-        assert_eq!(d, e);
+        assert_eq!(dot16_k::<false>(&x, &w), e);
+        let ei = xi.iter().zip(&wi).map(|(&p, &q)| p as i64 * q as i64).sum::<i64>();
+        assert_eq!(dot_i32_i64_k::<false>(&xi, &wi), ei);
+        if !crate::isa::v3() {
+            return;
+        }
+        #[target_feature(enable = "avx2,fma,bmi1,bmi2,lzcnt,popcnt")]
+        unsafe fn v3(x: &[i16], w: &[i16], xi: &[i32], wi: &[i32], ev: i16) -> (i32, i64, Vec<i16>, Vec<i32>) {
+            let mut w1 = w.to_vec();
+            train16_k::<true>(&mut w1, x, ev);
+            let mut w2 = wi.to_vec();
+            train_i32_k::<true>(&mut w2, xi, ev as i64);
+            (dot16_k::<true>(x, w), dot_i32_i64_k::<true>(xi, wi), w1, w2)
+        }
         for ev in [-32768i16, -5, 0, 7, 32767] {
-            let mut w1 = w.clone();
-            super::train16(&mut w1, &x, ev);
-            for i in 0..64 {
-                let want = w[i].saturating_add(((x[i] as i32 * ev as i32 + 0x4000) >> 15) as i16);
-                assert_eq!(w1[i], want);
-            }
+            let (d, di, w1, w2) = unsafe { v3(&x, &w, &xi, &wi, ev) };
+            assert_eq!((d, di), (e, ei));
+            let mut p1 = w.clone();
+            train16_k::<false>(&mut p1, &x, ev);
+            let mut p2 = wi.clone();
+            train_i32_k::<false>(&mut p2, &xi, ev as i64);
+            assert_eq!((w1, w2), (p1, p2), "{ev}");
         }
     }
 }

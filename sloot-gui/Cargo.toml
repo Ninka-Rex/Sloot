@@ -1,6 +1,6 @@
 [package]
 name = "sloot-gui"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 license = "MIT"
 description = "Small desktop front end for the sloot compressor (Windows and Linux)"
@@ -22,6 +22,8 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = "0.13"
+# the KDE drop handshake of Ark (drag_x11.rs); already built for ksni, same features
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 # "Hide to tray": the StatusNotifierItem tray of KDE and others (tray_linux.rs), pure Rust over D-Bus
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 # icons of the user's icon theme are mostly SVG (sysicon.rs)
@@ -36,7 +38,9 @@ unsafe_code = "deny"
 [workspace]
 
 [profile.release]
-# size counts (the GUI ships next to sloot.exe): whole-program LTO, one codegen unit, no symbols
+# size counts (the GUI ships next to sloot.exe): whole-program LTO, one codegen unit, no symbols, and optimized for
+# size (exp 248: 8.12 -> 6.79 MB; the app does little work of its own, sloot does the compressing)
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+opt-level = "s"

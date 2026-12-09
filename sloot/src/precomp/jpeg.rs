@@ -68,6 +68,7 @@ struct Comp {
     ch: usize,
 }
 
+#[derive(Clone)]
 struct Scan {
     comps: Vec<usize>,
     td: Vec<usize>,
@@ -426,6 +427,61 @@ impl<'a> Enc<'a> {
     }
 }
 
+/// Fewest coefficients in a JPEG for its scans to be encoded on several threads (exp 254).
+const PAR_COEFS: usize = 1 << 20;
+
+thread_local! {
+    /// `PAR_COEFS`, or another value for a test on this thread.
+    static PAR_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(PAR_COEFS) };
+}
+
+/// Encode the scans of a rebuild and put each one's bytes at its place in `out` (places in increasing order). Every
+/// scan is encoded from the final coefficients alone, so they can be encoded in any order or at once (exp 254: a
+/// 10 MB progressive JPEG's rebuild took 1.7 s on one core); the bytes are the same either way.
+fn encode_scans(j: &Jpeg, pads: &[Vec<(u32, u32)>], jobs: Vec<(usize, Scan, [Option<HuffTab>; 4], [Option<HuffTab>; 4], usize, usize)>, out: &mut Vec<u8>) -> Option<()> {
+    let par_coefs = PAR_AT.with(|p| p.get());
+    let one = |job: &(usize, Scan, [Option<HuffTab>; 4], [Option<HuffTab>; 4], usize, usize)| {
+        encode_scan(j, &job.1, &job.2, &job.3, job.4, pads.get(job.5)?)
+    };
+    let coefs: usize = j.coef.iter().map(|c| c.len()).sum();
+    let threads = crate::knobs::threads().min(jobs.len());
+    let bytes: Vec<Option<Vec<u8>>> = if threads < 2 || coefs < par_coefs {
+        jobs.iter().map(one).collect()
+    } else {
+        // jobs taken in turn from a shared counter (scans differ a lot in size)
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut got: Vec<(usize, Option<Vec<u8>>)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..threads)
+                .map(|_| {
+                    sc.spawn(|| {
+                        let mut mine = Vec::new();
+                        loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(job) = jobs.get(k) else { break };
+                            mine.push((k, one(job)));
+                        }
+                        mine
+                    })
+                })
+                .collect();
+            hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        got.sort_by_key(|g| g.0);
+        got.into_iter().map(|g| g.1).collect()
+    };
+    let total = out.len() + bytes.iter().map(|b| b.as_ref().map_or(0, |b| b.len())).sum::<usize>();
+    let mut all = Vec::with_capacity(total);
+    let mut from = 0;
+    for (job, b) in jobs.iter().zip(bytes) {
+        all.extend_from_slice(&out[from..job.0]);
+        all.extend_from_slice(&b?);
+        from = job.0;
+    }
+    all.extend_from_slice(&out[from..]);
+    *out = all;
+    Some(())
+}
+
 fn encode_scan(j: &Jpeg, sc: &Scan, dc: &[Option<HuffTab>; 4], ac: &[Option<HuffTab>; 4], restart: usize, pads: &[(u32, u32)]) -> Option<Vec<u8>> {
     let act = if sc.ss > 0 { ac[sc.ta[0]].as_ref() } else { None };
     let mut e = Enc { w: BitOut { o: Vec::new(), acc: 0, n: 0 }, eobrun: 0, be: Vec::new(), act };
@@ -622,13 +678,27 @@ struct Parsed {
     j: Jpeg,
 }
 
+#[derive(Default)]
+struct ParseTrace {
+    markers: Vec<usize>,
+    first_state: usize,
+    sof_pos: Option<usize>,
+    dup_sof: bool,
+}
+
 fn parse(d: &[u8], rebuild: Option<(&Jpeg, &[Vec<(u32, u32)>])>, out: &mut Vec<u8>) -> Option<Parsed> {
+    parse_traced(d, rebuild, out, None)
+}
+
+fn parse_traced(d: &[u8], rebuild: Option<(&Jpeg, &[Vec<(u32, u32)>])>, out: &mut Vec<u8>, mut trace: Option<&mut ParseTrace>) -> Option<Parsed> {
     if d.get(0..2)? != [0xFF, 0xD8] {
         return None;
     }
     let mut p = 2usize;
-    let mut hdr = vec![0xFF, 0xD8];
-    out.extend_from_slice(&[0xFF, 0xD8]);
+    let mut hdr = if rebuild.is_none() { vec![0xFF, 0xD8] } else { Vec::new() };
+    if rebuild.is_some() {
+        out.extend_from_slice(&[0xFF, 0xD8]);
+    }
     let mut dc: [Option<HuffTab>; 4] = Default::default();
     let mut ac: [Option<HuffTab>; 4] = Default::default();
     let mut restart = 0usize;
@@ -636,16 +706,30 @@ fn parse(d: &[u8], rebuild: Option<(&Jpeg, &[Vec<(u32, u32)>])>, out: &mut Vec<u
     let mut j: Option<Jpeg> = None;
     let mut pads = Vec::new();
     let mut scan_no = 0usize;
+    let mut seen_sos = false;
+    // rebuild: the scans to encode, each with the place its bytes go in `out` (encoded at the end, in parallel)
+    let mut jobs: Vec<(usize, Scan, [Option<HuffTab>; 4], [Option<HuffTab>; 4], usize, usize)> = Vec::new();
     loop {
         // marker (allow fill bytes FF FF ... only in the header stream, recorded verbatim)
         if *d.get(p)? != 0xFF {
             return None;
         }
+        if !seen_sos {
+            if let Some(t) = trace.as_deref_mut() {
+                t.markers.push(p);
+            }
+        }
         let m = *d.get(p + 1)?;
         if m == 0xD9 {
-            hdr.extend_from_slice(&[0xFF, 0xD9]);
-            out.extend_from_slice(&[0xFF, 0xD9]);
+            if rebuild.is_none() {
+                hdr.extend_from_slice(&[0xFF, 0xD9]);
+            } else {
+                out.extend_from_slice(&[0xFF, 0xD9]);
+            }
             p += 2;
+            if let Some((jj, pd)) = rebuild {
+                encode_scans(jj, pd, jobs, out)?;
+            }
             let jj = match rebuild {
                 Some(_) => Jpeg { comps: vec![], q: vec![], coef: vec![], mcux: 0, mcuy: 0, hmax: 1, vmax: 1, progressive: false },
                 None => {
@@ -656,8 +740,15 @@ fn parse(d: &[u8], rebuild: Option<(&Jpeg, &[Vec<(u32, u32)>])>, out: &mut Vec<u
             };
             return Some(Parsed { used: p, hdr, pads, j: jj });
         }
-        if !(0xC0..=0xFE).contains(&m) {
+        if !(0xC0..=0xFE).contains(&m) || m == 0xD8 {
             return None;
+        }
+        if !seen_sos && matches!(m, 0xC0..=0xC2 | 0xC4 | 0xDB | 0xDD | 0xDA) {
+            if let Some(t) = trace.as_deref_mut() {
+                if t.first_state == usize::MAX {
+                    t.first_state = p;
+                }
+            }
         }
         let len = u16::from_be_bytes([*d.get(p + 2)?, *d.get(p + 3)?]) as usize;
         if len < 2 {
@@ -665,8 +756,12 @@ fn parse(d: &[u8], rebuild: Option<(&Jpeg, &[Vec<(u32, u32)>])>, out: &mut Vec<u
         }
         let seg = d.get(p..p + 2 + len)?;
         let body = &seg[4..];
-        hdr.extend_from_slice(seg);
-        out.extend_from_slice(seg);
+        if rebuild.is_none() {
+            hdr.extend_from_slice(seg);
+        } else {
+            out.extend_from_slice(seg);
+        }
+        let m_pos = p;
         p += 2 + len;
         match m {
             0xC4 => {
@@ -703,7 +798,16 @@ fn parse(d: &[u8], rebuild: Option<(&Jpeg, &[Vec<(u32, u32)>])>, out: &mut Vec<u
                 }
             }
             0xC0 | 0xC1 | 0xC2 if rebuild.is_none() => {
-                if body.len() < 6 || body[0] != 8 || j.is_some() {
+                if j.is_some() {
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.dup_sof = true;
+                    }
+                    return None;
+                }
+                if let Some(t) = trace.as_deref_mut() {
+                    t.sof_pos = Some(m_pos);
+                }
+                if body.len() < 6 || body[0] != 8 {
                     return None;
                 }
                 let hgt = u16::from_be_bytes([body[1], body[2]]) as usize;
@@ -736,6 +840,7 @@ fn parse(d: &[u8], rebuild: Option<(&Jpeg, &[Vec<(u32, u32)>])>, out: &mut Vec<u
             }
             0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return None, // lossless / hierarchical / arithmetic
             0xDA => {
+                seen_sos = true;
                 let ns = *body.first()? as usize;
                 let mut sc = Scan { comps: vec![], td: vec![], ta: vec![], ss: 0, se: 0, ah: 0, al: 0 };
                 let src: &Jpeg = match rebuild {
@@ -764,10 +869,7 @@ fn parse(d: &[u8], rebuild: Option<(&Jpeg, &[Vec<(u32, u32)>])>, out: &mut Vec<u
                         p += used;
                         pads.push(pd);
                     }
-                    Some((jj, pd)) => {
-                        let bytes = encode_scan(jj, &sc, &dc, &ac, restart, pd.get(scan_no)?)?;
-                        out.extend_from_slice(&bytes);
-                    }
+                    Some(_) => jobs.push((out.len(), sc, dc.clone(), ac.clone(), restart, scan_no)),
                 }
                 scan_no += 1;
             }
@@ -942,10 +1044,53 @@ fn deserialize(d: &[u8], shape: &Jpeg) -> Option<Jpeg> {
     Some(Jpeg { comps: shape.comps.clone(), q, coef, mcux: shape.mcux, mcuy: shape.mcuy, hmax: shape.hmax, vmax: shape.vmax, progressive: shape.progressive })
 }
 
+/// The scan's memory of the last marker chain `parse` turned down, so embedded `FF D8 FF` starts inside a rejected
+/// chain do not walk the remaining markers again.
+#[derive(Default)]
+pub struct Rejected {
+    markers: Vec<usize>,
+    first_state: usize,
+    after_sof: Option<usize>,
+}
+
+impl Rejected {
+    fn fails_from(&self, j: usize) -> bool {
+        let p = j + 2;
+        match self.markers.binary_search(&p) {
+            Ok(idx) if idx > 0 => p <= self.first_state || self.after_sof.is_some_and(|sof| p > sof),
+            _ => false,
+        }
+    }
+}
+
+/// Try to recompress a JPEG starting at `data[i..]`, reusing `memo` across calls on the same `data`.
+pub fn analyse_at(data: &[u8], i: usize, memo: &mut Rejected) -> Option<(usize, Vec<u8>, Vec<u8>)> {
+    if memo.fails_from(i) {
+        return None;
+    }
+    let mut trace = ParseTrace { markers: Vec::new(), first_state: usize::MAX, sof_pos: None, dup_sof: false };
+    let mut sink = Vec::new();
+    let Some(pr) = parse_traced(&data[i..], None, &mut sink, Some(&mut trace)) else {
+        if trace.markers.len() > 1 {
+            trace.markers.iter_mut().for_each(|p| *p += i);
+            let first_state = if trace.first_state == usize::MAX { usize::MAX } else { i + trace.first_state };
+            let after_sof = if trace.dup_sof { None } else { Some(i + trace.sof_pos.unwrap_or(0)) };
+            *memo = Rejected { markers: trace.markers, first_state, after_sof };
+        }
+        return None;
+    };
+    finish_analyse(&data[i..], pr)
+}
+
 /// Try to recompress a JPEG starting at d[0]: returns (bytes used, plain, recon).
+#[cfg(test)]
 pub fn analyse(d: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
     let mut sink = Vec::new();
     let pr = parse(d, None, &mut sink)?;
+    finish_analyse(d, pr)
+}
+
+fn finish_analyse(d: &[u8], pr: Parsed) -> Option<(usize, Vec<u8>, Vec<u8>)> {
     let plain = serialize(&pr.j);
     // recon: header bytes (scan data removed) + pads per scan
     let mut recon = Vec::new();
@@ -955,7 +1100,7 @@ pub fn analyse(d: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
     for sp in &pr.pads {
         put_var(&mut recon, sp.len() as u64);
         for &(v, n) in sp {
-            recon.push((n << 4 | (v & 15)) as u8 | if n > 4 { 0 } else { 0 });
+            recon.push((n << 4 | (v & 15)) as u8);
             recon.push(v as u8);
         }
     }
@@ -1005,16 +1150,46 @@ fn parse_shape(h: &[u8]) -> Option<Jpeg> {
             return None;
         }
         if matches!(m, 0xC0 | 0xC1 | 0xC2) {
-            let body = h.get(p + 4..p + 2 + len)?;
             let mut sink = Vec::new();
             // build a minimal file SOI + SOF + EOI and reuse the parser's SOF logic
             let mut f = vec![0xFF, 0xD8];
             f.extend_from_slice(h.get(p..p + 2 + len)?);
             f.extend_from_slice(&[0xFF, 0xD9]);
-            let _ = body;
             return parse(&f, None, &mut sink).map(|x| x.j);
         }
         p += 2 + len;
     }
     None
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    /// Scans encoded at once give the same bytes as one after another, and the file back (exp 254). Uses the
+    /// development corpus' JPEGs (progressive, 4:2:0 and others); skipped where it is not present.
+    #[test]
+    fn scans_at_once_rebuild_the_same() {
+        let mut n = 0;
+        for dir in ["../corpus/tiny/images", "../corpus/dev/images"] {
+            let Ok(rd) = std::fs::read_dir(dir) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("jpg")) {
+                    continue;
+                }
+                let d = std::fs::read(&p).unwrap();
+                let Some((used, plain, recon)) = analyse(&d) else { continue };
+                PAR_AT.with(|c| c.set(0));
+                let at_once = rebuild(&plain, &recon);
+                PAR_AT.with(|c| c.set(usize::MAX));
+                let in_turn = rebuild(&plain, &recon);
+                PAR_AT.with(|c| c.set(PAR_COEFS));
+                assert!(at_once.as_deref() == Some(&d[..used]), "{}", p.display());
+                assert!(at_once == in_turn, "{}", p.display());
+                n += 1;
+            }
+        }
+        eprintln!("{n} JPEGs");
+    }
 }

@@ -278,7 +278,7 @@ impl PpmTrie {
     }
 
     /// Fill `probs[0..256]` (total ~ `PPM_BASE_SCALE`) from active `min_ctx` chain.
-    fn collect(&mut self, min_ctx: u32, prev_sym: u8, _buf: &[u8], probs: &mut [u32; 256]) -> u8 {
+    fn collect(&mut self, min_ctx: u32, prev_sym: u8, probs: &mut [u32; 256]) -> u8 {
         self.tick = self.tick.wrapping_add(1);
         if self.tick == 0 {
             self.seen.fill(0);
@@ -724,8 +724,6 @@ impl Engine {
         }
     }
 
-    /// Build next-byte probability distribution `[0..256)` summing to `total <= 1<<20`.
-
     fn update_all(&mut self, sym: u8, sym_p_q14: u32, total: u32, ctx_row: usize, cands: &[(u8, [f32; N_AUX]); 14], nc: usize) {
         // 1. SGD update for log-linear weights: lr * sum f * (y - p)
         let inv_tot = 1.0f32 / (total as f32);
@@ -749,11 +747,6 @@ impl Engine {
         let k_wbi = mix64((self.w1 as u64) | (step_tag << 32) | ((self.wcur as u64 & 0xFFFF) << 40));
         let k_wtri = mix64(((self.w2 as u64) << 32) ^ (self.w1 as u64) ^ (step_tag << 48) ^ ((self.wcur as u64 & 0xFF) << 56));
         let k_wskip = mix64((self.w2 as u64) ^ ((step_tag + 17) << 32) ^ ((prev as u64) << 40));
-        let b2 = ((self.c4 >> 8) & 0xFF) as u64;
-        let b3 = ((self.c4 >> 16) & 0xFF) as u64;
-        let b4 = ((self.c4 >> 24) & 0xFF) as u64;
-        let k_skip1 = mix64((b2 << 16) | (b3 << 8) | b4 ^ ((self.min_ctx as u64 & 0) << 32)); // must match top_ord! Wait -> store exact top_ord!
-        let _ = k_skip1;
         let k_doc = (self.w1 ^ ((prev as u32) << 24)) as u32;
 
         self.wbi.update(k_wbi, sym);
@@ -980,7 +973,7 @@ impl PpmIn {
 
     fn begin_byte(&mut self) {
         let prev = (self.eng.c4 & 0xFF) as u8;
-        self.top_ord = self.eng.ppm.collect(self.eng.min_ctx, prev, &self.eng.buf, &mut self.eng.probs);
+        self.top_ord = self.eng.ppm.collect(self.eng.min_ctx, prev, &mut self.eng.probs);
         self.sk_key = self.eng.skip_key(self.top_ord);
         let (total, ctx_row, cands, nc) = self.eng.predict_with_cached_probs(self.sk_key);
         self.total = total;

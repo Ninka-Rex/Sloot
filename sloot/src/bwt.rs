@@ -504,9 +504,20 @@ pub fn untransform(u: &[u8], idx: u32, r: usize, samples: &[u32]) -> Result<Vec<
     Ok(out)
 }
 
-/// Block size (`bwt_block_mb`): the transform's reach. Blocks are sorted side by side.
+/// Block size (`bwt_block_mb`, at most half the `tables` setting: a block takes 6 bytes a byte to sort, so the memory
+/// setting bounds it too; the default, 2 GB, leaves 1 GB blocks): the transform's reach. Blocks are sorted side by
+/// side. The decoder reads each block's length, so this is the packer's choice alone.
+pub(crate) fn block_mb() -> usize {
+    block_mb_of(crate::knobs::cfg())
+}
+
+/// `block_mb` for settings `s`.
+pub(crate) fn block_mb_of(s: &crate::knobs::Settings) -> usize {
+    s.bwt_block_mb.min(s.tables_mb / 2).max(16)
+}
+
 fn block_len(len: usize) -> usize {
-    let bmax = crate::knobs::cfg().bwt_block_mb << 20;
+    let bmax = block_mb() << 20;
     len.div_ceil(len.div_ceil(bmax).max(1))
 }
 
@@ -521,7 +532,7 @@ pub fn compress(data: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let bl = block_len(data.len().max(1));
     let blocks: Vec<&[u8]> = data.chunks(bl).collect();
     let weights: Vec<u64> = blocks.iter().map(|b| b.len() as u64 * 6 + (1 << 20)).collect();
-    let bw: Vec<Bw> = crate::archive::par_map_mem(&weights, crate::archive::mem_budget(), |k| {
+    let bw: Vec<Bw> = crate::archive::par_map_mem(&weights, |k| {
         if blocks[k].len() < 2 {
             Bw { u: blocks[k].to_vec(), idx: 0, r: 0, samples: Vec::new() }
         } else {
@@ -530,7 +541,7 @@ pub fn compress(data: &[u8]) -> (Vec<u8>, Vec<u8>) {
     });
     let sl = SEG_LEN;
     let segs: Vec<(usize, &[u8])> = bw.iter().enumerate().flat_map(|(k, b)| b.u.chunks(sl).map(move |c| (k, c))).collect();
-    let coded: Vec<Vec<u8>> = crate::archive::par_map(segs.len(), crate::archive::jobs_for(true), |i| code(segs[i].1));
+    let coded: Vec<Vec<u8>> = crate::archive::par_map(segs.len(), crate::archive::light_jobs(), |i| code(segs[i].1));
     let mut payload = Vec::with_capacity(coded.iter().map(|c| c.len() + 8).sum::<usize>() + 16);
     put_var(&mut payload, blocks.len() as u64);
     let mut i = 0;
@@ -562,7 +573,7 @@ pub fn decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<u8>, 
     if nb > len.max(1) {
         return Err("damaged BWT stream".into());
     }
-    let mut blocks = Vec::with_capacity(nb);
+    let mut blocks = Vec::with_capacity(nb.min(1 << 16));
     let mut segs: Vec<(usize, usize, &[u8])> = Vec::new();
     let mut total = 0usize;
     for k in 0..nb {
@@ -586,6 +597,11 @@ pub fn decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<u8>, 
         for _ in 0..ns {
             let raw = r.var()? as usize;
             let cl = r.var()? as usize;
+            // (within what its own data can hold, as `decode_stream` checks the whole stream: `uncode` makes its
+            // output at full size at once)
+            if raw as u64 > (cl as u64 + 64) << 22 {
+                return Err("damaged BWT stream".into());
+            }
             sum = sum.checked_add(raw).ok_or("damaged BWT stream")?;
             segs.push((k, raw, r.bytes(cl)?));
         }
@@ -598,13 +614,13 @@ pub fn decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<u8>, 
     if total != len || !r.done() {
         return Err("damaged BWT stream".into());
     }
-    let un: Vec<Vec<u8>> = crate::archive::par_map(segs.len(), crate::archive::jobs_for(true), |i| uncode(segs[i].2, segs[i].1));
+    let un: Vec<Vec<u8>> = crate::archive::par_map(segs.len(), crate::archive::light_jobs(), |i| uncode(segs[i].2, segs[i].1));
     let mut strs: Vec<Vec<u8>> = blocks.iter().map(|b| Vec::with_capacity(b.0)).collect();
     for (s, u) in segs.iter().zip(un) {
         strs[s.0].extend_from_slice(&u);
     }
     let weights: Vec<u64> = blocks.iter().map(|b| b.0 as u64 * 6 + (1 << 20)).collect();
-    let parts: Vec<Result<Vec<u8>, String>> = crate::archive::par_map_mem(&weights, crate::archive::mem_budget(), |k| {
+    let parts: Vec<Result<Vec<u8>, String>> = crate::archive::par_map_mem(&weights, |k| {
         if blocks[k].0 < 2 {
             Ok(strs[k].clone())
         } else {
@@ -620,6 +636,21 @@ pub fn decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<u8>, 
 
 #[cfg(test)]
 mod tests {
+    /// A damaged segment that claims far more than its data can hold is an error, not an allocation of that size.
+    #[test]
+    fn a_segment_too_long_for_its_data_is_refused() {
+        let big = 1u64 << 40;
+        let mut p = Vec::new();
+        // one block of `big` bytes, index 0, one sample rate as long as the block (no samples), one segment of
+        // `big` bytes from one byte
+        for v in [1, big, 0, big, 1, big, 1] {
+            crate::container::put_var(&mut p, v);
+        }
+        p.push(0);
+        let e = super::decompress(&[super::BWT_REV], &p, big as usize).unwrap_err();
+        assert!(e.contains("damaged"), "{e}");
+    }
+
     #[test]
     fn round_trip() {
         let mut text = Vec::new();

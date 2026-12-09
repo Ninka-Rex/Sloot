@@ -35,6 +35,10 @@ pub struct Pack {
 }
 
 fn inflate(p: &[u8], at: usize, size: usize) -> Option<(Vec<u8>, usize)> {
+    // (deflate expands at most ~1032 times: a size beyond that is a damaged pack, and is not reserved)
+    if size > p.len().saturating_sub(at).saturating_mul(1032).saturating_add(64) {
+        return None;
+    }
     let mut z = Decompress::new(true);
     let mut out = Vec::with_capacity(size + 1);
     match z.decompress_vec(p.get(at..)?, &mut out, FlushDecompress::Finish).ok()? {
@@ -75,8 +79,12 @@ fn apply(base: &[u8], delta: &[u8]) -> Option<Vec<u8>> {
     if src != base.len() {
         return None;
     }
-    let mut o = Vec::with_capacity(dst);
+    // (grown as it is applied, stopping past `dst`: a damaged size is not reserved)
+    let mut o = Vec::with_capacity(dst.min(16 << 20));
     while p < delta.len() {
+        if o.len() > dst {
+            return None;
+        }
         let op = delta[p];
         p += 1;
         if op & 0x80 != 0 {
@@ -308,6 +316,24 @@ pub fn source_of(path: &str) -> Option<(u8, String)> {
 mod tests {
     use super::*;
     use flate2::{write::ZlibEncoder, Compression};
+
+    /// Damaged sizes in a pack being archived are refused, not reserved (that would end sloot mid-archive).
+    #[test]
+    fn damaged_sizes_in_a_pack_are_refused() {
+        let t = std::time::Instant::now();
+        assert!(inflate(&[0x78, 0x9c, 3, 0], 0, 1 << 50).is_none());
+        // a delta: base size 1, result size 2^50, one copy of the base byte
+        let mut d = vec![1u8];
+        let mut v = 1u64 << 50;
+        while v >= 0x80 {
+            d.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        d.push(v as u8);
+        d.extend_from_slice(&[0x91, 0, 1]);
+        assert!(apply(b"x", &d).is_none());
+        assert!(t.elapsed().as_secs() < 5);
+    }
     use std::io::Write;
 
     fn z(d: &[u8]) -> Vec<u8> {

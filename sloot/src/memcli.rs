@@ -1,129 +1,134 @@
 //! `sloot mem`: the memory estimate shown in the New archive window.
 
-use crate::{archive, cpu, fast, knobs};
+use crate::{archive, fast, knobs};
 
-/// `sloot mem <profile> <file or folder>...`: roughly how much memory packing / unpacking these takes with
-/// this profile (and the knobs of SLOOT_KNOBS, as with `a`). The biggest block (a big file, or small
-/// files packed together) decides: one stream's model plus its gang members / staggered copies / ensemble helper.
-/// Prints a line for people and one for programs:
-/// `mem pack <bytes> unpack <bytes> biggest <bytes>`.
-pub fn run(profile: &str, paths: &[String]) -> Result<(), String> {
-knobs::set_named(profile, &knobs::env())?;
+/// `sloot mem <profile>`: the most memory a run takes with this profile and the knobs of SLOOT_KNOBS (table size,
+/// block size, threads, memory limit) on the cores it may use (SLOOT_CORES), from those alone: no file is looked at.
+/// - This run: one coder per core sloot codes on at once, each with its model at full size and the block it holds,
+///   within the memory sloot allows itself (`memory_limit`, and its share of this machine).
+/// - Least: one coder on one thread, what unpacking needs on any machine.
+///
+/// Prints a line for people and one for programs: `mem run <bytes> runun <bytes> pack <bytes> unpack <bytes>
+/// cores <n>` (run / runun: this run packing / unpacking; pack / unpack: one thread).
+pub fn run(profile: &str) -> Result<(), String> {
+    knobs::set_named(profile, &knobs::env())?;
     let s = knobs::cfg();
-    let lz = s.lz.is_some();
-    // (`--exclude=<path>` among the paths: left out, as with `a`)
-    let skip: std::collections::HashSet<std::path::PathBuf> =
-        paths.iter().filter_map(|p| p.strip_prefix("--exclude=")).filter_map(|p| std::fs::canonicalize(p).ok()).collect();
-    fn walk(p: &std::path::Path, skip: &std::collections::HashSet<std::path::PathBuf>, sizes: &mut Vec<u64>) {
-        if skip.contains(p) {
-            return;
-        }
-        if let Ok(m) = std::fs::metadata(p) {
-            if m.is_file() {
-                sizes.push(m.len());
-            } else if m.is_dir() {
-                if let Ok(rd) = std::fs::read_dir(p) {
-                    for e in rd.flatten() {
-                        walk(&e.path(), skip, sizes);
-                    }
-                }
+    let cores = if s.light_coders() { archive::light_jobs() } else { knobs::threads().max(1) } as u64;
+    // (the fast engine's coders keep to their own budget; LZ blocks and the main model's to the memory pool's)
+    let budget = if s.fast > 0 { archive::light_budget() } else { archive::mem_budget() };
+    // big text under high: a staggered fork, several copies of one model at once (`fast::stag_mem`, sized for this
+    // machine); the most it takes over the lengths it codes (from 24 MB, below the BWT's)
+    let mut fork = 0;
+    if s.fast == 2 {
+        let top = if s.bwt_from_kb > 0 { (s.bwt_from_kb << 10) - 1 } else { 1 << 30 };
+        let mut len = 32usize << 20;
+        while len <= top.min(s.block_mb.max(1) << 20) {
+            let n = fast::stag_members(len);
+            if n >= 2 {
+                fork = fork.max(fast::stag_mem(len, n) + len as u64);
             }
+            len *= 2;
         }
     }
-    let mut sizes = Vec::new();
-    for p in paths.iter().filter(|p| !p.starts_with("--exclude=")) {
-        let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
-        walk(&p, &skip, &mut sizes);
-    }
-    sizes.sort_unstable_by(|a, b| b.cmp(a));
-    let big = sizes.first().copied().unwrap_or(0);
-    let tot: u64 = sizes.iter().sum();
-    let threads = knobs::threads().max(1) as u64;
+    let e = Estimate::of(s, cores, budget, fork);
     let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
-    // one stream's model: (pack, unpack)
-    let est = |len: usize| -> (u64, u64) {
-        let len = len.max(1);
-        if lz {
-            // measured on 312 MB (working set and commit): the block, its output and, with PPMd / BWT coding the text
-            // (`ppm`), their models and sort arrays
-            let per = if s.lz.is_some_and(|l| l.ppm) { 5 } else { 2 };
-            let m = per * len as u64 + (256 << 20);
-            (m, m)
-        } else if s.fast > 0 {
-            let lvl = s.fast;
-            // (text tables may be bigger, exp 185: the estimate takes the text rule)
-            let one = |l: usize| -> u64 { fast::model_mem(lvl, fast::tbits_stream(lvl, l, Some((0, 0x57))), l) };
-            let piece = 16usize << 20;
-            let m = if lvl == 2 && len > piece + piece / 2 && fast::stag_members(len) >= 2 {
-                fast::stag_mem(len, fast::stag_members(len))
-            } else if len > piece + piece / 2 {
-                let w = cpu::physical().unwrap_or(4).min(len.div_ceil(piece)) as u64;
-                w * one(piece)
-            } else {
-                one(len)
-            };
-            (m + 2 * len as u64, m + len as u64)
-        } else {
-            let b = archive::block_mem(len as u64);
-            let gang = s.split && threads > 1 && len as u64 > 12 << 20;
-            let n = if gang { (s.pieces as u64).min(len as u64 / (256 << 10)).max(1) } else { 1 };
-            // a gang: its shared table and members, as many as the encoder fits (exp 184), and the whole file's
-            // transform copies (enwik9 under ultra: 8 GB table + 5 x 2.85 GB members, peak 26.6 GB: ~4.4 bytes of
-            // buffers per input byte; 6 here)
-            let m = if n > 1 {
-                let n = archive::gang_members(len as u64, n as usize) as u64;
-                (archive::gang_stream_mem(len as u64) - 3 * len as u64) + n * archive::member_mem(len as u64 / n) + 6 * len as u64
-            } else {
-                b
-            };
-            (m, m)
-        }
-    };
-    let blocks = block_sizes(&sizes, tot);
-    // at least: the biggest block alone (what any machine needs); up to: the biggest blocks coded side by side (one
-    // per worker; the main model's are held within sloot's memory budget). Besides the models, the engines other than
-    // LZ (whose figure has it) hold the input when packing and a round of decoded data when unpacking.
-    let (input, round) = if lz { (0, 0) } else { (tot.min(1536 << 20), tot.min(1 << 30)) };
-    let (one_pack, one_unpack) = est(blocks.first().copied().unwrap_or(0) as usize);
-    let (min_pack, min_unpack) = (one_pack + input, one_unpack + round);
-    let workers = if s.light_coders() { cpu::physical().unwrap_or(4) as usize } else { threads as usize };
-    let (mut sp, mut su) = (0u64, 0u64);
-    for &l in blocks.iter().take(workers) {
-        let (a, b) = est(l as usize);
-        sp += a;
-        su += b;
-    }
-    // (sloot holds models back that do not fit its budget: `par_blocks` and the fast engine's coder slots)
-    let cap = match (lz, s.fast > 0) {
-        (true, _) => u64::MAX,
-        (_, true) => archive::light_budget(),
-        _ => archive::mem_budget(),
-    };
-    let (pack, unpack) = ((sp.min(cap.max(one_pack)) + input).max(min_pack), (su.min(cap.max(one_unpack)) + round).max(min_unpack));
-    println!("{profile}: at least {:.1} GB to pack and {:.1} GB to unpack (biggest file {:.0} MB), up to about {:.1} / {:.1} GB with {} files of {:.0} MB in all", gb(min_pack), gb(min_unpack), big as f64 / 1e6, gb(pack), gb(unpack), sizes.len(), tot as f64 / 1e6);
-    println!("mem pack {min_pack} unpack {min_unpack} biggest {big} peak {pack} peakun {unpack}");
+    println!(
+        "{profile}: up to {:.1} GB to pack and {:.1} GB to unpack on {cores} {}, at least {:.1} GB on one thread",
+        gb(e.run),
+        gb(e.run_unpack),
+        if cores == 1 { "thread" } else { "threads" },
+        gb(e.pack.max(e.unpack)),
+    );
+    println!("mem run {} runun {} pack {} unpack {} cores {cores}", e.run, e.run_unpack, e.pack, e.unpack);
     Ok(())
 }
 
-/// About the sizes of the blocks the files end up in, biggest first (the grouping rule of `unwrap.rs`, without the
-/// split by kind): files under the threshold share blocks of `block_mb` MB, the others stand alone. `sizes`: biggest first.
-fn block_sizes(sizes: &[u64], total: u64) -> Vec<u64> {
-let s = knobs::cfg();
-    let ablk = (s.block_mb as u64) << 20;
-    let by_name = s.lz.is_some_and(|l| l.solid_by_name);
-    let small = if !s.solid { 0 } else if by_name { ablk } else { (s.alone_kb as u64) << 10 };
-    let mut blocks: Vec<u64> = sizes.iter().copied().filter(|&l| l >= small).collect();
-    let mut shared = total - blocks.iter().sum::<u64>();
-    // (the main model also keeps shared blocks short enough to leave one for every thread)
-    let mut cap = ablk;
-    if !s.light_coders() && s.group_by_kind {
-        cap = cap.min((shared / knobs::threads().max(1) as u64).max(1 << 20));
+/// The most memory of a run with settings `s` (profile, table size, block size) on `cores` coders at once, within
+/// `budget` (what sloot lets its coders fill side by side; one coder always runs), with `fork` the most a coder that
+/// runs beside them once at a time may take (the big-text fork).
+#[derive(Debug)]
+struct Estimate {
+    /// one coder on one thread
+    pack: u64,
+    unpack: u64,
+    /// this run
+    run: u64,
+    run_unpack: u64,
+}
+
+/// What the archive holds besides the coders: its index, chunk table and buffers.
+const BASE: u64 = archive::BASE_MEM;
+
+impl Estimate {
+    fn of(s: &knobs::Settings, cores: u64, budget: u64, fork: u64) -> Estimate {
+        // (one coder: its model and the block it holds; a coder that runs once at a time beside them, the BWT)
+        let (coder, once) = if let Some(l) = s.lz {
+            // LZ profiles: a block of `block_mb` held, and what it takes to code it (`archive::lz_block_mem`: its
+            // output, the far-match table with `long_range`, its pieces' coders)
+            let block = (s.block_mb as u64) << 20;
+            let far = if l.long_range { crate::lz::far_mem(block as usize) } else { 0 };
+            // (as `archive::lz_block_mem`, for these settings)
+            (block + 2 * block + far + (256 << 20), 0)
+        } else if s.fast > 0 {
+            // the fast engine: a block's stream is cut into a piece per core (at least 16 MB; 24 MB and less stays
+            // whole, `container::encode_stream_h`), tables at their largest (`fast::tbits_stream`, with the helper
+            // under high); text from `bwt_from_kb` up may go to the BWT: 6 bytes a byte of its block, and the block
+            let block = (s.block_mb as u64) << 20;
+            let stream = block.div_ceil(cores).max(24 << 20).min(block.max(24 << 20)) as usize;
+            // (the table as a stream that fills it gets it: a big file's pieces do)
+            let model = fast::model_mem_for(s, s.fast, fast::tbits_stream_for(s, s.fast, 1 << 30, None), stream);
+            let blk = (crate::bwt::block_mb_of(s) as u64) << 20;
+            (model + stream as u64, if s.bwt_from_kb > 0 { 7 * blk + (1 << 20) } else { 0 })
+        } else {
+            // the main model: tables at their largest (`tables`), for the block that fills them
+            // (`archive::block_mem`: 2^(bits - 1) bytes; a longer block adds ~8 bytes a byte)
+            let block = (1u64 << (s.model_table_bits() - 1)).max((s.block_mb as u64) << 20);
+            (archive::block_mem_for(s, block) + block, 0)
+        };
+        let once = once.max(fork);
+        let one = coder.max(once);
+        // every core: a coder on each, one of them the BWT when it is bigger; no more than the budget holds
+        let all = (coder * cores + once.saturating_sub(coder)).min(budget.max(one));
+        let pack = one + BASE;
+        let run = all + BASE;
+        Estimate { pack, unpack: pack, run, run_unpack: run }
     }
-    let cap = cap.max(1 << 20);
-    while shared > 0 {
-        blocks.push(shared.min(cap));
-        shared -= shared.min(cap);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_coder_per_core_within_the_budget() {
+        for p in ["fastest", "fast", "normal", "medium", "high", "ultra"] {
+            let s = knobs::Settings::profile(knobs::index(p).unwrap());
+            let one = Estimate::of(&s, 1, u64::MAX, 0);
+            let eight = Estimate::of(&s, 8, u64::MAX, 0);
+            assert_eq!(one.run, one.pack, "{p}");
+            assert!(eight.run > one.run, "{p}");
+            // a budget below one coder still lets that one run
+            assert_eq!(Estimate::of(&s, 8, 1, 0).run, one.pack, "{p}");
+        }
+        // bigger tables, more memory
+        let mut u = knobs::Settings::profile(knobs::index("ultra").unwrap());
+        u.tables_mb = 512;
+        let small = Estimate::of(&u, 1, u64::MAX, 0).pack;
+        u.tables_mb = 4096;
+        assert!(Estimate::of(&u, 1, u64::MAX, 0).pack > small);
     }
-    blocks.sort_unstable_by(|a, b| b.cmp(a));
-    blocks
+
+    #[test]
+    fn memory_limit_auto_fits_all_profiles_even_with_huge_solid() {
+        for p in ["fastest", "fast", "normal", "medium", "high", "ultra"] {
+            for limit_mb in [1024usize, 2048, 4096] {
+                let c = knobs::config(knobs::index(p).unwrap(), &format!("memory_limit={limit_mb},solid=16384")).unwrap();
+                let cap = archive::mem_cap_for(limit_mb);
+                let e = Estimate::of(&c.s, 20, cap, 0);
+                let limit_bytes = (limit_mb as u64) << 20;
+                assert!(e.pack <= limit_bytes, "{p} limit={limit_mb}MB pack={} > {limit_bytes}", e.pack);
+                assert!(e.run <= limit_bytes, "{p} limit={limit_mb}MB run={} > {limit_bytes}", e.run);
+            }
+        }
+    }
 }

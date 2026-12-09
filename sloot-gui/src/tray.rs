@@ -219,6 +219,11 @@ pub fn restore() {
             let _ = ShowWindow(hwnd(main), SW_RESTORE);
         }
         let _ = SetForegroundWindow(hwnd(main));
+        // the job windows go above the main one: they hold what the user came back to see (once this app has the
+        // foreground, it may hand it to its own other windows)
+        for &h in list.iter().filter(|&&h| h != main) {
+            let _ = SetForegroundWindow(hwnd(h));
+        }
     }
 }
 

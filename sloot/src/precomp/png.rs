@@ -14,18 +14,6 @@ pub(crate) fn paeth(a: i32, b: i32, c: i32) -> i32 {
     }
 }
 
-#[allow(dead_code)]
-#[inline(always)]
-pub(crate) fn png_pred(f: u8, a: i32, b: i32, c: i32) -> i32 {
-    match f {
-        0 => 0,
-        1 => a,
-        2 => b,
-        3 => (a + b) / 2,
-        _ => paeth(a, b, c),
-    }
-}
-
 /// PNG scanlines (filter byte + rowbytes each) -> (raw pixels, filter bytes).
 pub(crate) fn png_unfilter(d: &[u8], rb: usize, bpp: usize) -> Option<(Vec<u8>, Vec<u8>)> {
     if d.len() % (rb + 1) != 0 {

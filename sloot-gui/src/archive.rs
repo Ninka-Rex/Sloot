@@ -79,8 +79,11 @@ pub struct Entry {
     /// Share of the compressed blocks this file uses (`sloot l -v` only; an estimate for files in a solid block).
     pub packed: Option<u64>,
     pub crc: Option<u32>,
-    /// How the file's data was coded ("lz", "cm", "ppm", "cm-text-fast-2", ...); empty if unknown.
+    /// How the file's data was coded ("lz", "cm-full-text", "ppm", "cm-medium-text", ...), or the kind of link ("symlink",
+    /// "junction", "hard link"); empty if unknown.
     pub method: String,
+    /// An earlier version of a file, kept when it was replaced: its path is shown as `path;N`.
+    pub version: bool,
 }
 
 impl Entry {
@@ -91,6 +94,12 @@ impl Entry {
     pub fn kind(&self) -> String {
         if self.is_dir {
             return "File folder".into();
+        }
+        if self.version {
+            return "Earlier version".into();
+        }
+        if matches!(self.method.as_str(), "symlink" | "junction" | "hard link") {
+            return format!("{}{}", self.method[..1].to_uppercase(), &self.method[1..]);
         }
         match self.name().rsplit_once('.') {
             Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() && ext.len() <= 10 => format!("{} file", ext.to_uppercase()),
@@ -117,6 +126,12 @@ pub struct Listing {
     /// The `recovery record: ...` line.
     pub recovery: Option<String>,
     pub acl_sets: Option<u64>,
+    /// File streams stored with the files (NTFS alternate data streams): not in `entries`, they go with their file.
+    pub streams: usize,
+    /// When the archive was made and last changed ("YYYY-MM-DD HH:MM", UTC), from builds that record it.
+    pub made: Option<(String, String)>,
+    /// The number of parts of a split archive.
+    pub parts: Option<u64>,
 }
 
 impl Listing {
@@ -126,8 +141,12 @@ impl Listing {
         self.encrypted.is_some() && self.stored.is_none()
     }
 
+    /// Files, earlier versions not counted (see `versions`).
     pub fn files(&self) -> usize {
-        self.entries.iter().filter(|e| !e.is_dir).count()
+        self.entries.iter().filter(|e| !e.is_dir && !e.version).count()
+    }
+    pub fn versions(&self) -> usize {
+        self.entries.iter().filter(|e| e.version).count()
     }
     pub fn folders(&self) -> usize {
         self.entries.iter().filter(|e| e.is_dir).count()
@@ -193,17 +212,35 @@ fn parse_entry(s: &str) -> Option<Entry> {
     if path.is_empty() {
         return None;
     }
-    Some(Entry { path: path.trim_end_matches('/').to_string(), is_dir: size.is_none(), size: size.unwrap_or(0), modified, packed: None, crc: None, method: String::new() })
+    Some(Entry { path: path.trim_end_matches('/').to_string(), is_dir: size.is_none(), size: size.unwrap_or(0), modified, packed: None, crc: None, method: String::new(), version: false })
 }
 
-/// One `sloot l -v` line: `F|D \t size \t packed \t crc \t method \t time \t path`.
-fn parse_detail(s: &str) -> Option<Entry> {
+/// What a `sloot l -v` line is (its first column).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Line {
+    Folder,
+    File,
+    /// a file stream (`path:name`), stored with its file
+    Stream,
+    /// an earlier version (`path;N`)
+    Version,
+}
+
+/// One `sloot l -v` line: `kind \t size \t packed \t crc \t method \t time \t path`, kind D, F, S or V.
+fn parse_detail(s: &str) -> Option<(Line, Entry)> {
     let f: Vec<&str> = s.splitn(7, '\t').collect();
-    if f.len() != 7 || !(f[0] == "F" || f[0] == "D") || f[6].is_empty() {
+    let line = match f.first().copied()? {
+        "D" => Line::Folder,
+        "F" => Line::File,
+        "S" => Line::Stream,
+        "V" => Line::Version,
+        _ => return None,
+    };
+    if f.len() != 7 || f[6].is_empty() {
         return None;
     }
-    let dir = f[0] == "D";
-    Some(Entry {
+    let dir = line == Line::Folder;
+    let e = Entry {
         path: f[6].trim_end_matches('/').to_string(),
         is_dir: dir,
         size: f[1].parse().ok()?,
@@ -211,7 +248,9 @@ fn parse_detail(s: &str) -> Option<Entry> {
         packed: if dir { None } else { f[2].parse().ok() },
         crc: if dir { None } else { u32::from_str_radix(f[3], 16).ok() },
         method: f[4].to_string(),
-    })
+        version: line == Line::Version,
+    };
+    Some((line, e))
 }
 
 pub fn parse_list(text: &str) -> Result<Listing, String> {
@@ -227,17 +266,16 @@ pub fn parse_list(text: &str) -> Result<Listing, String> {
         l.packed = *nums.last().unwrap_or(&0);
     }
     let start = sum.saturating_sub(n);
-    let mut bad = 0;
     for line in &lines[start..sum] {
-        match parse_detail(line).or_else(|| parse_entry(line)) {
-            Some(e) => l.entries.push(e),
-            None => bad += 1,
+        match parse_detail(line) {
+            Some((Line::Stream, _)) => l.streams += 1,
+            Some((_, e)) => l.entries.push(e),
+            None => l.entries.extend(parse_entry(line)),
         }
     }
-    if n > 0 && l.entries.is_empty() {
+    if n > 0 && l.entries.is_empty() && l.streams == 0 {
         return Err(format!("could not read the listing (first line: {:?})", lines.get(start).unwrap_or(&"")));
     }
-    let _ = bad;
     l.raw = l.entries.iter().map(|e| e.size).sum();
     if lines.first() == Some(&"comment:") && start >= 2 {
         l.comment = lines[1..start.saturating_sub(1).max(1)].join("\n");
@@ -254,6 +292,13 @@ pub fn parse_list(text: &str) -> Result<Listing, String> {
             l.recovery = Some(line.to_string());
         } else if line.ends_with("distinct NTFS permission sets stored") {
             l.acl_sets = digit_runs(line).first().copied();
+        } else if let Some(rest) = line.strip_prefix("archive made ") {
+            // archive made 2026-12-07 14:05 UTC, last changed 2026-12-07 15:00 UTC
+            if let Some((made, changed)) = rest.split_once(" UTC, last changed ") {
+                l.made = Some((made.to_string(), changed.trim_end_matches(" UTC").to_string()));
+            }
+        } else if let Some(rest) = line.strip_prefix("split into ") {
+            l.parts = rest.strip_suffix(" parts").and_then(|n| n.parse().ok());
         }
     }
     Ok(l)
@@ -368,6 +413,31 @@ mod tests {
         assert_eq!(l.entries[1].crc, Some(0x0A1B2C3D));
         assert_eq!(l.entries[1].method, "lz");
         assert_eq!(l.entries[1].path, "in/a b.txt");
+        assert!(!l.entries[1].version && l.streams == 0 && l.made.is_none() && l.parts.is_none());
+    }
+
+    #[test]
+    fn parses_streams_versions_links_and_dates() {
+        // names that look like streams and versions are files unless sloot says otherwise (Linux allows them)
+        let t = "F\t5\t3\t0A1B2C3D\tlz\t2026-12-07 10:00\ta.txt\n\
+                 S\t26\t9\t01020304\tlz\t2026-12-07 10:00\ta.txt:Zone.Identifier\n\
+                 V\t4\t3\t01020305\tlz\t2026-12-06 10:00\ta.txt;1\n\
+                 F\t0\t0\t00000000\tsymlink\t2026-12-07 10:00\tlink\n\
+                 F\t9\t2\t01020306\tlz\t2026-12-07 10:00\tb;1\n\
+                 5 entries, 44 bytes (44 unwrapped and deduplicated) in 1 blocks, 900 bytes packed\n\
+                 archive made 2026-12-01 09:30 UTC, last changed 2026-12-07 10:01 UTC\n\
+                 split into 3 parts\n";
+        let l = parse_list(t).unwrap();
+        let names: Vec<&str> = l.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(names, ["a.txt", "a.txt;1", "link", "b;1"]);
+        assert_eq!(l.streams, 1);
+        assert!(l.entries[1].version && !l.entries[3].version);
+        assert_eq!(l.entries[1].kind(), "Earlier version");
+        assert_eq!(l.entries[2].kind(), "Symlink");
+        assert_eq!(l.entries[3].kind(), "File");
+        assert_eq!(l.made, Some(("2026-12-01 09:30".to_string(), "2026-12-07 10:01".to_string())));
+        assert_eq!(l.parts, Some(3));
+        assert_eq!(l.files(), 3);
     }
 
     #[test]

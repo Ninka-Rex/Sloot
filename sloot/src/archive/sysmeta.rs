@@ -2,49 +2,13 @@
 //!
 //! - Windows attributes (read-only, hidden, system, archive, ...) and Unix mode bits are stored for every entry
 //!   (`Entry::attrs`) and set again on unpacking.
-//! - Creation time is stored for every entry (Windows; on Unix the birth time when the file system has one).
+//! - Creation time is stored for every entry (Windows; on Unix the birth time when the file system has one). `fsx`
+//!   reads and sets the times.
 //! - NTFS security descriptors (owner, group, access list) are stored only when asked (`--acl`, like rar -ow) and
 //!   set again only when asked: restoring an owner needs the right privileges, and a foreign access list can lock
 //!   the user out of their own files. Descriptors are kept once per distinct value in the index.
 
 use std::path::Path;
-use std::time::{Duration, UNIX_EPOCH};
-
-pub fn created_ms(md: &std::fs::Metadata) -> u64 {
-    md.created().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0)
-}
-
-/// Times of a written file (and, on Windows, of a folder).
-pub fn set_times(p: &Path, mtime_ms: u64, ctime_ms: u64, dir: bool) {
-    let mut t = std::fs::FileTimes::new();
-    if mtime_ms > 0 {
-        t = t.set_modified(UNIX_EPOCH + Duration::from_millis(mtime_ms));
-    }
-    #[cfg(windows)]
-    if ctime_ms > 0 {
-        use std::os::windows::fs::FileTimesExt;
-        t = t.set_created(UNIX_EPOCH + Duration::from_millis(ctime_ms));
-    }
-    #[cfg(not(windows))]
-    let _ = ctime_ms;
-    let f = if dir {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            std::fs::File::options().write(true).custom_flags(0x0200_0000).open(p) // FILE_FLAG_BACKUP_SEMANTICS
-        }
-        // (Unix sets a folder's times through a handle opened for reading)
-        #[cfg(not(windows))]
-        {
-            std::fs::File::open(p)
-        }
-    } else {
-        std::fs::File::options().write(true).open(p)
-    };
-    if let Ok(f) = f {
-        let _ = f.set_times(t);
-    }
-}
 
 #[cfg(windows)]
 mod win {
@@ -185,7 +149,7 @@ pub fn read_secret(prompt: &str) -> std::io::Result<zeroize::Zeroizing<String>> 
     if restore.is_some() {
         let _ = std::process::Command::new("stty").arg("echo").stdin(std::process::Stdio::inherit()).status();
     }
-    eprintln!();
+    say!();
     r?;
     let n = s.trim_end_matches(['\r', '\n']).len();
     s.truncate(n);

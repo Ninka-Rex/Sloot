@@ -3,7 +3,7 @@
 The design of the compressor. Change it in the same commit as a design change. Where each part lives is in
 [`sloot/README.md`](../sloot/README.md).
 
-Format numbers: archive `BUILD_REV` 93 · CM model `MODEL_REV` 33 · deflate layer 3 · fast engine 12 · LZ 2 ·
+Format numbers: archive `BUILD_REV` 96 · CM model `MODEL_REV` 33 · deflate layer 3 · fast engine 12 · LZ 2 ·
 PPMd 2 · BWT 1 · sample coder 1.
 
 ## 1. Pipeline
@@ -41,9 +41,9 @@ rezip, and the file is identical to the byte.
 | fastest | PPMd for text, brotli for the rest of what is not binary, LZMA2 for binary data, the sample coder for pixels and audio, in pieces on every core. Containers are unpacked, except LZMA, bzip2 and FLAC (slow to rebuild for little gain), and JPEG / MP3 stay as they are |
 | fast | LZ, PPMd or BWT, chosen per stream from samples. No JPEG or MP3 recompression |
 | normal | the same, with JPEG and MP3 recompression |
-| medium | fast engine (`fast/`), light level; BWT for big text |
-| high (default) | fast engine, all contexts, a second word model, big text on several cores |
-| ultra | main model (`model/`, `cm/`) |
+| medium | `cm-light` (`fast/`, level 1); BWT for big text |
+| high (default) | `cm-medium` (`fast/`, level 2: all contexts, a second word model, big text on several cores) |
+| ultra | `cm-full` (`model/`, `cm/`) |
 
 What each profile does is written out in `Settings::profile` (`knobs.rs`). A user can change a few things with knobs
 (`SLOOT_KNOBS`): `tables` (largest model table, MB), `split`, `pieces`, `mixer_layer`, `ppm_mixer`, `jpeg`, `mp3`,
@@ -86,7 +86,8 @@ scan runs (nesting at most 3 deep); long runs that look random are stored or cod
 
 `sloot a / x / l / t / rm / compact / comment / repair / rr / encrypt / decrypt` (`sloot help archive`). One-file
 archives (`c` / `d`) are separate. The byte layout is described at the top of `archive/mod.rs`; code: `mod.rs`
-(layout, deduplication, blocks), `unwrap.rs`, `read.rs`, `cli.rs`, `crypt.rs`, `recovery.rs`, `sysmeta.rs`.
+(layout, deduplication, blocks), `unwrap.rs`, `read.rs`, `cli.rs`, `crypt.rs`, `recovery.rs`, `sysmeta.rs`, `fsx.rs`
+(links, streams, times), `select.rs` (masks and dates), `volume.rs` (split archives).
 
 ```
 file   = header (SLR, format number, profile, knobs)  archive  [recovery record]
@@ -97,8 +98,18 @@ archive= "SLT" 2 | block records | index | index_pos:u64 index_len:u64 crc32:u32
   absolute paths, empty parts, `.`, `..` and NUL. On Windows, names it cannot hold are rewritten and clashing ones
   numbered. A name that is not valid text is stored with the bad parts replaced, with a warning.
 - **Unwrap, then deduplicate, then compress.** Non-text files go through the format scanner; a file becomes units
-  and a recipe, checked by rebuilding it. Units are cut into content-defined chunks (8 KB and up) and a repeated
-  chunk becomes a reference. A `.sloot` archive found among the files is left as it is, not unpacked again.
+  and a recipe, checked by rebuilding it. Streams already rebuilt while they were found are compared by hash
+  instead of being deflated again, also in files with derived fields (PNG, PDF, PE), and so are JPEG and MP3 streams
+  (rebuilt and compared while they are found). The costliest files are unwrapped first. The zlib parse of a large
+  deflate stream (2 M tokens and up) is emulated in pieces on several threads, joined so that the result equals
+  the one-thread one (`redeflate::diffs_par`), and a large JPEG's scans are encoded at the same time when it is
+  rebuilt (`jpeg::encode_scans`). For a file with derived fields the check keeps only those fields
+  (`unwrap::Blank`), not a copy of the file, and reads the file with them laid over it. Units are cut into
+  content-defined chunks (8 KB and up) and a repeated chunk becomes a reference. A `.sloot` archive found among
+  the files is left as it is, not unpacked again.
+- **Progress.** One bar for the whole job: reading, unwrapping and finding duplicates move it first, by their time
+  against the time coding is assumed to take (`progress.rs`, `Overall`); coding fills the rest. It never goes back.
+  File sizes for batches and progress come from the folder listing (no file is opened for them).
 - **Blocks.** Small units share solid blocks (by extension, or by kind of content with `group_by_kind`); larger ones stand
   alone. LZ profiles put whole files together in large blocks. Blocks are independent.
 - **One index.** Always packed with Brotli, whatever the profile, so listing is quick. A file holds exactly one
@@ -113,8 +124,31 @@ archive= "SLT" 2 | block records | index | index_pos:u64 index_len:u64 crc32:u32
 - **Unpack and test** work in rounds sized by memory: decode the blocks the next files need, write those files,
   drop blocks nothing else uses. A damaged block costs only the files in it: the rest are written, the damaged
   ones are named and nothing is written under their names. A file is written whole or not at all.
-- **Metadata.** Times, attributes or mode bits (restored on the same kind of system; never set-user-id or
-  set-group-id), a CRC-32 per file, a comment. `--acl` stores and restores NTFS permissions.
+- **Metadata.** Times to the nanosecond the system keeps (NTFS: 100 ns; milliseconds before format 94), last access
+  times with `--atime`, attributes or mode bits (restored on the same kind of system; never set-user-id or
+  set-group-id), a CRC-32 per file, a comment, when the archive was made and last changed. `--acl` stores and
+  restores NTFS permissions.
+- **Links and streams (format 94).** Symbolic links and junctions are stored as their targets (`--links=follow`
+  archives what they lead to); a target below the folders archived is stored as an archive path, so the unpacked
+  link leads to the unpacked copy. Unpacking makes links last (no file is written through one) and by default only
+  those that lead inside the output folder. A second name of a hard link is a link to the first, with the data as
+  well (deduplication makes it free), linked again on unpacking. NTFS file streams (`--streams`) are entries with
+  their file's path and the stream's name, written after every file. The archive's own "downloaded" mark is put on
+  what is unpacked from it (`--no-mark` leaves it off).
+- **Earlier versions** (`a --versions[=N]`): a replaced file that changed stays as `name;N` (1 the oldest), at most
+  N of each. `x` writes them only with `--versions` or when one is asked for by name. Readers before format 94 would
+  take links, streams and versions for plain files, so they go only into archives made by format 94 or later.
+- **Choosing files.** `--exclude` (a path, or a name mask such as `*.tmp`), `--exclude-name` (always a name, with
+  or without wildcards: `Thumbs.db`), `--include`, `--newer` / `--older`
+  (a date or an age), `--update=newer|fresh|sync` (compared by modification time). Folders with nothing taken in
+  them are left out. `x --only` takes masks too. `--move` deletes what was archived once the archive tests whole,
+  and only files that are unchanged on disk (size and checksum).
+- **Overwriting.** `x` never writes over a file without being told: it asks once (overwrite, skip, if newer, keep
+  both), and without a terminal it stops unless `--overwrite` is given.
+- **Names and parts.** `{date}`, `{time}`, `{datetime}` in an archive name; `--each` makes one archive per input
+  (`report.pdf.sloot`). `l -v` marks each line D (folder), F (file), S (file stream) or V (earlier version), so a
+  front end does not guess from the name (on Linux `a:b` and `a;1` are ordinary names). `--volume=<size>` cuts a new archive into `name.partN.sloot` files, each with a 16-byte
+  trailer (set id, number, count); reading joins them and checks the set, and a split archive is not changed.
 - **Encryption** (`-e`: aes256, chacha, twofish, serpent, camellia, threefish, cascade). Argon2id turns the
   password into keys. Every record is sealed with an authenticated cipher. Each block has a random id inside the
   seal, so blocks cannot change places. With `--show-names`, names, sizes, times, methods and the comment are
@@ -127,8 +161,9 @@ archive= "SLT" 2 | block records | index | index_pos:u64 index_len:u64 crc32:u32
   only the shards the change falls into are rebuilt. Damage to the record's own header copies is found and rewritten.
 - **Batches.** Large inputs are read and compressed in batches, so memory follows the batch size.
 - **Self-extracting** (`a --sfx`): the program with the archive appended. It cannot be changed afterwards.
-- **Limits.** Changing an archive and building a recovery record read the whole archive into memory. Links are
-  skipped and alternate data streams are not stored.
+- **Limits.** Changing an archive and building a recovery record read the whole archive into memory (a split one is
+  joined in memory too). Streams of folders are not stored, nor the streams of an earlier version. Hard links are
+  found within one batch.
 - **Tests.** `tools/archive_e2e.sh` and `tools/archive_recrypt_e2e.sh`.
 
 ## 3. Transforms (`sloot/src/precomp/`)
@@ -201,6 +236,21 @@ coded on every core: tens of MB/s a core, against a few for the fast engine, for
 some 20 % more on flat images. The unwrapping estimate uses the coder without its match model (exp 225: with it,
 the estimate unwrapped more for almost nothing, at 2 s of 9 on dev).
 
+### Names of the context mixers
+
+`sloot info` and the Method column show the engine as `cm-<weight>-<what it holds>`. There are three weights:
+
+| Name | Engine | Used by |
+|---|---|---|
+| `cm-light` | fast engine, level 1: orders 2, 3, 4, 6 and a word context | medium; typed data (images, x86, fonts) under the LZ profiles |
+| `cm-medium` | fast engine, level 2: adds orders 5 and 8, sparse, word bigram, column and record contexts | high |
+| `cm-full` | the main model (`model/`, `cm/`) with its mixer network and secondary estimation | ultra |
+
+What it holds follows the weight: `-text` (also source code), `-image`, `-audio`, `-jpeg`, `-mp3`, `-x86`, `-arm64`,
+`-font`, `-numbers`, `-worddict`; the full model also has `-code`, `-dotnet` and `-pyc`. No suffix means generic data.
+Before 0.1.5 these were `cm-fast-1`, `cm-fast-2` and plain `cm`, and archives made earlier keep the old names in
+their index (they are labels only; nothing reads them).
+
 ### Fast engine (`sloot/src/fast/`)
 
 A small context-mixing coder: hashed contexts in 16-byte buckets (one bucket serves 4 bits), an order-1 table, a
@@ -257,13 +307,23 @@ table. Members also search each other's text for matches.
 - Models use integer or fixed-order floating-point arithmetic. Every SIMD kernel has a plain version with the same
   results (`isa.rs`), so the choice of kernel never changes an archive, and neither do helper threads.
 - The number of cores can: LZ profiles cut one piece per thread, and large streams are cut or forked into as many
-  parts as the machine suits. Archives of the same files may differ a little between machines; any machine can
+  parts as the threads need, no shorter than a thread's share of the files being coded at that time (a gang has no
+  more members than threads). Archives of the same files may differ a little between machines; any machine can
   unpack them, because the layout is stored.
+- `threads=N` keeps the process to N processors (one per physical core first, performance cores first), so work
+  started inside other work cannot keep more cores busy than that. High's word helper then gets a thread of its own
+  only where the coders leave a processor free; otherwise it runs in line with its coder (same output): a helper
+  and a coder spinning on one processor wait for each other.
 - Solid blocks are coded side by side, longest first, as far as a memory budget allows (about half the machine for
-  the main model). Choices that change the output, such as the number of gang members, depend only on a fixed
-  per-machine bound, not on how much memory happens to be free.
+  the main model, two thirds for the light engines, and never more than `memory_limit`). The budgets follow the
+  memory free during the run: what other programs free is used, and what they take is given up as work ends.
+  Choices inside a block, such as the number of gang members, depend only on a fixed per-machine bound. The files
+  are read in batches of at least 256 MB, sized by the memory free, and each batch is cut into blocks (and its long
+  streams into pieces) on its own: with more files than one batch, two runs on one machine can lay the archive out
+  differently. Both unpack to the same files.
 - Large tables use large memory pages where the system allows it (`bigpage.rs`). This changes speed only.
-- `sloot mem <profile> <files>` estimates the memory a job needs.
+- `sloot mem <profile>` gives the most memory a run with that profile and its knobs takes on the threads it may use,
+  and what one thread needs (unpacking on any machine). It looks at no file.
 
 ## 6. Changing the format
 

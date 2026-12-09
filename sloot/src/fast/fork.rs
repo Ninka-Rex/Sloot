@@ -397,7 +397,7 @@ pub fn cow_mem(len: usize, n: usize, tt: u8, pb: u8) -> u64 {
 
 /// Memory to unpack an M_FSTAG stream (its parameters say whether it is a copy-on-write fork).
 pub fn stag_mem_params(params: &[u8], len: usize) -> u64 {
-    let (tb, n) = (params.get(2).copied().unwrap_or(12).clamp(12, 28), params.get(7).copied().unwrap_or(1).max(1) as usize);
+    let (tb, n) = (params.get(2).copied().unwrap_or(12).clamp(12, 29), params.get(7).copied().unwrap_or(1).max(1) as usize);
     let base = 8 + 4 * (n - 1) + 4 * n;
     if params.len() > base {
         cow_mem(len, n, tb, params[base])
@@ -427,19 +427,25 @@ pub fn stag_members(len: usize) -> usize {
     // at most one member per physical core (more members than cores only queue)
     let most = crate::cpu::physical().unwrap_or(t).min(t).clamp(2, 16);
     let n = (2..=most).find(|&n| stag_plan(len, n, STAG_SHAPE).1[0] <= 44 << 20).unwrap_or(most);
-    // with merge rounds the members share what they learn, so twice the members cost little. Only where the staggered
-    // plan has 2 members (~24-90 MB): with more, the merged fork was smaller but much slower.
-    if n == 2 && most >= MERGE_MAX {
-        return MERGE_MAX;
-    }
-    // a copy-on-write fork has the memory for fewer, longer members
-    if cow_plan(len, n).is_some() {
+    let mut m = if n == 2 && most >= MERGE_MAX {
+        MERGE_MAX
+    } else if cow_plan(len, n).is_some() {
+        // a copy-on-write fork has the memory for fewer, longer members
         let m = COW_MEMBERS.min(n);
-        if cow_plan(len, m).is_some() {
-            return m;
+        if cow_plan(len, m).is_some() { m } else { n }
+    } else {
+        n
+    };
+    if crate::knobs::cfg().memory_limit_mb > 0 {
+        let cap = crate::archive::mem_cap();
+        while m >= 2 && stag_mem(len, m) + len as u64 > cap {
+            m -= 1;
+        }
+        if m < 2 {
+            return 0;
         }
     }
-    n
+    m
 }
 
 /// Bulk-synchronous merging of a copy-on-write fork: after the trunk every member codes its piece in `MERGE_ROUNDS`
@@ -670,9 +676,9 @@ pub fn stag_compress(data: &[u8], lvl: u8, kind: u8, n: usize, shape: f64) -> (V
     let img = if kind > 0 { Some((0usize, kind as usize)) } else { None };
     let mut m = stag_model(lvl, tb, img, len, (crl, crk, crp));
     // exp 184: copy-on-write members all run at once; those whose helper gets no thread of its own (at most physical / 2
-    // helper threads) code slower, so they get shorter pieces (70 % of the others')
+    // helper threads, `helper::helper_cap`) code slower, so they get shorter pieces (70 % of the others')
     if cow.is_some() && m.ens.as_ref().is_some_and(|h| h.th) {
-        let cap = (crate::cpu::physical().unwrap_or(4) / 2).max(1);
+        let cap = super::helper::helper_cap();
         let thr = 1 + cap.saturating_sub(HELPERS.load(std::sync::atomic::Ordering::Acquire)).min(n - 1);
         let w: Vec<usize> = (0..n).map(|k| if k < thr { 100 } else { 70 }).collect();
         let sw: usize = w.iter().sum();
@@ -778,7 +784,7 @@ pub fn stag_decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<
     let base = 8 + 4 * (n.max(1) - 1) + 4 * n;
     // a merged copy-on-write fork has one more byte: its overlay bits
     let cow = if params.len() == base + 1 { Some(params[base]) } else { None };
-    if !(1..=2).contains(&lvl) || !(12..=28).contains(&tb) || n == 0 || (params.len() != base && cow.is_none()) || !matches!(kind, 0 | 0x43 | 0x4E | 0x57) {
+    if !(1..=2).contains(&lvl) || !(12..=29).contains(&tb) || n == 0 || (params.len() != base && cow.is_none()) || !matches!(kind, 0 | 0x43 | 0x4E | 0x57) {
         return Err(BAD.into());
     }
     if cow.is_some_and(|pb| !(12..=28).contains(&pb)) {
@@ -798,9 +804,14 @@ pub fn stag_decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<
     }
     let mut at = payload.len() - rd.rest();
     let mut parts = Vec::with_capacity(n);
-    for &l in &clens {
+    for (k, &l) in clens.iter().enumerate() {
         parts.push(at.checked_add(l).and_then(|e| payload.get(at..e)).ok_or("truncated fast staggered stream")?);
         at += l;
+        // each member's length within what its own data can hold (as `decode_stream` does for the whole stream):
+        // its output is reserved up front
+        if lens[k] as u64 > (l as u64 + 64) << 22 {
+            return Err("corrupt fast staggered layout".into());
+        }
     }
     let img = if kind > 0 { Some((0usize, kind as usize)) } else { None };
     let mut m = stag_model(lvl, tb, img, len, (params[4], params[5], params[6]));

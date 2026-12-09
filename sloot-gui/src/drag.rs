@@ -103,15 +103,25 @@ pub fn is_ours(p: &Path) -> bool {
 }
 
 /// Makes the dragged files, given a progress callback (0..1; false = stop). Run at the drop.
+/// Linux, KDE: told the folder the target dropped on and wants the files unpacked into (Ark's drop handshake, see
+/// `drag_x11`). Called from another thread, after the drop; it must return at once (the app makes a job of it).
+pub type ExtractTo = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+
 pub type Prepare<'a> = &'a mut dyn FnMut(&mut dyn FnMut(f64) -> bool) -> Result<(), String>;
 
 /// Run the platform drag for these files (blocks until the drop or the cancel). The files need not exist yet:
 /// `prepare` makes them when they are dropped.
-pub fn drag_files(files: &[PathBuf], prepare: Prepare) -> Result<Outcome, String> {
+pub fn drag_files(files: &[PathBuf], prepare: Prepare, extract_to: ExtractTo) -> Result<Outcome, String> {
     if files.is_empty() {
         return Ok(Outcome::Cancelled);
     }
-    imp::drag_files(files, prepare)
+    #[cfg(target_os = "linux")]
+    return imp::drag_files(files, prepare, extract_to);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = extract_to;
+        imp::drag_files(files, prepare)
+    }
 }
 
 #[cfg(windows)]

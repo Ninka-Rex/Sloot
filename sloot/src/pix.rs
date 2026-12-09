@@ -387,7 +387,7 @@ pub fn compress(params: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
     let parts: Vec<&[u8]> = data.chunks(bs).collect();
     let pg = crate::progress::task(format!("samples {}", crate::progress::short(data.len() as u64)), data.len() as u64);
     let done = AtomicU64::new(0);
-    let coded = crate::archive::par_map(parts.len(), crate::archive::jobs_for(true), |i| {
+    let coded = crate::archive::par_map(parts.len(), crate::archive::light_jobs(), |i| {
         let mut buf = parts[i].to_vec();
         let mut e = Encoder::new();
         band(&mut e, k, &mut buf);
@@ -428,7 +428,7 @@ pub fn decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<u8>, 
     }
     let pg = crate::progress::task(format!("samples {}", crate::progress::short(len as u64)), len as u64);
     let done = AtomicU64::new(0);
-    let parts = crate::archive::par_map(n, crate::archive::jobs_for(true), |i| {
+    let parts = crate::archive::par_map(n, crate::archive::light_jobs(), |i| {
         let mut buf = vec![0u8; bs.min(len - i * bs)];
         let mut d = Decoder::new(bodies[i]);
         band(&mut d, k, &mut buf);

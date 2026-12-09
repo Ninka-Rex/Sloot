@@ -18,7 +18,18 @@
 //! After the chunk table the index may carry tagged extensions (`tag len bytes`, unknown tags are skipped):
 //! 1 archive comment, 2 creation time per entry, 3 security descriptors (distinct values + one reference per
 //! entry), 4 the OS the attributes come from (0 Windows, 1 Unix), 5 made with a speed profile, 6 the settings header
-//! the file starts with (compared on every read, so a changed header is noticed).
+//! the file starts with (compared on every read, so a changed header is noticed). From format 94:
+//! 7 nanoseconds past the stored millisecond of each entry's modification and creation time, 8 last access time per
+//! entry (ms, ns), 9 links `n { entry kind inside target }` (`fsx::Link`), 10 file streams `n { entry name }`,
+//! 11 earlier versions `n { entry number }`, 12 when the archive was made and last changed (ms since 1970). Then
+//! 13 entry times from 1970-01-01 00:00 back to 1601, which the time slots (ms since 1970, 0 for none) cannot hold:
+//! `n { entry which(0 modified, 1 created, 2 accessed) ms-since-1601 ns }`, those times' slots in tags 2, 7 and 8
+//! left 0; a reader without it sees no time there.
+//!
+//! A file stream (an NTFS alternate data stream) is an entry with its file's path and the stream's name; an earlier
+//! version is an entry with its file's path and a number (shown `name;N`, 1 the oldest). Readers before format 94
+//! would take both for plain files, so they are only put in archives whose settings header says 94 or later
+//! (`Options::specials`).
 //!
 //! Encrypted archives (`crypt.rs`): every record is sealed, and the footer ends in "SLTK" instead of "SLTE". A
 //! block's random `id` is part of what its record is sealed with, so records cannot change places. The index is an
@@ -51,7 +62,7 @@
 //! get recipe `[3] kind path_len:var path` and no data; they are rebuilt after the file they come from, and an
 //! update or removal that would take that file away while keeping them is refused.
 
-use crate::container::{brotli_pack, brotli_unpack, crc32, de_stream, decode_stream, encode_stream_h, put_var, ser_stream, texty, Rd, Stream, MAGIC, MAX_DEPTH};
+use crate::container::{brotli_pack, brotli_unpack, crc32, de_stream, encode_stream_h, put_var, ser_stream, texty, Rd, Stream, MAGIC, MAX_DEPTH};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -62,17 +73,26 @@ pub mod crypt;
 mod fastblock;
 pub mod recovery;
 pub mod sysmeta;
+pub mod fsx;
+pub mod select;
+pub mod volume;
 mod pool;
 mod unwrap;
+pub(crate) mod unreadable;
 mod read;
 use pool::*;
-pub(crate) use pool::{block_mem, jobs_for, lease, light_budget, mem_budget, mem_half, pool_used, member_mem, gang_members, gang_stream_mem, par_map, par_map_mem, set_lease, with_extra, with_model_mem};
+pub(crate) use pool::{batch_share, block_mem, block_mem_for, set_batch_share, light_jobs, lease, light_budget, mem_budget, mem_cap, mem_cap_for, mem_half, pool_used, member_mem, gang_members, par_map, par_map_mem, set_lease, with_extra, with_model_mem, BASE_MEM};
 use unwrap::*;
 use read::*;
 pub(crate) use read::record_check;
 pub use read::{crypt_params, extract, index_pos, read_index, read_listing, set_source, test, trailing};
 
 use crypt::Key;
+
+/// Tests that set process-wide state (the archive being unpacked, the lock of the archive being changed, the
+/// settings) take this, so they do not run at the same time.
+#[cfg(test)]
+pub(crate) static GLOBAL_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub const FORMAT_VERSION: u8 = 2;
 const END: &[u8; 4] = b"SLTE";
@@ -99,7 +119,7 @@ const CMIN: usize = 8 << 10;
 const CBITS: u32 = 15; // a cut every 2^15 bytes on average past the minimum
 const CMAX: usize = 128 << 10;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Entry {
     pub path: String,
     pub dir: bool,
@@ -111,6 +131,57 @@ pub struct Entry {
     pub crc: u32,
     pub recipe: Vec<u8>,               // how the file is rebuilt from its units (empty: it is the unit)
     pub extents: Vec<(u64, u64, u64)>, // block, offset, len
+    pub mtime_ns: u32,                 // nanoseconds past `mtime_ms` (below 1,000,000)
+    pub ctime_ns: u32,
+    pub atime_ms: u64, // last access; 0: not stored
+    pub atime_ns: u32,
+    /// A symbolic link or junction (no data), or a hard link (data as well, see `fsx`).
+    pub link: Option<fsx::Link>,
+    /// A file stream of the file at `path`: the stream's name.
+    pub stream: Option<String>,
+    /// An earlier version of the file at `path` (0: the current one).
+    pub version: u32,
+}
+
+impl Entry {
+    /// A symbolic link or junction: only its target is stored.
+    pub fn is_symlink(&self) -> bool {
+        self.link.as_ref().is_some_and(|l| l.kind != fsx::HARD)
+    }
+
+    /// The current version of a file with data (a hard link too): what another entry may be computed from or
+    /// linked to, by its path.
+    pub fn is_file(&self) -> bool {
+        !self.dir && self.stream.is_none() && self.version == 0 && !self.is_symlink()
+    }
+
+    /// The entry as `sloot l` shows it: `path`, `path:stream`, `path;N`.
+    pub fn shown(&self) -> String {
+        match (&self.stream, self.version) {
+            (Some(s), _) => format!("{}:{s}", self.path),
+            (None, 0) => self.path.clone(),
+            (None, v) => format!("{};{v}", self.path),
+        }
+    }
+
+    /// What one entry replaces another by: the path (`name_key`), plus the stream name or version number.
+    pub fn key(&self) -> String {
+        entry_key(&self.path, self.stream.as_deref(), self.version)
+    }
+}
+
+/// `Entry::key` of a path, stream and version.
+pub fn entry_key(path: &str, stream: Option<&str>, version: u32) -> String {
+    let mut k = name_key(path);
+    if let Some(s) = stream {
+        // stream names are compared without regard to case, as NTFS does
+        k.push_str("\0:");
+        k.push_str(&fsx::fold_case(s));
+    }
+    if version > 0 {
+        k.push_str(&format!("\0;{version}"));
+    }
+    k
 }
 
 /// A data block.
@@ -133,6 +204,32 @@ pub struct Index {
     pub light: bool, // made with a speed profile: blocks are cheap to decode, so all cores are used
     /// The settings header the archive file starts with.
     pub settings: Vec<u8>,
+    /// When the archive was made and last changed (ms since 1970; 0: before format 94).
+    pub created_ms: u64,
+    pub changed_ms: u64,
+}
+
+impl Index {
+    /// The format number in the archive's settings header (what made it), 0 if there is none.
+    pub fn format(&self) -> u8 {
+        match self.settings.as_slice() {
+            [b'S', b'L', b'R', rev, ..] => *rev,
+            _ => 0,
+        }
+    }
+
+    /// Whether this archive may hold links, file streams and earlier versions (made by format 94 or later).
+    pub fn takes_specials(&self) -> bool {
+        self.format() >= SPECIALS_FROM
+    }
+}
+
+/// The first format whose readers know links, file streams and earlier versions.
+pub const SPECIALS_FROM: u8 = 94;
+
+/// Milliseconds since 1970 now.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 /// How an archive is written: what to store and how to protect it.
@@ -141,6 +238,15 @@ pub struct Options<'a> {
     pub comment: Option<String>, // None: keep the old one
     pub acl: bool,               // store security descriptors
     pub key: Option<&'a Key>,
+    pub atime: bool, // store last access times
+    /// Hard links are stored as links (else each name as a file of its own).
+    pub hard_links: bool,
+    /// A replaced file is kept as an earlier version; at most this many of a file (0: no limit). None: replaced.
+    pub versions: Option<u32>,
+    /// Links, file streams and earlier versions may be stored (the archive is format 94 or later; `Index::takes_specials`).
+    pub specials: bool,
+    /// What to do with a file that cannot be read (`--unreadable`).
+    pub unreadable: unreadable::Policy,
 }
 
 /// SHA-256, shortened: a chunk of the same run is taken as a duplicate on its hash and length alone, so the hash
@@ -187,8 +293,8 @@ fn cuts(d: &[u8], g: &[u64; 256]) -> Vec<usize> {
     out
 }
 
-fn meta(md: &std::fs::Metadata) -> (u64, u64) {
-    let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
+/// A file's attributes as the index keeps them: its Windows attributes, or its Unix mode.
+fn meta(md: &std::fs::Metadata) -> u64 {
     #[cfg(windows)]
     let attrs = {
         use std::os::windows::fs::MetadataExt;
@@ -199,53 +305,222 @@ fn meta(md: &std::fs::Metadata) -> (u64, u64) {
         use std::os::unix::fs::PermissionsExt;
         md.permissions().mode() as u64
     };
-    (mtime, attrs)
+    attrs
 }
 
 /// How archive paths are compared when one would replace the other: without regard to case on Windows, exactly
 /// elsewhere (`Makefile` and `makefile` are two files on Linux).
 fn name_key(p: &str) -> String {
-    if cfg!(windows) { p.to_ascii_lowercase() } else { p.to_string() }
+    if cfg!(windows) { fsx::fold_case(p) } else { p.to_string() }
 }
 
-/// Everything under `p`, as (archive path, disk path, is folder), folders before their contents, names sorted.
-/// A path in `skip` (a file or a whole folder, as `std::fs::canonicalize` writes it) is left out.
-fn walk(p: &Path, rel: &str, skip: &std::collections::HashSet<PathBuf>, out: &mut Vec<(String, PathBuf, bool)>) -> Result<(), String> {
-    if skip.contains(p) {
-        return Ok(());
+/// One thing to archive.
+#[derive(Clone, Debug)]
+pub struct Item {
+    /// archive path
+    pub rel: String,
+    /// where it is read from (a file stream: `file:name`)
+    pub disk: PathBuf,
+    pub kind: ItemKind,
+    /// modification time, as the folder listing gave it (a link's own)
+    pub mtime: Option<std::time::SystemTime>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ItemKind {
+    File,
+    Dir,
+    /// a symbolic link or junction, stored as its target
+    Link(fsx::Link),
+    /// a file stream of the file at `rel` (the item before it)
+    Stream(String),
+}
+
+impl Item {
+    pub fn is_dir(&self) -> bool {
+        self.kind == ItemKind::Dir
     }
-    let md = std::fs::symlink_metadata(p).map_err(|e| format!("{}: {e}", shown(p)))?;
-    if md.file_type().is_symlink() {
-        eprintln!("sloot: skipping link {}", shown(p));
-        return Ok(());
-    }
-    if md.is_dir() {
-        out.push((rel.to_string(), p.to_path_buf(), true));
-        // (a name that cannot be read is an error: it was left out of the archive without a word)
-        let list = std::fs::read_dir(p).and_then(|rd| rd.map(|e| e.map(|e| e.file_name())).collect::<std::io::Result<Vec<_>>>());
-        let mut names = list.map_err(|e| format!("{}: {e}", shown(p)))?;
-        names.sort();
-        // a name that is not valid text (possible on both systems) is stored with the bad parts replaced
-        // (compared as the archive compares paths: without case on Windows)
-        let mut taken: std::collections::HashSet<String> = names.iter().filter_map(|n| n.to_str().map(name_key)).collect();
-        for n in names {
-            let s = match n.to_str() {
-                Some(s) => s.to_string(),
-                None => {
-                    let s = unused_name(n.to_string_lossy().into_owned(), &mut taken);
-                    eprintln!("sloot: {}: the name is not valid text; stored as {s}", shown(&p.join(&n)));
-                    s
-                }
-            };
-            walk(&p.join(&n), &format!("{rel}/{s}"), skip, out)?;
+
+    /// What the entry made of it is replaced by (`Entry::key`).
+    pub fn key(&self) -> String {
+        match &self.kind {
+            ItemKind::Stream(s) => entry_key(&self.rel, Some(s), 0),
+            _ => entry_key(&self.rel, None, 0),
         }
-    } else if md.is_file() {
-        out.push((rel.to_string(), p.to_path_buf(), false));
-    } else {
-        // pipes, sockets and devices (Unix): reading one waits for ever or fails the whole archive
-        eprintln!("sloot: skipping {} (not a regular file)", shown(p));
     }
-    Ok(())
+}
+
+/// What to do with symbolic links and junctions found in the inputs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Links {
+    /// stored as links (their target); hard links too
+    #[default]
+    Store,
+    /// archive what they lead to; each name of a hard link as a file of its own
+    Follow,
+    /// left out, with a note
+    Skip,
+}
+
+/// How inputs are searched.
+#[derive(Default)]
+pub struct Find {
+    /// files and folders left out (disk paths)
+    pub skip: Vec<PathBuf>,
+    pub filter: select::Filter,
+    pub links: Links,
+    /// store NTFS file streams (Windows)
+    pub streams: bool,
+}
+
+/// The folder walk: everything under the inputs, as items, folders before their contents, names sorted.
+struct Walker<'a> {
+    find: &'a Find,
+    /// `find.skip` as `std::fs::canonicalize` writes the paths
+    skip: std::collections::HashSet<PathBuf>,
+    out: Vec<Item>,
+    /// each item's size (0 for a folder or link), from the folder listing: on Windows a directory read gives the
+    /// type and size of every name, where asking for one file's metadata opens it (exp 249: three such passes over
+    /// 37,000 files took ~5 s before the first progress line). Only batch sizes and progress use them; the files
+    /// are read for what goes into the archive.
+    sizes: Vec<u64>,
+    /// following links: the real paths of the folders being walked (a link to one of them would never end)
+    stack: Vec<PathBuf>,
+}
+
+impl Walker<'_> {
+    /// `p` (archive path `rel`; `md` its own metadata if the folder listing gave it) and what is below it.
+    /// `real`: its path with links resolved, kept only when links are followed.
+    fn walk(&mut self, p: &Path, rel: &str, md: Option<std::fs::Metadata>, real: Option<PathBuf>) -> Result<(), String> {
+        if self.skip.contains(p) || self.find.filter.excluded(rel) {
+            return Ok(());
+        }
+        let md = match md {
+            Some(m) => m,
+            None => std::fs::symlink_metadata(p).map_err(|e| format!("{}: {e}", shown(p)))?,
+        };
+        let (md, real) = if md.file_type().is_symlink() {
+            match self.find.links {
+                Links::Skip => {
+                    say!("sloot: skipping link {}", shown(p));
+                    return Ok(());
+                }
+                Links::Store => {
+                    if !self.find.filter.takes_file(rel, md.modified().ok()) {
+                        return Ok(());
+                    }
+                    match fsx::read_link(p, &md) {
+                        Ok(l) => {
+                            self.out.push(Item { rel: rel.to_string(), disk: p.to_path_buf(), kind: ItemKind::Link(l), mtime: md.modified().ok() });
+                            self.sizes.push(0);
+                        }
+                        Err(e) => say!("sloot: skipping link {}: {e}", shown(p)),
+                    }
+                    return Ok(());
+                }
+                Links::Follow => match (std::fs::metadata(p), std::fs::canonicalize(p)) {
+                    (Ok(m), Ok(r)) => {
+                        if m.is_dir() && self.stack.contains(&r) {
+                            say!("sloot: skipping link {}: it leads to a folder that holds it", shown(p));
+                            return Ok(());
+                        }
+                        (m, Some(r))
+                    }
+                    (Err(e), _) | (_, Err(e)) => {
+                        say!("sloot: skipping link {}: {e}", shown(p));
+                        return Ok(());
+                    }
+                },
+            }
+        } else {
+            (md, real)
+        };
+        if md.is_dir() {
+            self.out.push(Item { rel: rel.to_string(), disk: p.to_path_buf(), kind: ItemKind::Dir, mtime: md.modified().ok() });
+            self.sizes.push(0);
+            // (a name that cannot be read is an error: it was left out of the archive without a word)
+            let list = std::fs::read_dir(p).and_then(|rd| rd.map(|e| e.and_then(|e| Ok((e.file_name(), e.metadata().ok())))).collect::<std::io::Result<Vec<_>>>());
+            let mut names = list.map_err(|e| format!("{}: {e}", shown(p)))?;
+            names.sort_by(|a, b| a.0.cmp(&b.0));
+            // a name that is not valid text (possible on both systems) is stored with the bad parts replaced
+            // (compared as the archive compares paths: without case on Windows)
+            let mut taken: std::collections::HashSet<String> = names.iter().filter_map(|n| n.0.to_str().map(name_key)).collect();
+            if let Some(r) = &real {
+                self.stack.push(r.clone());
+            }
+            for (n, md) in names {
+                let s = match n.to_str() {
+                    Some(s) => s.to_string(),
+                    None => {
+                        let s = unused_name(n.to_string_lossy().into_owned(), &mut taken);
+                        say!("sloot: {}: the name is not valid text; stored as {s}", shown(&p.join(&n)));
+                        s
+                    }
+                };
+                let sub = real.as_ref().map(|r| r.join(&n));
+                self.walk(&p.join(&n), &format!("{rel}/{s}"), md, sub)?;
+            }
+            if real.is_some() {
+                self.stack.pop();
+            }
+        } else if md.is_file() {
+            if !self.find.filter.takes_file(rel, md.modified().ok()) {
+                return Ok(());
+            }
+            self.out.push(Item { rel: rel.to_string(), disk: p.to_path_buf(), kind: ItemKind::File, mtime: md.modified().ok() });
+            self.sizes.push(md.len());
+            if self.find.streams {
+                for (name, size) in fsx::streams(p) {
+                    if fsx::stream_name_ok(&name) {
+                        self.out.push(Item { rel: rel.to_string(), disk: fsx::stream_path(p, &name), kind: ItemKind::Stream(name), mtime: md.modified().ok() });
+                        self.sizes.push(size);
+                    }
+                }
+            }
+        } else {
+            // pipes, sockets and devices (Unix): reading one waits for ever or fails the whole archive
+            say!("sloot: skipping {} (not a regular file)", shown(p));
+        }
+        Ok(())
+    }
+}
+
+/// Folders with nothing taken in them, when files were picked by name or date (or by an update mode): left out
+/// with their sizes. A folder holding anything that stays is kept.
+pub fn drop_empty_folders(list: &mut Vec<Item>, sizes: &mut Vec<u64>) {
+    let mut full: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for it in list.iter().filter(|it| !it.is_dir()) {
+        let mut r = it.rel.as_str();
+        while let Some(k) = r.rfind('/') {
+            r = &r[..k];
+            if !full.insert(r) {
+                break; // its parents are in already
+            }
+        }
+    }
+    let keep: Vec<bool> = list.iter().map(|it| !it.is_dir() || full.contains(it.rel.as_str())).collect();
+    let mut k = keep.iter();
+    sizes.retain(|_| *k.next().unwrap());
+    let mut k = keep.iter();
+    list.retain(|_| *k.next().unwrap());
+}
+
+/// A link's absolute target that lies below one of the inputs (`roots`: their real paths and archive names), as
+/// an archive path, so that the link leads to the unpacked copy. None: it leads elsewhere.
+fn inside_target(target: &str, roots: &[(String, String)]) -> Option<String> {
+    let t = target.trim_end_matches('/');
+    roots.iter().find_map(|(disk, name)| {
+        let rest = if cfg!(windows) {
+            (t.len() >= disk.len() && t.is_char_boundary(disk.len()) && t[..disk.len()].eq_ignore_ascii_case(disk)).then(|| &t[disk.len()..])
+        } else {
+            t.strip_prefix(disk.as_str())
+        }?;
+        match rest {
+            "" => Some(name.clone()),
+            r if r.starts_with('/') => Some(format!("{name}{r}")),
+            _ => None,
+        }
+    })
 }
 
 /// `name`, or `name (2)` and so on: the first not in `taken`, which it is added to.
@@ -286,7 +561,7 @@ fn ser_index(ix: &Index) -> Vec<u8> {
         put_var(&mut o, e.path.len() as u64);
         o.extend_from_slice(e.path.as_bytes());
         put_var(&mut o, e.size);
-        put_var(&mut o, e.mtime_ms);
+        put_var(&mut o, since_1970(e.mtime_ms));
         put_var(&mut o, e.attrs);
         o.extend_from_slice(&e.crc.to_le_bytes());
         put_var(&mut o, e.recipe.len() as u64);
@@ -316,7 +591,7 @@ fn ser_index(ix: &Index) -> Vec<u8> {
     if ix.entries.iter().any(|e| e.ctime_ms != 0) {
         let mut v = Vec::new();
         for e in &ix.entries {
-            put_var(&mut v, e.ctime_ms);
+            put_var(&mut v, since_1970(e.ctime_ms));
         }
         ext(2, v);
     }
@@ -339,7 +614,98 @@ fn ser_index(ix: &Index) -> Vec<u8> {
     if !ix.settings.is_empty() {
         ext(6, ix.settings.clone());
     }
+    // the slots of tags 7 and 8 hold nothing of an early time (tag 13 has it all), so a reader without tag 13 sees
+    // "no time" there and leaves the file's time alone, as it always did
+    let late_ns = |ms: u64, ns: u32| if is_early(ms, ns) { 0 } else { ns as u64 };
+    if ix.entries.iter().any(|e| late_ns(e.mtime_ms, e.mtime_ns) != 0 || late_ns(e.ctime_ms, e.ctime_ns) != 0) {
+        let mut v = Vec::new();
+        for e in &ix.entries {
+            put_var(&mut v, late_ns(e.mtime_ms, e.mtime_ns));
+            put_var(&mut v, late_ns(e.ctime_ms, e.ctime_ns));
+        }
+        ext(7, v);
+    }
+    if ix.entries.iter().any(|e| since_1970(e.atime_ms) != 0 || late_ns(e.atime_ms, e.atime_ns) != 0) {
+        let mut v = Vec::new();
+        for e in &ix.entries {
+            put_var(&mut v, since_1970(e.atime_ms));
+            put_var(&mut v, late_ns(e.atime_ms, e.atime_ns));
+        }
+        ext(8, v);
+    }
+    // times from 1970-01-01 00:00 back (to 1601), which the slots above cannot hold: `n { entry which ms ns }`, which
+    // 0 modified, 1 created, 2 accessed, ms since 1601
+    let early: Vec<(usize, u8, u64, u32)> = ix
+        .entries
+        .iter()
+        .enumerate()
+        .flat_map(|(k, e)| [(k, 0, e.mtime_ms, e.mtime_ns), (k, 1, e.ctime_ms, e.ctime_ns), (k, 2, e.atime_ms, e.atime_ns)])
+        .filter(|&(_, _, ms, ns)| is_early(ms, ns))
+        .collect();
+    if !early.is_empty() {
+        let mut v = Vec::new();
+        put_var(&mut v, early.len() as u64);
+        for (k, which, ms, ns) in early {
+            put_var(&mut v, k as u64);
+            v.push(which);
+            put_var(&mut v, ms);
+            put_var(&mut v, ns as u64);
+        }
+        ext(13, v);
+    }
+    let some = |f: &dyn Fn(&Entry) -> bool| ix.entries.iter().enumerate().filter(|(_, e)| f(e)).map(|(k, _)| k).collect::<Vec<_>>();
+    let links = some(&|e| e.link.is_some());
+    if !links.is_empty() {
+        let mut v = Vec::new();
+        put_var(&mut v, links.len() as u64);
+        for k in links {
+            let l = ix.entries[k].link.as_ref().unwrap();
+            put_var(&mut v, k as u64);
+            v.push(l.kind);
+            v.push(l.inside as u8);
+            put_var(&mut v, l.target.len() as u64);
+            v.extend_from_slice(l.target.as_bytes());
+        }
+        ext(9, v);
+    }
+    let streams = some(&|e| e.stream.is_some());
+    if !streams.is_empty() {
+        let mut v = Vec::new();
+        put_var(&mut v, streams.len() as u64);
+        for k in streams {
+            let s = ix.entries[k].stream.as_ref().unwrap();
+            put_var(&mut v, k as u64);
+            put_var(&mut v, s.len() as u64);
+            v.extend_from_slice(s.as_bytes());
+        }
+        ext(10, v);
+    }
+    let versions = some(&|e| e.version > 0);
+    if !versions.is_empty() {
+        let mut v = Vec::new();
+        put_var(&mut v, versions.len() as u64);
+        for k in versions {
+            put_var(&mut v, k as u64);
+            put_var(&mut v, ix.entries[k].version as u64);
+        }
+        ext(11, v);
+    }
+    if ix.created_ms != 0 || ix.changed_ms != 0 {
+        let mut v = Vec::new();
+        put_var(&mut v, ix.created_ms);
+        put_var(&mut v, ix.changed_ms);
+        ext(12, v);
+    }
     o
+}
+
+/// Nanoseconds past a millisecond, as the index stores them.
+fn sub_ms(x: &mut Rd) -> Result<u32, String> {
+    let n = x.var()?;
+    if n >= 1_000_000 {
+        return Err("bad time in archive".into());
+    }
+    Ok(n as u32)
 }
 
 fn de_index(b: &[u8]) -> Result<Index, String> {
@@ -367,7 +733,7 @@ fn de_index(b: &[u8]) -> Result<Index, String> {
         for _ in 0..nx {
             extents.push((r.var()?, r.var()?, r.var()?));
         }
-        entries.push(Entry { path, dir, size, mtime_ms, attrs, ctime_ms: 0, sd: 0, crc, recipe, extents });
+        entries.push(Entry { path, dir, size, mtime_ms: since_1601(mtime_ms), attrs, crc, recipe, extents, ..Default::default() });
     }
     let nc = r.var()? as usize;
     let mut chunks = Vec::with_capacity(nc.min(1 << 20));
@@ -376,7 +742,16 @@ fn de_index(b: &[u8]) -> Result<Index, String> {
         h[..HASH_STORED].copy_from_slice(r.bytes(HASH_STORED)?);
         chunks.push((h, r.var()?, r.var()?, r.var()?));
     }
-    let mut ix = Index { blocks, entries, chunks, comment: String::new(), sds: Vec::new(), host: HOST, light: false, settings: Vec::new() };
+    let mut ix = Index { blocks, entries, chunks, comment: String::new(), sds: Vec::new(), host: HOST, light: false, settings: Vec::new(), created_ms: 0, changed_ms: 0 };
+    // an entry named by a tag (links, streams, versions): a number in range, each entry once per tag
+    let ne = ix.entries.len();
+    let entry_of = |x: &mut Rd, seen: &mut Vec<bool>| -> Result<usize, String> {
+        let k = x.var()?;
+        if k >= ne as u64 || std::mem::replace(&mut seen[k as usize], true) {
+            return Err("bad entry reference in archive".into());
+        }
+        Ok(k as usize)
+    };
     while !r.done() {
         let tag = r.var()?;
         let n = r.var()? as usize;
@@ -385,7 +760,7 @@ fn de_index(b: &[u8]) -> Result<Index, String> {
             1 => ix.comment = String::from_utf8_lossy(x.bytes(n)?).into_owned(),
             2 => {
                 for e in ix.entries.iter_mut() {
-                    e.ctime_ms = x.var()?;
+                    e.ctime_ms = since_1601(x.var()?);
                 }
             }
             3 => {
@@ -404,10 +779,104 @@ fn de_index(b: &[u8]) -> Result<Index, String> {
             4 => ix.host = x.bytes(1)?[0],
             5 => ix.light = x.bytes(1)?[0] != 0,
             6 => ix.settings = x.bytes(n)?.to_vec(),
+            7 => {
+                for e in ix.entries.iter_mut() {
+                    e.mtime_ns = sub_ms(&mut x)?;
+                    e.ctime_ns = sub_ms(&mut x)?;
+                }
+            }
+            8 => {
+                for e in ix.entries.iter_mut() {
+                    e.atime_ms = since_1601(x.var()?);
+                    e.atime_ns = sub_ms(&mut x)?;
+                }
+            }
+            9 => {
+                let mut seen = vec![false; ne];
+                for _ in 0..x.var()? {
+                    let k = entry_of(&mut x, &mut seen)?;
+                    let h = x.bytes(2)?;
+                    let (kind, inside) = (h[0], h[1] != 0);
+                    let tl = x.var()? as usize;
+                    let target = String::from_utf8(x.bytes(tl)?.to_vec()).map_err(|_| "bad link in archive")?;
+                    let e = &mut ix.entries[k];
+                    if !(fsx::SYMLINK_FILE..=fsx::HARD).contains(&kind) || e.dir || target.is_empty() || target.contains('\0') {
+                        return Err("bad link in archive".into());
+                    }
+                    if kind != fsx::HARD && (!e.extents.is_empty() || e.size != 0) {
+                        return Err("bad link in archive".into());
+                    }
+                    e.link = Some(fsx::Link { kind, target, inside });
+                }
+            }
+            10 => {
+                let mut seen = vec![false; ne];
+                for _ in 0..x.var()? {
+                    let k = entry_of(&mut x, &mut seen)?;
+                    let l = x.var()? as usize;
+                    let name = String::from_utf8(x.bytes(l)?.to_vec()).map_err(|_| "bad file stream in archive")?;
+                    if !fsx::stream_name_ok(&name) || ix.entries[k].dir {
+                        return Err("bad file stream in archive".into());
+                    }
+                    ix.entries[k].stream = Some(name);
+                }
+            }
+            11 => {
+                let mut seen = vec![false; ne];
+                for _ in 0..x.var()? {
+                    let k = entry_of(&mut x, &mut seen)?;
+                    let v = x.var()?;
+                    if v == 0 || v > u32::MAX as u64 || ix.entries[k].dir {
+                        return Err("bad file version in archive".into());
+                    }
+                    ix.entries[k].version = v as u32;
+                }
+            }
+            12 => {
+                ix.created_ms = x.var()?;
+                ix.changed_ms = x.var()?;
+            }
+            13 => {
+                for _ in 0..x.var()? {
+                    let k = x.var()?;
+                    let (which, ms, ns) = (x.bytes(1)?[0], x.var()?, sub_ms(&mut x)?);
+                    let e = ix.entries.get_mut(k as usize).ok_or("bad entry reference in archive")?;
+                    if !is_early(ms, ns) {
+                        return Err("bad file time in archive".into());
+                    }
+                    let (m, n) = match which {
+                        0 => (&mut e.mtime_ms, &mut e.mtime_ns),
+                        1 => (&mut e.ctime_ms, &mut e.ctime_ns),
+                        2 => (&mut e.atime_ms, &mut e.atime_ns),
+                        _ => return Err("bad file time in archive".into()),
+                    };
+                    (*m, *n) = (ms, ns);
+                }
+            }
             _ => {}
         }
     }
+    // a link is a link of a file of the current version: not a stream or an earlier version as well
+    if ix.entries.iter().any(|e| e.link.is_some() && (e.stream.is_some() || e.version > 0)) {
+        return Err("bad link in archive".into());
+    }
     Ok(ix)
+}
+
+/// An entry time (ms since 1601) as the index's time slots hold it: ms since 1970, 0 for none or for 1970-01-01
+/// 00:00 and before (those go to tag 13; readers before it show no time for them, as they always did).
+fn since_1970(t: u64) -> u64 {
+    t.saturating_sub(fsx::MS_1601_TO_1970)
+}
+
+/// Is an entry time (ms since 1601, ns past them) one from 1970-01-01 00:00 back, which only tag 13 holds?
+fn is_early(ms: u64, ns: u32) -> bool {
+    (ms != 0 || ns != 0) && ms <= fsx::MS_1601_TO_1970
+}
+
+/// A time slot of the index (ms since 1970, 0 for none) as an entry time (ms since 1601).
+fn since_1601(t: u64) -> u64 {
+    if t == 0 { 0 } else { t.saturating_add(fsx::MS_1601_TO_1970) }
 }
 
 /// `ix` as the index record holds it.
@@ -443,21 +912,10 @@ fn listing_of(ix: &Index) -> Index {
     let entries = ix
         .entries
         .iter()
-        .map(|e| Entry {
-            path: e.path.clone(),
-            dir: e.dir,
-            size: e.size,
-            mtime_ms: e.mtime_ms,
-            attrs: e.attrs,
-            ctime_ms: e.ctime_ms,
-            sd: 0,
-            crc: 0,
-            recipe: if e.recipe.first() == Some(&3) { vec![3] } else { Vec::new() },
-            extents: e.extents.clone(),
-        })
+        .map(|e| Entry { sd: 0, crc: 0, recipe: if e.recipe.first() == Some(&3) { vec![3] } else { Vec::new() }, ..e.clone() })
         .collect();
     let blocks = ix.blocks.iter().map(|b| Block { id: [0; 8], method: b.method.clone(), ..*b }).collect();
-    Index { blocks, entries, chunks: Vec::new(), comment: ix.comment.clone(), sds: Vec::new(), host: ix.host, light: ix.light, settings: Vec::new() }
+    Index { blocks, entries, chunks: Vec::new(), comment: ix.comment.clone(), sds: Vec::new(), host: ix.host, light: ix.light, settings: Vec::new(), created_ms: ix.created_ms, changed_ms: ix.changed_ms }
 }
 
 /// The coding method of a block: its main leaf methods, biggest first, at most three.
@@ -516,39 +974,65 @@ pub(crate) fn shown(p: &Path) -> String {
     }
 }
 
-/// Every entry below the inputs: (archive path, disk path, is folder), folders before their contents.
+/// Every entry below the inputs, folders before their contents.
 #[cfg(test)]
-pub fn listing(inputs: &[PathBuf]) -> Result<Vec<(String, PathBuf, bool)>, String> {
-    listing_without(inputs, &[])
+pub fn listing(inputs: &[PathBuf]) -> Result<Vec<Item>, String> {
+    listing_sized(inputs, &Find::default()).map(|l| l.0)
 }
 
-/// `listing` without the files and folders in `skip` (and everything below a folder in it). A path that does not
-/// exist is not an error: there is nothing to leave out.
-pub fn listing_without(inputs: &[PathBuf], skip: &[PathBuf]) -> Result<Vec<(String, PathBuf, bool)>, String> {
-    let skip: std::collections::HashSet<PathBuf> = skip.iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect();
-    let mut list = Vec::new();
+/// Every entry below the inputs as `find` asks (a path in `find.skip` that does not exist is not an error: there
+/// is nothing to leave out), with the size of each as the folder listing gave it (0 for folders; see `Walker`).
+pub fn listing_sized(inputs: &[PathBuf], find: &Find) -> Result<(Vec<Item>, Vec<u64>), String> {
+    let skip = find.skip.iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect();
+    let mut w = Walker { find, skip, out: Vec::new(), sizes: Vec::new(), stack: Vec::new() };
+    let mut roots = Vec::new();
     for p in inputs {
-        let p = std::fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        // an input that is itself a link is stored as one (unless links are followed): its folder is resolved, not it
+        let own_link = find.links != Links::Follow && std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+        let full = if own_link {
+            let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            std::fs::canonicalize(dir).map(|d| d.join(p.file_name().unwrap_or_default()))
+        } else {
+            std::fs::canonicalize(p)
+        };
+        let p = full.map_err(|e| format!("{}: {e}", p.display()))?;
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| format!("{}: cannot name this path in an archive", p.display()))?;
+        if let Some(t) = fsx::plain_target(&p) {
+            roots.push((if cfg!(windows) { t.replace('\\', "/") } else { t }, name.clone()));
+        }
+        let real = (find.links == Links::Follow).then(|| p.clone());
         // (on a thread of its own with a large stack: `walk` goes one call deeper per folder level, and a tree 2000
         // levels deep overflowed the main thread's 1 MB; Windows allows paths of 32767 characters, some 16000 levels.
         // The stack is reserved, not used, until needed)
         std::thread::scope(|sc| {
-            std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(sc, || walk(&p, &name, &skip, &mut list)).map_err(|e| e.to_string())?.join().map_err(|_| "internal error: the folder walk failed".to_string())?
+            std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(sc, || w.walk(&p, &name, None, real)).map_err(|e| e.to_string())?.join().map_err(|_| "internal error: the folder walk failed".to_string())?
         })?;
     }
-    let mut seen = std::collections::HashSet::new();
-    for (rel, _, _) in &list {
-        if !seen.insert(name_key(rel)) {
-            return Err(format!("{rel}: two inputs with the same archive path"));
+    let Walker { out: mut list, mut sizes, .. } = w;
+    // a link that leads into what is archived leads into the unpacked copy
+    for it in list.iter_mut() {
+        if let ItemKind::Link(l) = &mut it.kind {
+            let absolute = Path::new(&l.target).is_absolute() || l.target.starts_with('/');
+            if let Some(a) = inside_target(&l.target, &roots).filter(|_| absolute) {
+                (l.target, l.inside) = (a, true);
+            }
         }
     }
-    Ok(list)
+    if find.filter.picks_files() {
+        drop_empty_folders(&mut list, &mut sizes);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for it in &list {
+        if !seen.insert(it.key()) {
+            return Err(format!("{}: two inputs with the same archive path", it.rel));
+        }
+    }
+    Ok((list, sizes))
 }
 
 /// A whole new archive of `list`; or, with `old`, the records and index that go after its first `old.len` bytes.
 /// Also returns the new index.
-pub fn create_list(list: &[(String, PathBuf, bool)], old: Option<Old>, opt: &Options) -> Result<(Vec<u8>, Stats, Index), String> {
+pub fn create_list(list: &[Item], old: Option<Old>, opt: &Options) -> Result<(Vec<u8>, Stats, Index), String> {
     let key = opt.key;
     let (old_ix, old_len, fetch) = match old {
         Some(o) => (Some(o.ix), o.len, Some(o.fetch)),
@@ -629,7 +1113,7 @@ impl Prep {
 }
 
 /// Read and prepare a batch (everything before coding).
-pub fn prepare(list: &[(String, PathBuf, bool)], prior: Option<&Prior>, opt: &Options) -> Result<Prep, String> {
+pub fn prepare(list: &[Item], prior: Option<&Prior>, opt: &Options) -> Result<Prep, String> {
     let nb0 = prior.map_or(0, |p| p.nb0);
     let empty = HashMap::new();
     let old_chunks: &HashMap<[u8; 16], (u64, u64, u64)> = prior.map_or(&empty, |p| &p.chunks);
@@ -642,19 +1126,50 @@ pub fn prepare(list: &[(String, PathBuf, bool)], prior: Option<&Prior>, opt: &Op
     let mut sds: Vec<Vec<u8>> = prior.map(|p| p.sds.clone()).unwrap_or_default();
     // files are read 8 at a time (exp 174): one at a time, a folder of downloads read at a crawl (each open waits for
     // the virus scanner, or the disk) while every core sat idle; results stay in list order
-    let read: Vec<Result<(std::fs::Metadata, Vec<u8>, u32, Option<Vec<u8>>), String>> = par_map(list.len(), 8, |i| {
-        let (rel, disk, dir) = &list[i];
-        crate::progress::item(rel);
+    type Read = (std::fs::Metadata, Vec<u8>, u32, Option<Vec<u8>>, Option<(u64, u64)>);
+    // None: a file that could not be read and was left out (`unreadable`: asked, or by --unreadable)
+    let read: Vec<Result<Option<Read>, String>> = par_map(list.len(), 8, |i| {
+        let it = &list[i];
+        let disk = &it.disk;
+        crate::progress::item(&it.rel);
+        let read_one = || -> std::io::Result<Read> {
+            // a link's own times and attributes, not its target's
+            let md = if matches!(it.kind, ItemKind::Link(_)) { std::fs::symlink_metadata(disk) } else { std::fs::metadata(disk) }?;
+            let (d, id) = match it.kind {
+                ItemKind::File | ItemKind::Stream(_) => {
+                    use std::io::Read;
+                    let mut f = std::fs::File::open(disk)?;
+                    let id = if opt.hard_links && opt.specials && it.kind == ItemKind::File { fsx::link_id(&f) } else { None };
+                    let mut d = Vec::with_capacity(crate::container::cap(md.len()));
+                    f.read_to_end(&mut d)?;
+                    (d, id)
+                }
+                ItemKind::Dir | ItemKind::Link(_) => (Vec::new(), None),
+            };
+            let c = crc32(&d);
+            let sec = if opt.acl && !matches!(it.kind, ItemKind::Stream(_)) { sysmeta::security(disk) } else { None };
+            Ok((md, d, c, sec, id))
+        };
+        let mut tried = 0;
+        let got = loop {
+            match read_one() {
+                Ok(r) => break Some(r),
+                Err(e) => match unreadable::decide(opt.unreadable, &shown(disk), &e.to_string(), tried)? {
+                    unreadable::Choice::Retry => tried += 1,
+                    unreadable::Choice::Skip => break None,
+                },
+            }
+        };
         crate::progress::phase_add(1);
-        let md = std::fs::metadata(disk).map_err(|e| format!("{}: {e}", shown(disk)))?;
-        let d = if *dir { Vec::new() } else { std::fs::read(disk).map_err(|e| format!("{}: {e}", shown(disk)))? };
-        let c = crc32(&d);
-        let sec = if opt.acl { sysmeta::security(disk) } else { None };
-        Ok((md, d, c, sec))
+        Ok(got)
     });
-    for ((rel, _, dir), r) in list.iter().zip(read) {
-        let (md, d, crc, sec) = r?;
-        let (mtime_ms, attrs) = meta(&md);
+    // names of one file (hard links): the first one met is the one the others link to
+    let mut first_name: HashMap<(u64, u64), String> = HashMap::new();
+    for (it, r) in list.iter().zip(read) {
+        let Some((md, d, crc, sec, id)) = r? else { continue };
+        let attrs = meta(&md);
+        let ((mtime_ms, mtime_ns), (ctime_ms, ctime_ns)) = (fsx::time_parts(md.modified().ok()), fsx::time_parts(md.created().ok()));
+        let (atime_ms, atime_ns) = if opt.atime { fsx::time_parts(md.accessed().ok()) } else { (0, 0) };
         let sd = if opt.acl {
             match sec {
                 Some(v) => match sds.iter().position(|x| *x == v) {
@@ -669,14 +1184,28 @@ pub fn prepare(list: &[(String, PathBuf, bool)], prior: Option<&Prior>, opt: &Op
         } else {
             0
         };
-        let ctime_ms = sysmeta::created_ms(&md);
-        entries.push(Entry { path: rel.clone(), dir: *dir, size: d.len() as u64, mtime_ms, attrs, ctime_ms, sd, crc, recipe: Vec::new(), extents: Vec::new() });
+        let (link, stream) = match &it.kind {
+            ItemKind::Link(l) => (Some(l.clone()), None),
+            ItemKind::Stream(s) => (None, Some(s.clone())),
+            _ => match id {
+                Some(id) => match first_name.get(&id) {
+                    Some(f) => (Some(fsx::Link { kind: fsx::HARD, target: f.clone(), inside: true }), None),
+                    None => {
+                        first_name.insert(id, it.rel.clone());
+                        (None, None)
+                    }
+                },
+                None => (None, None),
+            },
+        };
+        let e = Entry { path: it.rel.clone(), dir: it.is_dir(), size: d.len() as u64, mtime_ms, mtime_ns, attrs, ctime_ms, ctime_ns, atime_ms, atime_ns, sd, crc, link, stream, ..Default::default() };
+        entries.push(e);
         data.push(d);
     }
     let raw: u64 = data.iter().map(|d| d.len() as u64).sum();
     // unwrapping, hashing and chunking run on the light engines' worker count (exp 180): the main model's
     // memory-limited block count (3) left them 4 workers, so under ultra / max a minute of unwrapping dev ran on ~4-9 cores
-    let wide = jobs_for(true).max(4);
+    let wide = light_jobs().max(4);
 
     // --- identical files: only the first is processed
     let fh: Vec<[u8; 16]> = par_map(data.len(), wide, |i| hash128(&data[i]));
@@ -702,8 +1231,12 @@ pub fn prepare(list: &[(String, PathBuf, bool)], prior: Option<&Prior>, opt: &Op
     dup += (0..data.len()).filter(|&i| cross[i].is_some()).map(|i| data[i].len() as u64).sum::<u64>();
 
     // --- unwrap: every file becomes units
-    crate::progress::scan_total(data.iter().enumerate().filter(|(i, _)| twin[*i].is_none() && cross[*i].is_none()).map(|(_, d)| d.len() as u64).sum());
+    let to_scan: u64 = data.iter().enumerate().filter(|(i, _)| twin[*i].is_none() && cross[*i].is_none()).map(|(_, d)| d.len() as u64).sum();
+    crate::progress::scan_total(to_scan);
     crate::progress::phase("unwrapping formats");
+    // bytes of the files finished (exp 247: the overall bar; the scan count reaches the end while the last big
+    // files are still being taken apart and checked)
+    crate::progress::phase_total(to_scan, false);
     let exts: Vec<String> = entries.iter().map(|e| ext_of(&e.path)).collect();
     // the costliest files first (exp 180): in name order one late FLAC / PNG kept a single core busy for seconds
     // after everything else was unwrapped (high, dev: 2.5 s idle; ultra, tiny: 10 s). Cost per byte: audio runs an
@@ -713,6 +1246,8 @@ pub fn prepare(list: &[(String, PathBuf, bool)], prior: Option<&Prior>, opt: &Op
         let w = match exts[i].as_str() {
             "flac" | "wav" => 16,
             "png" | "pdf" | "docx" | "xlsx" | "pptx" | "odt" | "zip" | "jar" | "apk" | "epub" | "gz" | "tgz" => 4,
+            // decoded to coefficients, re-encoded and compared: ~0.25 s per MB (exp 253)
+            "jpg" | "jpeg" | "jfif" | "mp3" => 16,
             _ => 1,
         };
         data[i].len() as u64 * w
@@ -728,12 +1263,12 @@ pub fn prepare(list: &[(String, PathBuf, bool)], prior: Option<&Prior>, opt: &Op
         if let Some(r) = &cross[i] {
             return (r.clone(), Vec::new());
         }
-        let check = |recipe: &[u8], units: &[Unit]| {
+        let check = |recipe: &[u8], units: &[Unit], blank: &Option<unwrap::Blank>| {
             let parts: Vec<&[u8]> = units.iter().map(|u| &u.data[..]).collect();
-            implode_check(&parts, recipe, &data[i])
+            implode_check_b(&parts, recipe, &data[i], blank.as_ref())
         };
         let _busy = crate::progress::item_active(&entries[i].path, data[i].len() as u64);
-        let (mut recipe, mut units) = explode(&data[i], &exts[i], true);
+        let (mut recipe, mut units, mut blank) = explode_b(&data[i], &exts[i], true);
         if !recipe.is_empty() {
             crate::progress::found(&exts[i], units.iter().map(|u| u.data.len() as u64).sum());
         }
@@ -741,16 +1276,18 @@ pub fn prepare(list: &[(String, PathBuf, bool)], prior: Option<&Prior>, opt: &Op
             // the rebuild must give the file back; if it does not, retry without the zip fields, then keep the
             // file as it is
             // (once: a file that passes is not rebuilt a second time, which for a disk image took as long again)
-            let mut ok = check(&recipe, &units);
+            let mut ok = check(&recipe, &units, &blank);
             if !ok {
-                (recipe, units) = explode(&data[i], &exts[i], false);
-                ok = check(&recipe, &units);
+                (recipe, units, blank) = explode_b(&data[i], &exts[i], false);
+                ok = check(&recipe, &units, &blank);
             }
             if !ok {
-                eprintln!("sloot: {}: rebuild check failed, stored without unwrapping", entries[i].path);
+                say!("sloot: {}: rebuild check failed, stored without unwrapping", entries[i].path);
+                crate::progress::phase_add(data[i].len() as u64);
                 return (Vec::new(), vec![Unit { user: data[i].len() as u64, data: data[i].clone(), key: None, depth: MAX_DEPTH, hint: None }]);
             }
         }
+        crate::progress::phase_add(data[i].len() as u64);
         (recipe, units)
     });
     let mut exploded: Vec<(Vec<u8>, Vec<Unit>)> = (0..data.len()).map(|_| (Vec::new(), Vec::new())).collect();
@@ -758,12 +1295,37 @@ pub fn prepare(list: &[(String, PathBuf, bool)], prior: Option<&Prior>, opt: &Op
         exploded[uorder[k]] = v;
     }
     drop(data);
+    let limit_cap = (crate::knobs::cfg().memory_limit_mb > 0).then(|| (crate::knobs::cfg().block_mb << 20).max(1 << 20));
     let mut units: Vec<Unit> = Vec::new();
     let mut file_units: Vec<(usize, usize)> = Vec::with_capacity(exploded.len()); // first unit, count
     for (i, (recipe, us)) in exploded.into_iter().enumerate() {
         entries[i].recipe = recipe;
-        file_units.push((units.len(), us.len()));
-        units.extend(us);
+        let first = units.len();
+        for u in us {
+            let piece_cap = limit_cap.and_then(|c| match u.hint {
+                None | Some((_, 0xE0..=0xE2)) => Some(c),
+                Some((st, ch)) if (1..=4).contains(&ch) && st > 0 => Some((c / st as usize) * st as usize).filter(|&p| p > 0),
+                Some((s, 0xA0)) if s > 0 => {
+                    let frame = ((s >> 8) as usize).max(1) * ((s & 0xFF) as usize).max(1);
+                    Some((c / frame) * frame).filter(|&p| p > 0)
+                }
+                _ => None,
+            });
+            match piece_cap {
+                Some(pc) if u.data.len() > pc => {
+                    let total = u.data.len() as u64;
+                    let mut given = 0u64;
+                    let chunks: Vec<&[u8]> = u.data.chunks(pc).collect();
+                    for (k, ch) in chunks.iter().enumerate() {
+                        let part_user = if k + 1 == chunks.len() { u.user.saturating_sub(given) } else { (u.user as u128 * ch.len() as u128 / total as u128) as u64 };
+                        given += part_user;
+                        units.push(Unit { data: ch.to_vec(), key: u.key.clone(), depth: u.depth, hint: u.hint, user: part_user });
+                    }
+                }
+                _ => units.push(u),
+            }
+        }
+        file_units.push((first, units.len() - first));
     }
     // bytes of the user's file per unwrapped byte of each unit: blocks are built from unwrapped units, the live
     // ratio reports against the files as the user knows them. Each unit counts the bytes it came from (an inflated
@@ -980,6 +1542,7 @@ pub fn prepare(list: &[(String, PathBuf, bool)], prior: Option<&Prior>, opt: &Op
         let k = raw as f64 / counted;
         buser.iter_mut().for_each(|b| *b *= k);
     }
+    crate::progress::prepared(raw, dup);
     Ok(Prep { entries, raws, buser, chunks, sds, raw, dup, next_rest: None })
 }
 
@@ -1033,12 +1596,15 @@ pub fn assemble(p: Prep, streams: Vec<Stream>, old_ix: Option<Index>, base: usiz
     let (nfiles, nfolders) = (entries.iter().filter(|e| !e.dir).count(), entries.iter().filter(|e| e.dir).count());
     let mut comment = String::new();
     let mut settings = None;
+    let mut created_ms = now_ms();
     if let Some(ix) = old_ix {
         comment = ix.comment;
         settings = Some(ix.settings);
-        // the old entries stay unless a new one has their path
-        let new: std::collections::HashSet<String> = entries.iter().map(|e| name_key(&e.path)).collect();
-        let mut all: Vec<Entry> = ix.entries.into_iter().filter(|e| !new.contains(&name_key(&e.path))).collect();
+        if ix.created_ms != 0 {
+            created_ms = ix.created_ms;
+        }
+        let new: std::collections::HashSet<String> = entries.iter().map(Entry::key).collect();
+        let mut all = merge_old(ix.entries, &entries, &new, if opt.specials { opt.versions } else { None });
         let n_old = all.len();
         all.append(&mut entries);
         entries = all;
@@ -1055,8 +1621,61 @@ pub fn assemble(p: Prep, streams: Vec<Stream>, old_ix: Option<Index>, base: usiz
     }
     let light = crate::knobs::cfg().light_coders();
     let settings = settings.unwrap_or_else(crate::knobs::prefix);
-    let ix = Index { blocks, entries, chunks, comment, sds, host: HOST, light, settings };
+    let ix = Index { blocks, entries, chunks, comment, sds, host: HOST, light, settings, created_ms, changed_ms: now_ms() };
     Ok((o, Stats { files: nfiles, folders: nfolders, raw, dup, blocks: nblocks }, ix))
+}
+
+/// The old entries that stay next to the `new` ones (`keys`: theirs): those no new entry replaces. A file's streams
+/// go when the file is replaced. With `versions` a replaced file whose content changed stays as an earlier version
+/// (`name;N`, numbered on from its last one), at most that many of one file kept (0: no limit; the oldest go first);
+/// its streams are not kept with it. A file computed from another one (git pack indexes) is not kept that way:
+/// it is rebuilt from its source's current version.
+fn merge_old(old: Vec<Entry>, new: &[Entry], keys: &std::collections::HashSet<String>, versions: Option<u32>) -> Vec<Entry> {
+    let replaced = |e: &Entry| keys.contains(&entry_key(&e.path, None, 0));
+    let new_of: HashMap<String, &Entry> = new.iter().filter(|e| e.is_file()).map(|e| (name_key(&e.path), e)).collect();
+    // the last version number of each file
+    let mut last: HashMap<String, u32> = HashMap::new();
+    for e in old.iter().filter(|e| e.version > 0) {
+        let v = last.entry(name_key(&e.path)).or_default();
+        *v = (*v).max(e.version);
+    }
+    let mut out = Vec::with_capacity(old.len());
+    for mut e in old {
+        if e.version > 0 {
+            out.push(e); // never replaced: its key has its number
+        } else if e.stream.is_some() {
+            if !replaced(&e) && !keys.contains(&e.key()) {
+                out.push(e);
+            }
+        } else if !keys.contains(&e.key()) {
+            out.push(e);
+        } else if let (Some(_), true, Some(n)) = (versions, e.is_file() && unwrap::cross_of(&e.recipe).is_none() && e.link.is_none(), new_of.get(&name_key(&e.path))) {
+            // only a change makes a version
+            if n.size != e.size || n.crc != e.crc {
+                let v = last.entry(name_key(&e.path)).or_default();
+                *v += 1;
+                e.version = *v;
+                out.push(e);
+            }
+        }
+    }
+    if let Some(max) = versions.filter(|&m| m > 0) {
+        // the newest `max` of each file stay
+        let mut count: HashMap<String, Vec<u32>> = HashMap::new();
+        for e in out.iter().filter(|e| e.version > 0) {
+            count.entry(name_key(&e.path)).or_default().push(e.version);
+        }
+        let floor: HashMap<String, u32> = count
+            .into_iter()
+            .filter(|(_, v)| v.len() > max as usize)
+            .map(|(k, mut v)| {
+                v.sort_unstable();
+                (k, v[v.len() - max as usize])
+            })
+            .collect();
+        out.retain(|e| e.version == 0 || floor.get(&name_key(&e.path)).is_none_or(|&f| e.version >= f));
+    }
+    out
 }
 
 fn block_id(key: Option<&Key>) -> [u8; 8] {
@@ -1117,8 +1736,7 @@ pub fn index_tail(ix: &Index, base: usize, key: Option<&Key>) -> Vec<u8> {
 
 /// Take entries (a path, or a folder with everything below it) out of the index. Returns how many went.
 pub fn remove(ix: &mut Index, paths: &[String]) -> Result<usize, String> {
-    // (on Unix a backslash is part of a name, not a separator)
-    let want: Vec<String> = paths.iter().map(|p| if cfg!(windows) { p.replace('\\', "/") } else { p.clone() }.trim_matches('/').to_string()).collect();
+    let want: Vec<String> = paths.iter().map(|p| select::arc_path(p)).collect();
     let n0 = ix.entries.len();
     // a path or a folder prefix, with or without regard to case
     let hit = |p: &str, w: &str, exact: bool| {
@@ -1126,8 +1744,10 @@ pub fn remove(ix: &mut Index, paths: &[String]) -> Result<usize, String> {
         p == w || (p.len() > w.len() && p.starts_with(w.as_str()) && p.as_bytes()[w.len()] == b'/')
     };
     // per pattern: exact case first; case-insensitive only if nothing matches exactly (A.txt and a.txt can coexist)
-    let exact: Vec<bool> = want.iter().map(|w| ix.entries.iter().any(|e| hit(&e.path, w, true))).collect();
-    ix.entries.retain(|e| !want.iter().zip(&exact).any(|(w, &x)| hit(&e.path, w, x)));
+    // (a file takes its streams and earlier versions with it; `name:stream` and `name;N` take only that one)
+    let hits = |e: &Entry, w: &str, exact: bool| hit(&e.path, w, exact) || (e.stream.is_some() || e.version > 0) && hit(&e.shown(), w, exact);
+    let exact: Vec<bool> = want.iter().map(|w| ix.entries.iter().any(|e| hits(e, w, true))).collect();
+    ix.entries.retain(|e| !want.iter().zip(&exact).any(|(w, &x)| hits(e, w, x)));
     let gone = n0 - ix.entries.len();
     if gone == 0 {
         return Err("no entry with such a path (paths are as `sloot l` prints them)".into());
@@ -1218,7 +1838,7 @@ pub fn compact(b: &[u8], ix: &Index, key: Option<&Key>) -> Result<Vec<u8>, Strin
         }
         Ok(Some(s))
     });
-    let mut new = Index { blocks: Vec::new(), entries: ix.entries.clone(), chunks: Vec::new(), comment: ix.comment.clone(), sds: ix.sds.clone(), host: ix.host, light: ix.light, settings: ix.settings.clone() };
+    let mut new = Index { blocks: Vec::new(), entries: ix.entries.clone(), chunks: Vec::new(), comment: ix.comment.clone(), sds: ix.sds.clone(), host: ix.host, light: ix.light, settings: ix.settings.clone(), created_ms: ix.created_ms, changed_ms: ix.changed_ms };
     let mut o = Vec::new();
     o.extend_from_slice(MAGIC);
     o.push(FORMAT_VERSION);
@@ -1354,12 +1974,131 @@ mod tests {
         }
     }
 
+    fn file(p: &str, crc: u32) -> Entry {
+        Entry { path: p.into(), size: 4, crc, mtime_ms: 1000, ..Default::default() }
+    }
+
+    /// Times on both sides of 1970-01-01 00:00 come back as they were; the slots older readers know hold the ones
+    /// after it (from 1970, as before) and 0 for the others, which those readers show as no time.
+    #[test]
+    fn times_before_and_at_1970_are_kept() {
+        let e70 = fsx::MS_1601_TO_1970;
+        let mut entries = vec![file("after", 1), file("at", 2), file("before", 3), file("none", 4)];
+        entries[0].mtime_ms = e70 + 5;
+        entries[1].mtime_ms = e70;
+        entries[1].ctime_ms = e70 - 1;
+        entries[2].mtime_ms = 1000;
+        entries[2].mtime_ns = 7;
+        entries[2].atime_ms = e70 + 9;
+        entries[3].mtime_ms = 0;
+        let empty = || Index { blocks: Vec::new(), entries: Vec::new(), chunks: Vec::new(), comment: String::new(), sds: Vec::new(), host: 0, light: false, settings: Vec::new(), created_ms: 0, changed_ms: 0 };
+        let ix = Index { entries, ..empty() };
+        let back = de_index(&ser_index(&ix)).unwrap();
+        let t = |e: &Entry| (e.mtime_ms, e.mtime_ns, e.ctime_ms, e.ctime_ns, e.atime_ms, e.atime_ns);
+        assert_eq!(back.entries.iter().map(t).collect::<Vec<_>>(), ix.entries.iter().map(t).collect::<Vec<_>>());
+        // an older reader: the slots without tag 13
+        assert_eq!((since_1970(e70 + 5), since_1970(e70), since_1970(1000), since_1970(0)), (5, 0, 0, 0));
+        assert_eq!((since_1601(5), since_1601(0)), (e70 + 5, 0));
+        // tag 13 by hand: one entry's modification time 5 ms after 1601 is read; a time from 1970 on, or of a kind
+        // that is not one, is damage
+        let tagged = |which: u8, t: u64| {
+            let mut v = vec![1, 0, which];
+            put_var(&mut v, t);
+            v.push(0);
+            let mut raw = ser_index(&Index { entries: vec![file("f", 1)], ..empty() });
+            put_var(&mut raw, 13);
+            put_var(&mut raw, v.len() as u64);
+            raw.extend_from_slice(&v);
+            de_index(&raw)
+        };
+        assert_eq!(tagged(0, 5).unwrap().entries[0].mtime_ms, 5);
+        assert!(tagged(0, e70 + 1).is_err());
+        assert!(tagged(3, 5).is_err());
+    }
+
+    /// `--from` names a folder of the archive as `--only` names paths; a file or no such folder is refused.
+    #[test]
+    fn from_names_a_folder_however_written() {
+        let ix = Index { entries: vec![dir("Docs"), file("Docs/a.txt", 1), file("top/sub/b.txt", 2)], blocks: Vec::new(), chunks: Vec::new(), comment: String::new(), sds: Vec::new(), host: 0, light: false, settings: Vec::new(), created_ms: 0, changed_ms: 0 };
+        let f = |g: &str| read::from_folder(&ix, g);
+        for g in ["Docs", "Docs/", "./Docs", "/Docs/"] {
+            assert_eq!(f(g).as_deref(), Ok("Docs"), "{g}");
+        }
+        // a folder only above an entry (no entry of its own)
+        assert_eq!(f("top/sub").as_deref(), Ok("top/sub"));
+        assert_eq!(f("").as_deref(), Ok(""));
+        assert_eq!(f("docs").is_ok(), cfg!(windows));
+        assert!(f("Docs/a.txt").unwrap_err().contains("is a file"));
+        assert!(f("top/su").unwrap_err().contains("no such folder"));
+    }
+
+    /// Format 94's index fields come back as written; a damaged reference or a link on a folder is refused.
+    #[test]
+    fn index_keeps_links_streams_versions_and_times() {
+        let link = fsx::Link { kind: fsx::JUNCTION, target: "top/sub".into(), inside: true };
+        let mut entries = vec![dir("top"), file("top/a.txt", 1), file("top/a.txt", 2), file("top/a.txt", 3), Entry { link: Some(link.clone()), ..file("top/j", 0) }];
+        entries[4].size = 0;
+        entries[1].mtime_ns = 999_999;
+        entries[1].ctime_ns = 1;
+        entries[1].atime_ms = 77;
+        entries[1].atime_ns = 5;
+        entries[2].stream = Some("Zone.Identifier".into());
+        entries[3].version = 7;
+        let ix = Index { blocks: Vec::new(), entries, chunks: Vec::new(), comment: String::new(), sds: Vec::new(), host: 0, light: false, settings: Vec::new(), created_ms: 11, changed_ms: 22 };
+        let back = de_index(&ser_index(&ix)).unwrap();
+        let shown: Vec<String> = back.entries.iter().map(Entry::shown).collect();
+        assert_eq!(shown, ["top", "top/a.txt", "top/a.txt:Zone.Identifier", "top/a.txt;7", "top/j"]);
+        let a = &back.entries[1];
+        assert_eq!((a.mtime_ns, a.ctime_ns, a.atime_ms, a.atime_ns), (999_999, 1, 77, 5));
+        assert_eq!(back.entries[4].link, Some(link));
+        assert!(back.entries[4].is_symlink() && !back.entries[4].is_file() && back.entries[1].is_file() && !back.entries[2].is_file() && !back.entries[3].is_file());
+        assert_eq!((back.created_ms, back.changed_ms), (11, 22));
+        // the listing shown without a password keeps them
+        let l = listing_of(&back);
+        assert_eq!(l.entries.iter().map(Entry::shown).collect::<Vec<_>>(), shown);
+        // three keys for three entries of one path
+        let keys: std::collections::HashSet<String> = back.entries.iter().map(Entry::key).collect();
+        assert_eq!(keys.len(), 5);
+        // damaged: a link on a folder, a stream name that leaves its file, a sub-millisecond past 999,999
+        let bad = |f: &dyn Fn(&mut Index)| {
+            let mut b = de_index(&ser_index(&ix)).unwrap();
+            f(&mut b);
+            de_index(&ser_index(&b)).is_err()
+        };
+        assert!(bad(&|b| b.entries[0].link = Some(fsx::Link { kind: fsx::SYMLINK_DIR, target: "x".into(), inside: false })));
+        assert!(bad(&|b| b.entries[2].stream = Some("../x".into())));
+        assert!(bad(&|b| b.entries[1].mtime_ns = 1_000_000));
+        assert!(bad(&|b| b.entries[3].link = Some(fsx::Link { kind: fsx::HARD, target: "top/a.txt".into(), inside: true })));
+        // an entry number past the end
+        let mut raw = ser_index(&Index { entries: vec![file("f", 1)], ..de_index(&ser_index(&ix)).unwrap() });
+        raw.extend_from_slice(&[11, 2, 1, 5]);
+        assert!(de_index(&raw).is_err());
+    }
+
+    /// Adding to an archive: replaced files become earlier versions only when asked and only when they changed; a
+    /// replaced file's streams go with it.
+    #[test]
+    fn replaced_files_become_versions() {
+        let stream = |p: &str| Entry { stream: Some("s".into()), ..file(p, 9) };
+        let old = vec![dir("d"), file("d/a", 1), stream("d/a"), file("d/b", 1), Entry { version: 2, ..file("d/a", 0) }, file("d/c", 1)];
+        let new = vec![file("d/a", 5), file("d/b", 1)];
+        let keys: std::collections::HashSet<String> = new.iter().map(Entry::key).collect();
+        let shown = |v: &[Entry]| v.iter().map(Entry::shown).collect::<Vec<_>>();
+        // without versions: replaced, the stream gone with its file
+        assert_eq!(shown(&merge_old(old.clone(), &new, &keys, None)), ["d", "d/a;2", "d/c"]);
+        // with: d/a changed (kept as version 3), d/b did not (no version)
+        assert_eq!(shown(&merge_old(old.clone(), &new, &keys, Some(0))), ["d", "d/a;3", "d/a;2", "d/c"]);
+        // at most one of each: the newest stays
+        let v = merge_old(old, &new, &keys, Some(1));
+        assert_eq!(shown(&v), ["d", "d/a;3", "d/c"]);
+    }
+
     fn dir(p: &str) -> Entry {
-        Entry { path: p.into(), dir: true, size: 0, mtime_ms: 0, attrs: 0, ctime_ms: 0, sd: 0, crc: 0, recipe: Vec::new(), extents: Vec::new() }
+        Entry { path: p.into(), dir: true, ..Default::default() }
     }
 
     fn archive_of(names: &[&str]) -> Vec<u8> {
-        let ix = Index { blocks: Vec::new(), entries: names.iter().map(|n| dir(n)).collect(), chunks: Vec::new(), comment: String::new(), sds: Vec::new(), host: 0, light: false, settings: Vec::new() };
+        let ix = Index { blocks: Vec::new(), entries: names.iter().map(|n| dir(n)).collect(), chunks: Vec::new(), comment: String::new(), sds: Vec::new(), host: 0, light: false, settings: Vec::new(), created_ms: 0, changed_ms: 0 };
         let mut o = Vec::new();
         o.extend_from_slice(MAGIC);
         o.push(FORMAT_VERSION);
@@ -1378,14 +2117,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sloot-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let list: Vec<(String, PathBuf, bool)> = files
+        let list: Vec<Item> = files
             .iter()
             .map(|(n, d)| {
                 std::fs::write(dir.join(n), d).unwrap();
-                (n.to_string(), dir.join(n), false)
+                Item { rel: n.to_string(), disk: dir.join(n), kind: ItemKind::File, mtime: None }
             })
             .collect();
-        let (a, _, _) = create_list(&list, None, &Options { comment: None, acl: false, key }).unwrap();
+        let (a, _, _) = create_list(&list, None, &Options { key, ..Default::default() }).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         a
     }
@@ -1415,7 +2154,7 @@ mod tests {
         let out = std::env::temp_dir().join(format!("sloot-rounds-out-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&out);
         for budget in [0, 5000, u64::MAX] {
-            let n = read::unpack(&a, &ix, Some(&out), None, false, &[], "", budget).unwrap();
+            let n = read::unpack(&a, &ix, Some(&out), None, &read::Unpack { overwrite: read::Overwrite::Always, ..Default::default() }, budget).unwrap();
             assert_eq!((n.0, n.2), (5, files.iter().map(|f| f.1.len() as u64).sum()), "budget {budget}");
             for (name, data) in &files {
                 assert!(std::fs::read(out.join(name)).unwrap() == *data, "{name}, budget {budget}");
@@ -1466,7 +2205,7 @@ mod tests {
         for f in ["top/a.txt", "top/b.txt", "top/sub/c.txt", "top/sub/deep/d.txt"] {
             std::fs::write(dir.join(f), b"x").unwrap();
         }
-        let names = |skip: &[PathBuf]| -> Vec<String> { listing_without(&[dir.join("top")], skip).unwrap().into_iter().map(|e| e.0).collect() };
+        let names = |skip: &[PathBuf]| -> Vec<String> { listing_sized(&[dir.join("top")], &Find { skip: skip.to_vec(), ..Default::default() }).unwrap().0.into_iter().map(|e| e.rel).collect() };
         assert_eq!(names(&[]).len(), 7);
         assert_eq!(names(&[dir.join("top/a.txt")]), ["top", "top/b.txt", "top/sub", "top/sub/c.txt", "top/sub/deep", "top/sub/deep/d.txt"]);
         assert_eq!(names(&[dir.join("top/sub")]), ["top", "top/a.txt", "top/b.txt"]);
@@ -1486,7 +2225,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(&bad), b"x").unwrap();
         let list = listing(std::slice::from_ref(&dir)).unwrap();
-        assert!(list.len() == 2 && list[1].0.ends_with("/a\u{fffd}") && std::fs::read(&list[1].1).unwrap() == b"x", "{list:?}");
+        assert!(list.len() == 2 && list[1].rel.ends_with("/a\u{fffd}") && std::fs::read(&list[1].disk).unwrap() == b"x", "{list:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

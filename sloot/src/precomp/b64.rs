@@ -32,10 +32,56 @@ pub fn is_char(c: u8) -> bool {
     val(c).is_some()
 }
 
-/// A base64 run at the start of `w`: (bytes covered, plain, recon).
-pub fn analyse(w: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
+/// The scan's memory of the last run of lines it turned down. The scan tries again at each later line start of such
+/// a run (it follows a line end), and each try walked every line after it: a file of hexadecimal hashes, one per
+/// line, cost the square of its line count (hours for 10 MB). Those tries are answered from here, with the answer
+/// the walk would give: from a later line start the run ends at the same place, with the same padding and last
+/// bits, and only the character count and the share of non-hexadecimal characters change (kept per line).
+#[derive(Default)]
+pub struct Rejected {
+    /// where the run starts in the scanned data, the line step (characters and line end), characters per line
+    at: usize,
+    step: usize,
+    first: usize,
+    /// non-hexadecimal characters before each line a later try may start at (all lines but the last)
+    wide_before: Vec<u32>,
+    chars: usize,
+    wide: usize,
+    /// turned down for a reason every later start shares (the padding or the last bits)
+    always: bool,
+}
+
+/// A base64 run at `data[i..]`: (bytes covered, plain, recon). `memo` is the scan's own, used only with the same data.
+pub fn analyse_at(data: &[u8], i: usize, memo: &mut Rejected) -> Option<(usize, Vec<u8>, Vec<u8>)> {
+    if memo.step > 0 && i > memo.at && (i - memo.at) % memo.step == 0 {
+        let k = (i - memo.at) / memo.step;
+        if k < memo.wide_before.len() {
+            if memo.always {
+                return None;
+            }
+            let chars = memo.chars - k * memo.first;
+            let wide = memo.wide - memo.wide_before[k] as usize;
+            if chars < MIN_CHARS || wide * 4 < chars {
+                return None;
+            }
+        }
+    }
+    match walk(&data[i..]) {
+        Ok(v) => Some(v),
+        Err(r) => {
+            if let Some(r) = r {
+                *memo = Rejected { at: i, ..r };
+            }
+            None
+        }
+    }
+}
+
+/// A base64 run at the start of `w`: (bytes covered, plain, recon). Turned down after its lines were walked: what the
+/// walk saw (its position not set); at once: None.
+fn walk(w: &[u8]) -> Result<(usize, Vec<u8>, Vec<u8>), Option<Rejected>> {
     if w.len() < MIN_CHARS || !w[..64].iter().all(|&c| is_char(c)) {
-        return None;
+        return Err(None);
     }
     let first = w.iter().position(|&c| !is_char(c)).unwrap_or(w.len());
     let (eol, el): (u8, usize) = if w[first..].starts_with(b"\r\n") {
@@ -47,10 +93,13 @@ pub fn analyse(w: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
     };
     // lines of `first` characters while they last; the final one may be shorter and carries the padding
     let mut chars: Vec<u8> = Vec::new();
+    let (mut wide, mut wide_before) = (0usize, Vec::new());
     let mut p = 0;
     let mut used;
     loop {
         let n = w[p..].iter().take(first).position(|&c| !is_char(c)).unwrap_or(first.min(w.len() - p));
+        wide_before.push(wide as u32);
+        wide += w[p..p + n].iter().filter(|c| !c.is_ascii_hexdigit()).count();
         chars.extend_from_slice(&w[p..p + n]);
         p += n;
         used = p;
@@ -59,47 +108,49 @@ pub fn analyse(w: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
         }
         p += el;
     }
+    // (a try at the last line walks only that line; counts past 4 G are not kept)
+    wide_before.pop();
+    if wide > u32::MAX as usize {
+        wide_before.clear();
+    }
+    let seen = |always: bool, wide_before: Vec<u32>| Rejected { at: 0, step: first + el, first, wide_before, chars: chars.len(), wide, always };
     // padding
     let pad = (4 - chars.len() % 4) % 4;
     if pad == 3 {
-        return None;
+        return Err(Some(seen(true, wide_before)));
     }
     if pad > 0 {
         if w.len() < used + pad || w[used..used + pad].iter().any(|&c| c != b'=') {
-            return None;
+            return Err(Some(seen(true, wide_before)));
         }
         // the padding must not overflow the last line
         if eol != 0 && chars.len() % first + pad > first {
-            return None;
+            return Err(Some(seen(true, wide_before)));
         }
         used += pad;
     }
-    if chars.len() < MIN_CHARS {
-        return None;
-    }
-    // hexadecimal and other narrow alphabets are text, not base64
-    let wide = chars.iter().filter(|&&c| !c.is_ascii_hexdigit()).count();
-    if wide * 4 < chars.len() {
-        return None;
+    // too short, or hexadecimal and other narrow alphabets: text, not base64
+    if chars.len() < MIN_CHARS || wide * 4 < chars.len() {
+        return Err(Some(seen(false, wide_before)));
     }
     let mut plain = Vec::with_capacity(chars.len() / 4 * 3 + 3);
     for q in chars.chunks(4) {
         let mut v = 0u32;
         for (k, &c) in q.iter().enumerate() {
-            v |= (val(c)? as u32) << (18 - 6 * k);
+            v |= (val(c).ok_or(None::<Rejected>)? as u32) << (18 - 6 * k);
         }
         let nb = q.len() * 6 / 8;
         if v & ((1 << (24 - 8 * nb)) - 1) != 0 {
-            return None; // padding bits set: not canonical
+            return Err(Some(seen(true, wide_before))); // padding bits set: not canonical
         }
         plain.extend_from_slice(&v.to_be_bytes()[1..1 + nb]);
     }
     let mut recon = vec![24u8, eol];
     put_var(&mut recon, if eol == 0 { 0 } else { first as u64 });
-    Some((used, plain, recon))
+    Ok((used, plain, recon))
 }
 
-/// Inverse of `analyse` (recon with the kind byte).
+/// Inverse of `analyse_at` (recon with the kind byte).
 pub fn rebuild(plain: &[u8], recon: &[u8]) -> Option<Vec<u8>> {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let eol = *recon.get(1)?;

@@ -6,8 +6,6 @@ use crate::precomp::pym::*;
 
 /// Expected-byte sources (mixer inputs through adaptive reliability maps).
 pub const NSRC: usize = 4;
-/// Size of a mixer selector.
-
 // operand classes
 const C_NONE: u8 = 0;
 const C_NAME: u8 = 1;
@@ -340,10 +338,6 @@ impl Pyc {
         }
     }
 
-    fn in_code_obj(&self) -> bool {
-        self.w.stack.last().is_some_and(|f| f.kind == 2)
-    }
-
     /// Byte at stream position buf.len() - 1 was coded.
     pub fn update(&mut self, buf: &[u8]) {
         let n = buf.len();
@@ -379,7 +373,6 @@ impl Pyc {
             self.refs.clear();
         }
         let st = self.w.st;
-        let depth = self.w.stack.len();
         let role0 = self.w.role;
         let hdr0 = (self.w.hdr as usize).min(6);
         let left0 = self.w.left;
@@ -391,7 +384,6 @@ impl Pyc {
             }
         }
         self.q += 1;
-        let was_code = self.in_code_obj();
         self.w.push(b);
         if self.w.bad {
             self.on = false;
@@ -426,7 +418,6 @@ impl Pyc {
             }
             _ => {}
         }
-        let _ = was_code;
         if st == St::Payload && role0 == R_LNOTAB && self.w.ver != 2 {
             self.ln_step(b);
         }
@@ -528,7 +519,6 @@ impl Pyc {
         if self.w.st == St::Type && !self.w.done {
             self.predict_object();
         }
-        let _ = depth;
         self.describe();
     }
 
@@ -537,7 +527,7 @@ impl Pyc {
         let w = &self.w;
         let (fld, cont) = match w.st {
             St::Type => (1000 + w.role as u32, false),
-            St::Fixed { what, i, .. } => (2000 + what as u32 * 100 + if what == F_HDR { w.hdr as u32 } else { w.role as u32 } + 0 * i as u32, i > 0),
+            St::Fixed { what, i, .. } => (2000 + what as u32 * 100 + if what == F_HDR { w.hdr as u32 } else { w.role as u32 }, i > 0),
             St::Payload => (3000 + w.role as u32 * 10 + if w.role == R_CODE { 0 } else { (w.ty == b's') as u32 }, self.fld / 1000 == 3),
         };
         self.k = if cont && fld == self.fld { self.k + 1 } else { 0 };
@@ -637,7 +627,7 @@ impl Pyc {
                 hmix(k.min(a + 1), hmix(a, c.hdr[5] & 0xff))
             }
             R_NAME => hmix(c.var0, c.names_h.first().copied().unwrap_or(0)),
-            R_CONST => hmix(k.min(3), c.names_h.len() as u32 * 0 + (self.tprev[0] as u32)),
+            R_CONST => hmix(k.min(3), self.tprev[0] as u32),
             _ => 0x33,
         };
         if role != R_NAMES && !(role == R_CONST && direct) {

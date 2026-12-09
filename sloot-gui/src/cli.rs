@@ -126,6 +126,13 @@ pub struct Cmd {
     pub env: Vec<(&'static str, Secret)>,
 }
 
+impl Cmd {
+    /// Add an option right after the command word (`x`, `a`, ...): before `--` and the paths.
+    pub fn insert_option(&mut self, opt: &str) {
+        self.args.insert(1.min(self.args.len()), os(opt));
+    }
+}
+
 fn pw_env(password: Option<&str>) -> Vec<(&'static str, Secret)> {
     vec![("SLOOT_PASSWORD", password.filter(|p| !p.is_empty()).unwrap_or(NO_PASSWORD).to_string().into())]
 }
@@ -263,12 +270,51 @@ pub struct NewOpts {
     pub cores: String,
     /// Files and folders of the inputs to leave out (`--exclude=`)
     pub exclude: Vec<PathBuf>,
+    /// Names to leave out wherever they are, with or without wildcards (`--exclude-name=`: Thumbs.db, *.tmp)
+    pub exclude_names: Vec<String>,
+    /// Only files whose name matches one of these (`--include=`: *.pdf)
+    pub include: Vec<String>,
+    /// Only files modified at or after / before this (`--newer=` / `--older=`: a date or an age as sloot takes
+    /// them, 2026-12-01 or 7d); empty: any time
+    pub newer: String,
+    pub older: String,
+    /// store / follow / skip (`--links=`); empty: sloot's default (store)
+    pub links: String,
+    /// Store NTFS file streams (`--streams`) and last access times (`--atime`)
+    pub streams: bool,
+    pub atime: bool,
+    /// Split into parts of this size (`--volume=`: 700M); empty: one file
+    pub volume: String,
+    /// Give the archive file the time of its newest file (`--archive-time=newest`)
+    pub newest_time: bool,
+    /// Delete the files once they are in the archive and it tested OK (`--move`)
+    pub move_files: bool,
+    /// The archive exists and this adds to it. It keeps its own profile and stored knobs, so neither is passed
+    /// (sloot refuses a different profile). A typed password still goes with `-e`: sloot then refuses to add files
+    /// unencrypted to an archive that is not encrypted, rather than leave them readable.
+    pub add_to_existing: bool,
+    /// With `add_to_existing`: newer / fresh / sync (`--update=`); empty adds everything
+    pub update: String,
+    /// With `add_to_existing`: keep a replaced file as an earlier version, at most this many of each
+    /// (`--versions=N`); 0 = do not keep them
+    pub versions: u32,
 }
 
-/// `sloot a [-p profile] [-e=cipher [--show-names]] [--rr=N] [--comment=text] -- <out> <inputs...>`
+/// The knobs of `knobs` ("name=value,...") that only change this run (`header::RUNTIME`): the others are stored in
+/// the archive, and an archive that is added to keeps its own.
+pub fn runtime_knobs(knobs: &str) -> String {
+    knobs
+        .split(',')
+        .map(str::trim)
+        .filter(|kv| kv.split_once('=').is_some_and(|(k, _)| crate::header::RUNTIME.contains(&k.trim())))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// `sloot a [-p profile] [-e=cipher [--show-names]] [--rr=N] [--comment=text] [choices of files] -- <out> <inputs...>`
 pub fn create_cmd(out: &Path, inputs: &[PathBuf], o: &NewOpts) -> Cmd {
     let mut args = vec![os("a")];
-    if !o.profile.is_empty() {
+    if !o.profile.is_empty() && !o.add_to_existing {
         args.push(os("-p"));
         args.push(os(&o.profile));
     }
@@ -279,6 +325,9 @@ pub fn create_cmd(out: &Path, inputs: &[PathBuf], o: &NewOpts) -> Cmd {
             args.push(os("--show-names"));
         }
         env.push(("SLOOT_PASSWORD", o.password.clone()));
+    } else if o.add_to_existing {
+        // an encrypted archive then answers "wrong password" instead of asking on a terminal there is none of
+        env.push(("SLOOT_PASSWORD", NO_PASSWORD.to_string().into()));
     }
     if !o.rr.is_empty() {
         args.push(os(&format!("--rr={}", o.rr)));
@@ -295,11 +344,34 @@ pub fn create_cmd(out: &Path, inputs: &[PathBuf], o: &NewOpts) -> Cmd {
         a.push(x);
         args.push(a);
     }
+    args.extend(o.exclude_names.iter().map(|m| os(&format!("--exclude-name={m}"))));
+    args.extend(o.include.iter().map(|m| os(&format!("--include={m}"))));
+    for (flag, v) in [("--newer", &o.newer), ("--older", &o.older), ("--links", &o.links), ("--volume", &o.volume)] {
+        if !v.trim().is_empty() {
+            args.push(os(&format!("{flag}={}", v.trim())));
+        }
+    }
+    for (flag, on) in [("--streams", o.streams), ("--atime", o.atime), ("--archive-time=newest", o.newest_time), ("--move", o.move_files)] {
+        if on {
+            args.push(os(flag));
+        }
+    }
+    if o.add_to_existing {
+        if !o.update.is_empty() {
+            args.push(os(&format!("--update={}", o.update)));
+        }
+        if o.versions > 0 {
+            args.push(os(&format!("--versions={}", o.versions)));
+        }
+    }
     args.push(os("--"));
     args.push(out.into());
     args.extend(inputs.iter().map(|p| p.clone().into_os_string()));
     // SLOOT_KNOBS goes in front of the profile's knobs (the first occurrence of a name wins)
     let mut knobs = o.knobs.trim().replace(' ', "");
+    if o.add_to_existing {
+        knobs = runtime_knobs(&knobs);
+    }
     if o.threads > 0 {
         if !knobs.is_empty() {
             knobs.push(',');
@@ -515,8 +587,9 @@ pub fn open_folder(p: &Path) {
 
 #[derive(Clone)]
 pub enum JobTag {
-    /// Created this archive.
-    Create(PathBuf),
+    /// Created this archive (or added to it from the New archive window); opened when done if the flag is set (not
+    /// when the window made one archive per input).
+    Create(PathBuf, bool),
     /// Unpacked into this folder.
     Extract(PathBuf),
     Test,
@@ -546,6 +619,11 @@ struct Shared {
     /// What sloot left out of a new archive (links, pipes, devices: "sloot: skipping ..."), all of them: the tail
     /// keeps only the last lines, and a link to a folder can hide a whole tree the user expects to be there.
     skipped: Vec<String>,
+    /// Files sloot left out of a new archive because they could not be read ("name: why"), all of them.
+    left_out: Vec<String>,
+    /// A file sloot could not read and asks about, until the person answers: (its number, name, why). See
+    /// `watch_questions`.
+    question: Option<(u32, String, String)>,
     done: Option<Finish>,
 }
 
@@ -565,6 +643,10 @@ pub struct Job {
     pending: Option<(Cmd, Option<(PathBuf, PathBuf)>)>,
     /// The file sloot reads for live changes (`SLOOT_CONTROL`): priority and cores.
     control: PathBuf,
+    /// Where sloot puts a question about a file it cannot read (`SLOOT_ASK`; the answer goes to `<it>.answer`).
+    ask: PathBuf,
+    /// The box "Do this for all files that cannot be read" in the question.
+    ask_all: bool,
     /// Priority chosen in the window: 0 normal, 1 low, 2 lowest (Background runs at 2 without changing it).
     pub prio: u8,
     /// Cores chosen in the window: `all`, `p`, `e`, `lpe`, or `all:N`.
@@ -592,8 +674,13 @@ pub struct Job {
     pos: Option<egui::Pos2>,
     /// Close was clicked in the Working window (it runs as its own viewport; the app picks this up).
     close_req: bool,
+    /// Cancel was clicked in the Working window: it asks before stopping the job.
+    cancel_ask: bool,
     /// Temporary files created for this job (e.g. multiline comment file) removed on finish/drop.
     temps: Vec<PathBuf>,
+    /// The job deletes the files it archives (`--move`): a partial file left after a failure or Cancel is kept, not
+    /// deleted (see `keep_written`).
+    keep_written: bool,
 }
 
 impl Drop for Job {
@@ -628,6 +715,11 @@ pub fn set_at_once(n: u32) {
 
 fn live_jobs() -> Vec<JobRef> {
     lock(&LIVE).iter().filter_map(|w| w.upgrade()).collect()
+}
+
+/// Is a job waiting or running?
+pub fn any_active() -> bool {
+    live_jobs().iter().any(|j| lock(j).finish().is_none())
 }
 
 /// Whether a job added now would wait.
@@ -673,6 +765,70 @@ fn remove_sloot_temps(path: &Path) {
     }
 }
 
+/// sloot unpacks a file of 1 MB or more under `.sloot-<pid>-<number>.part` beside its place and renames it when whole
+/// (`write_over` in sloot's `src/archive/read.rs`). A stopped run (Cancel ends the process) leaves the one it was
+/// writing; this removes the ones of that process (`pid`) under `dir`. Links are not followed.
+fn remove_sloot_parts(dir: &Path, pid: u32) {
+    let prefix = format!(".sloot-{pid}-");
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let Ok(t) = e.file_type() else { continue };
+            if t.is_dir() {
+                todo.push(e.path());
+            } else if t.is_file() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if n.starts_with(&prefix) && n.ends_with(".part") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+}
+
+/// sloot asks about a file it cannot read (locked by another program, no permission) by writing `<ask>`: four lines,
+/// `v1`, the question's number, the file and why (see sloot's `archive/unreadable.rs`). This looks for one twice a
+/// second while the job runs and puts it in the job's window. A question already shown is not shown again: the
+/// file stays until sloot has read the answer, and a new question has a higher number.
+fn watch_questions(shared: &Mutex<Shared>, ctx: &egui::Context, ask: &Path) {
+    let mut last = 0u32;
+    while lock(shared).done.is_none() {
+        if lock(shared).question.is_none()
+            && let Ok(text) = std::fs::read_to_string(ask)
+        {
+            let mut l = text.lines();
+            if let (Some("v1"), Some(n), Some(file), Some(why)) = (l.next(), l.next().and_then(|n| n.parse::<u32>().ok()), l.next(), l.next())
+                && n > last
+            {
+                last = n;
+                lock(shared).question = Some((n, file.to_string(), why.to_string()));
+                ctx.request_repaint();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The note under a finished job about files that could not be read and were left out.
+fn not_archived(unread: &[String]) -> String {
+    let names: Vec<&str> = unread
+        .iter()
+        .take(3)
+        .map(|s| {
+            let path = s.split_once(": ").map_or(s.as_str(), |x| x.0);
+            path.rsplit(['/', '\\']).next().unwrap_or(path)
+        })
+        .collect();
+    let more = if unread.len() > 3 { format!(" and {} more", unread.len() - 3) } else { String::new() };
+    format!(
+        "\nNot archived: {} could not be read ({}{more}). Close whatever is using {}, then add {} again.",
+        if unread.len() == 1 { "1 file".to_string() } else { format!("{} files", grouped(unread.len() as u64)) },
+        names.join(", "),
+        if unread.len() == 1 { "it" } else { "them" },
+        if unread.len() == 1 { "it" } else { "them" }
+    )
+}
+
 /// The tray icon's tooltip: one line per running job ("Creating a.sloot  42%  |  about 6 min left").
 pub fn tray_tip() -> String {
     let jobs = live_jobs();
@@ -699,6 +855,8 @@ pub fn tray_tip() -> String {
 fn early_stage(phase: &str, reported: bool) -> Option<&'static str> {
     if phase.starts_with("unwrapping") {
         Some("unwrapping")
+    } else if phase.starts_with("listing") {
+        Some("listing files")
     } else if phase.starts_with("reading") {
         Some("reading files")
     } else if phase.starts_with("finding duplicates") {
@@ -710,6 +868,12 @@ fn early_stage(phase: &str, reported: bool) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// sloot has coded some bytes (the "done" of "1.20 MB/9.80 MB"): the stages before coding are over. The percentage
+/// cannot tell, since it also moves while the files are read and unwrapped (exp 247).
+fn coded_any(stats: &str) -> bool {
+    fields(stats).sizes.as_deref().and_then(|s| s.split_once(" of ")).and_then(|(d, _)| bytes_of(d)).is_some_and(|d| d > 0.0)
 }
 
 /// The most a tray tooltip holds (Windows: 128 UTF-16 units with the closing zero).
@@ -999,6 +1163,27 @@ fn summary(line: &str) -> String {
     created_summary(line).or_else(|| read_summary(line)).or_else(|| resize_summary(line)).unwrap_or_else(|| line.to_string())
 }
 
+/// What an OK job adds about sloot's warnings: a damaged archive read through its recovery record (the file itself
+/// is still damaged), and anything else sloot said it did not do as asked (names changed, links not made, `-e` on an
+/// archive that stays as it is). Lines the app says otherwise (`left_out`, progress) are not repeated.
+fn notes(tail: &[String]) -> String {
+    let rr = |l: &str| l.contains("from the recovery record") || l.contains("before the recovery record;") || l.contains("the recovery record itself is damaged");
+    let said = |l: &str| l.starts_with("skipping ") || l.starts_with("left out ") || l.contains(" left out because ") || l.starts_with("another sloot is changing ") || l.contains(" -> ");
+    let lines: Vec<&str> = tail.iter().filter_map(|l| l.strip_prefix("sloot: ")).collect();
+    let mut m = String::new();
+    if lines.iter().any(|l| rr(l)) {
+        m += "\nThe archive file is damaged. Its recovery record covered the damage, so nothing was lost: use Repair to fix the file.";
+    }
+    let other: Vec<&str> = lines.into_iter().filter(|l| !rr(l) && !said(l)).collect();
+    for l in other.iter().take(3) {
+        m += &format!("\n{}", l.trim_end_matches('.'));
+    }
+    if other.len() > 3 {
+        m += &format!("\nand {} more notes", other.len() - 3);
+    }
+    m
+}
+
 /// The note under a finished job about what was not stored: links (a link to a folder leaves out everything in it)
 /// and special files.
 fn left_out(skipped: &[String]) -> String {
@@ -1055,6 +1240,8 @@ fn pump(err: &mut impl Read, shared: &Mutex<Shared>, ctx: &egui::Context) {
             } else if !looks_like_status(s) {
                 if let Some(what) = s.strip_prefix("sloot: skipping ") {
                     sh.skipped.push(what.to_string());
+                } else if let Some(what) = s.strip_prefix("sloot: left out ") {
+                    sh.left_out.push(what.to_string());
                 }
                 sh.tail.push(s.to_string());
                 if sh.tail.len() > 40 {
@@ -1085,6 +1272,8 @@ impl Job {
             exe,
             pending: Some((cmd, part)),
             control: std::env::temp_dir().join(format!("sloot-gui-{}-job{}.txt", std::process::id(), id)),
+            ask: std::env::temp_dir().join(format!("sloot-gui-{}-job{}.ask", std::process::id(), id)),
+            ask_all: false,
             prio,
             cores,
             hidden: false,
@@ -1104,8 +1293,17 @@ impl Job {
             eta_due: 0.0,
             pos: None,
             close_req: false,
+            cancel_ask: false,
             temps: Vec::new(),
+            keep_written: false,
         }
+    }
+
+    /// For a job that deletes the files it archives. sloot writes the partial file whole or not at all, and deletes
+    /// files only after it is written; so when the job fails or is cancelled with the partial file there, the files
+    /// may already be gone and it is the only copy: it is kept, and the message says where.
+    pub fn keep_written(&mut self) {
+        self.keep_written = true;
     }
 
     /// Attach a temporary file to remove when this job ends or is dropped.
@@ -1129,19 +1327,30 @@ impl Job {
         self.started = Instant::now();
         self.write_control();
         let (sh, ch, ca, ctx) = (self.shared.clone(), self.child.clone(), self.cancelled.clone(), self.ctx.clone());
-        let (exe, low_priority, control, temps) = (self.exe.clone(), self.low_priority, self.control.clone(), self.temps.clone());
+        let (exe, low_priority, control, temps, keep_written) = (self.exe.clone(), self.low_priority, self.control.clone(), self.temps.clone(), self.keep_written);
         let no_password = cmd.env.iter().any(|(k, v)| *k == "SLOOT_PASSWORD" && v.as_str() == NO_PASSWORD);
+        let creates = matches!(self.tag, JobTag::Create(..));
+        let ask_file = self.ask.clone();
+        {
+            let (sh, ctx, ask) = (self.shared.clone(), self.ctx.clone(), self.ask.clone());
+            std::thread::spawn(move || watch_questions(&sh, &ctx, &ask));
+        }
+        let unpack_dir = if let JobTag::Extract(d) = &self.tag { Some(d.clone()) } else { None };
+        let child_pid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let pid_seen = child_pid.clone();
         std::thread::spawn(move || {
             let t0 = Instant::now();
             let status = (|| -> Result<std::process::ExitStatus, String> {
                 let mut c = command(&exe, &cmd, low_priority, true);
                 c.env("SLOOT_CONTROL", &control);
+                c.env("SLOOT_ASK", &ask_file);
                 let mut c = c
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped())
                     .spawn()
                     .map_err(|e| format!("cannot run {}: {}", exe.display(), e))?;
                 let stderr = c.stderr.take();
+                pid_seen.store(c.id(), Ordering::SeqCst);
                 *lock(&ch) = Some(c);
                 if ca.load(Ordering::SeqCst)
                     && let Some(c) = lock(&ch).as_mut()
@@ -1160,16 +1369,25 @@ impl Job {
             let was_cancelled = ca.load(Ordering::SeqCst);
             let mut ok = matches!(&status, Ok(s) if s.success()) && !was_cancelled;
             let mut rename_err = None;
+            // (said after the message: the archive written, kept under its partial name)
+            let mut kept = None;
             if let Some((partial, fin)) = &part {
                 if ok {
                     if let Err(e) = std::fs::rename(partial, fin) {
                         ok = false;
-                        rename_err = Some(format!("{}: {}", fin.display(), e));
+                        rename_err = Some(format!("{}: {}. The new archive is kept as {}.", fin.display(), e, partial.display()));
                     }
+                } else if keep_written && partial.is_file() {
+                    kept = Some(format!(" The archive was written and is kept as {}: some of its files may have been deleted already.", partial.display()));
+                    remove_sloot_temps(partial);
                 } else {
                     let _ = std::fs::remove_file(partial);
                     remove_sloot_temps(partial);
                 }
+            }
+            // an unpacking that did not finish leaves the file it was writing under a hidden name
+            if !ok && let Some(d) = &unpack_dir {
+                remove_sloot_parts(d, child_pid.load(Ordering::SeqCst));
             }
             let tail = lock(&sh).tail.clone();
             let last = tail.last().cloned();
@@ -1183,25 +1401,88 @@ impl Job {
                 if !skipped.is_empty() {
                     m += &left_out(&skipped);
                 }
+                let unread = lock(&sh).left_out.clone();
+                if !unread.is_empty() {
+                    m += &not_archived(&unread);
+                }
+                m += &notes(&tail);
                 m
             } else {
                 match &status {
                     Err(e) => e.clone(),
                     // (no password was typed: the archive is encrypted, not the password wrong)
                     Ok(_) if no_password && last.as_deref().is_some_and(|l| l.contains("wrong password")) => {
-                        "This archive is encrypted. Open it, type its password, then extract it.".to_string()
+                        if creates {
+                            "This archive is encrypted: type its password in the New archive window to add to it.".to_string()
+                        } else {
+                            "This archive is encrypted. Open it, type its password, then extract it.".to_string()
+                        }
+                    }
+                    // (the look before the job missed a file that is there: sloot stops rather than overwrite it)
+                    Ok(_) if last.as_deref().is_some_and(|l| l.contains("choose what to do with them with --overwrite")) => {
+                        let what = last.as_deref().and_then(|l| l.strip_prefix("sloot: ")).and_then(|l| l.split(": choose").next()).unwrap_or("Files are already there");
+                        format!("{what}. Nothing was unpacked: extract again to choose what to do with them.")
                     }
                     Ok(s) => last.map(|l| l.strip_prefix("sloot: ").unwrap_or(&l).to_string()).unwrap_or_else(|| format!("sloot stopped with {}", s)),
                 }
             };
+            let message = message + kept.as_deref().unwrap_or("");
             lock(&sh).done = Some(Finish { ok, cancelled: was_cancelled, message, tail, secs: t0.elapsed().as_secs_f64() });
             let _ = std::fs::remove_file(&control);
+            for ext in ["", ".answer", ".tmp"] {
+                let mut p = ask_file.as_os_str().to_os_string();
+                p.push(ext);
+                let _ = std::fs::remove_file(p);
+            }
             for p in &temps {
                 let _ = std::fs::remove_file(p);
             }
             ctx.request_repaint();
             // the next job in the queue
             pump_queue();
+            // (the last job ended: "When done" may count down now, and the window shows it)
+            crate::power::jobs_changed(any_active());
+            ctx.request_repaint();
+        });
+    }
+
+    /// Tell sloot what to do about the file it asked about (`retry`, `skip`, `retryall`, `skipall`, `cancel`): the
+    /// answer is written whole, by a rename, next to the question.
+    fn answer_question(&mut self, what: &str) {
+        let name = |ext: &str| {
+            let mut p = self.ask.as_os_str().to_os_string();
+            p.push(ext);
+            PathBuf::from(p)
+        };
+        let (answer, tmp) = (name(".answer"), name(".answer.tmp"));
+        if std::fs::write(&tmp, what).and_then(|_| std::fs::rename(&tmp, &answer)).is_ok() {
+            lock(&self.shared).question = None;
+        }
+        self.ctx.request_repaint();
+    }
+
+    /// The Working window while sloot waits to hear what to do about a file it cannot read.
+    fn question_ui(&mut self, ui: &mut egui::Ui, file: &str, why: &str) {
+        ui.label(egui::RichText::new("A file cannot be read").strong());
+        ui.add(egui::Label::new(egui::RichText::new(file).small()).truncate()).on_hover_text(file);
+        ui.label(egui::RichText::new(why).small().weak());
+        ui.add_space(4.0);
+        ui.label("Another program may have it open. Close it and choose Retry, or leave the file out of the archive.");
+        ui.add_space(4.0);
+        ui.checkbox(&mut self.ask_all, "Do this for all files that cannot be read")
+            .on_hover_text("Retry tries each such file a few times before asking again. Skip leaves them all out and lists them at the end.");
+        ui.add_space(6.0);
+        let all = self.ask_all;
+        ui.horizontal(|ui| {
+            if ui.button("Retry").clicked() {
+                self.answer_question(if all { "retryall" } else { "retry" });
+            }
+            if ui.button("Skip this file").clicked() {
+                self.answer_question(if all { "skipall" } else { "skip" });
+            }
+            if ui.button("Cancel").on_hover_text("Stop and write no archive").clicked() {
+                self.answer_question("cancel");
+            }
         });
     }
 
@@ -1285,9 +1566,11 @@ impl Job {
         let left = self.time_left();
         let stage = {
             let s = lock(&self.shared);
-            (pct < 0.5).then(|| early_stage(&s.phase, !s.stats.is_empty())).flatten()
+            (!coded_any(&s.stats)).then(|| early_stage(&s.phase, !s.stats.is_empty())).flatten()
         };
         let mut t = match stage {
+            // the bar moves in these stages too (exp 247): the stage and how far the whole job is
+            Some(w) if pct >= 0.5 => format!("  {w}  {:.0}%", pct),
             Some(w) => format!("  {w}"),
             None => format!("  {:.0}%", pct),
         };
@@ -1332,6 +1615,13 @@ impl Job {
         if self.pending.take().is_some() {
             lock(&self.shared).done = Some(Finish { ok: false, cancelled: true, message: "Cancelled.".into(), tail: Vec::new(), secs: 0.0 });
             self.ctx.request_repaint();
+            // (it may have been the last job: "When done" may count down now. From a thread of its own, as a job's
+            // end is: this job is locked here, and `any_active` locks every job)
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                crate::power::jobs_changed(any_active());
+                ctx.request_repaint();
+            });
             return;
         }
         self.cancelled.store(true, Ordering::SeqCst);
@@ -1343,6 +1633,12 @@ impl Job {
     /// The Working window: its own window over the main one (not drawn while in the background). Returns true when
     /// the user closes it after the end.
     pub fn window(&mut self, ctx: &egui::Context, me: &JobRef) -> bool {
+        // a question (a file that cannot be read) needs an answer: its window comes back, from the queue or the
+        // background
+        if (self.hidden || self.background) && lock(&self.shared).question.is_some() {
+            self.hidden = false;
+            self.set_background(false);
+        }
         // from the queue: no window, the Jobs window and the status bar show it, its end too
         if self.hidden {
             if self.running() {
@@ -1403,6 +1699,32 @@ impl Job {
             }
         });
         std::mem::take(&mut self.close_req)
+    }
+
+    /// Asked after Cancel in the Working window, so a stray click does not throw away a long job.
+    fn cancel_question(&mut self, ctx: &egui::Context) {
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique(("cancel-ask", self.id))).show(ctx, |ui| {
+            ui.set_width(320.0);
+            ui.heading("Cancel this job?");
+            ui.add_space(6.0);
+            ui.label("It stops now. To finish it later, it has to start again from the beginning.");
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel job").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Keep running").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    answer = Some(false);
+                }
+            });
+        });
+        if let Some(stop) = answer {
+            self.cancel_ask = false;
+            if stop {
+                self.cancel();
+            }
+        }
     }
 
     /// The arrow by Background: priority and cores of the running job, changed on the fly.
@@ -1473,6 +1795,13 @@ impl Job {
         // one line, cut with "..." (the window has a fixed size; a wrapped long name pushed the rows off the bottom)
         ui.add(egui::Label::new(egui::RichText::new(&self.title).size(18.0).strong()).truncate()).on_hover_text(&self.title);
         ui.add_space(6.0);
+        let question = lock(&self.shared).question.clone();
+        if done.is_none()
+            && let Some((_, file, why)) = question
+        {
+            self.question_ui(ui, &file, &why);
+            return false;
+        }
         match done {
             None => {
                 let started = !stats.is_empty();
@@ -1534,7 +1863,7 @@ impl Job {
                 ];
                 let right_rows = [
                     ("Written", out.map_or_else(dash, |o| format!("~{}", dsize(o)))),
-                    ("Average", f.avg.clone().map_or_else(dash, |a| a)),
+                    ("Average", f.avg.clone().unwrap_or_else(dash)),
                     ("Bits/byte", f.bpb.clone().filter(|b| b.parse::<f64>().is_ok_and(|b| b < 8.0)).unwrap_or_else(dash)),
                     // the warm-up's speed says nothing about the rest, so no estimate is shown during it
                     ("Time left", if paused { "paused".into() } else if warm.is_some() { "after warm-up".into() } else { left.map_or("estimating...".into(), style::human_left) }),
@@ -1576,11 +1905,14 @@ impl Job {
                             if stopping {
                                 ui.label("Stopping...");
                             } else if ui.button("Cancel").clicked() {
-                                self.cancel();
+                                self.cancel_ask = true;
                             }
                         });
                     });
                 });
+                if self.cancel_ask && !stopping {
+                    self.cancel_question(ui.ctx());
+                }
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
             }
             Some(f) => {
@@ -1656,6 +1988,74 @@ mod tests {
         assert_eq!(b, if cfg!(windows) { vec![b'a', 0, b'b', 0, 0, 0, 0, 0] } else { vec![b'a', b'b', 0, 0] });
     }
 
+    /// A question sloot writes shows in the job once, and a new number shows again; a finished job stops the watcher.
+    #[test]
+    fn questions_from_sloot_are_shown_once() {
+        use std::sync::{Arc, Mutex};
+        let dir = std::env::temp_dir().join(format!("sloot-gui-ask-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ask = dir.join("ask");
+        let shared = Arc::new(Mutex::new(super::Shared::default()));
+        let ctx = egui::Context::default();
+        let watcher = {
+            let (sh, ctx, ask) = (shared.clone(), ctx.clone(), ask.clone());
+            std::thread::spawn(move || super::watch_questions(&sh, &ctx, &ask))
+        };
+        let wait_for = |want: Option<(u32, &str)>| {
+            for _ in 0..200 {
+                let got = super::lock(&shared).question.clone();
+                if got.as_ref().map(|q| (q.0, q.1.as_str())) == want {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            panic!("never got {want:?}, have {:?}", super::lock(&shared).question);
+        };
+        std::fs::write(&ask, "v1\n1\nC:\\data\\one.db\nin use\n").unwrap();
+        wait_for(Some((1, "C:\\data\\one.db")));
+        // answered (the app clears it): the file is still there until sloot reads the answer; it is not shown again
+        super::lock(&shared).question = None;
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert!(super::lock(&shared).question.is_none());
+        // the next question has the next number
+        std::fs::write(&ask, "v1\n2\nC:\\data\\one.db\nin use\n").unwrap();
+        wait_for(Some((2, "C:\\data\\one.db")));
+        super::lock(&shared).done = Some(super::Finish { ok: true, cancelled: false, message: String::new(), tail: Vec::new(), secs: 0.0 });
+        watcher.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The note about files left out because they could not be read names a few of them.
+    #[test]
+    fn files_left_out_are_named() {
+        let one = vec!["C:\\data\\mail.db: The process cannot access the file (os error 32)".to_string()];
+        assert_eq!(
+            super::not_archived(&one),
+            "\nNot archived: 1 file could not be read (mail.db). Close whatever is using it, then add it again."
+        );
+        let five: Vec<String> = (1..=5).map(|i| format!("/home/u/f{i}.db: Permission denied (os error 13)")).collect();
+        let m = super::not_archived(&five);
+        assert!(m.contains("5 files could not be read (f1.db, f2.db, f3.db and 2 more)"), "{m}");
+        assert!(m.ends_with("Close whatever is using them, then add them again."), "{m}");
+    }
+
+    /// A stopped unpacking's part files are removed (its own process's only).
+    #[test]
+    fn stopped_unpacking_leaves_no_part_files() {
+        let dir = std::env::temp_dir().join(format!("sloot-parts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for n in [".sloot-4242-0.part", "sub/.sloot-4242-7.part", ".sloot-4243-0.part", "keep.part", ".sloot-4242-x.txt"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        super::remove_sloot_parts(&dir, 4242);
+        let mut left: Vec<String> = ["keep.part", ".sloot-4243-0.part", ".sloot-4242-x.txt", ".sloot-4242-0.part", "sub/.sloot-4242-7.part"].iter().filter(|n| dir.join(n).exists()).map(|n| n.to_string()).collect();
+        left.sort();
+        assert_eq!(left, [".sloot-4242-x.txt", ".sloot-4243-0.part", "keep.part"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A stopped job's partial archive is deleted, and nothing else.
     #[test]
     fn stopped_jobs_leave_no_partial_archive() {
@@ -1680,8 +2080,11 @@ mod tests {
         assert_eq!(early_stage("", false), Some("preparing"));
         assert_eq!(early_stage("unwrapping formats: 2.14 GB of 3.09 GB, still on a.iso", true), Some("unwrapping"));
         assert_eq!(early_stage("finding duplicates", true), Some("finding duplicates"));
+        assert_eq!(early_stage("listing files", true), Some("listing files"));
         assert_eq!(early_stage("", true), None);
         assert_eq!(early_stage("coding 10 blocks", true), None);
+        assert!(!super::coded_any("3.1%  0 B/3.80 GB  0 B/s  0:12 elapsed, ETA 14:02"));
+        assert!(super::coded_any("3.2%  21.64 MB/3.80 GB  2.22 MB/s  0:17 elapsed, ETA 14:00"));
     }
 
     /// The tray tooltip stays within its limit and keeps every shown job's progress and time left.
@@ -1702,6 +2105,19 @@ mod tests {
     }
     /// The profile strings and the runtime knob list are copies of sloot's (knobs.rs); a copy out of step made
     /// fast / normal archives unrecognisable (exp 180). Compared with sloot's source, which ships beside this crate.
+
+    #[test]
+    fn warnings_are_said_after_an_ok() {
+        let t = |l: &str| vec!["started".to_string(), l.to_string(), "all OK: 4 files".to_string()];
+        assert!(notes(&t("sloot: 1 damaged shards rebuilt from the recovery record (in memory; `sloot repair` fixes the file)")).contains("use Repair"));
+        assert!(notes(&t("sloot: the recovery record itself is damaged (`sloot repair` rewrites it)")).contains("use Repair"));
+        assert!(notes(&t("sloot: 3 extra bytes before the recovery record; the archive was put back in place from it")).contains("use Repair"));
+        assert_eq!(notes(&t("recovery record added: 5.0%")), "");
+        assert_eq!(notes(&t("sloot: skipping link a/b")), "");
+        assert_eq!(notes(&t("sloot: 2 of 5 links were not made")), "\n2 of 5 links were not made");
+        let many: Vec<String> = (0..5).map(|i| format!("sloot: note {i}")).collect();
+        assert_eq!(notes(&many), "\nnote 0\nnote 1\nnote 2\nand 2 more notes");
+    }
 
     #[test]
     fn left_out_note() {
@@ -1751,6 +2167,62 @@ mod tests {
         o.comment = "hello\nworld".into();
         o.comment_file = Some(PathBuf::from("c.txt"));
         assert_eq!(a(&create_cmd(Path::new("o.sloot"), &[PathBuf::from("dir")], &o)), "a -p normal --comment-file=c.txt --exclude=dir/sub --exclude=dir/a b.txt -- o.sloot dir");
+    }
+
+    /// The choices of the Files and Archive tabs become sloot options before `--`; update and versions only go with an archive
+    /// that is added to, which keeps its own profile, encryption and stored knobs.
+    #[test]
+    fn create_command_takes_more_options() {
+        let a = |c: &Cmd| c.args.iter().map(|s| s.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        let env = |c: &Cmd, k: &str| c.env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str().to_string());
+        let mut o = NewOpts {
+            profile: "high".into(),
+            exclude_names: vec!["Thumbs.db".into(), "*.tmp".into()],
+            include: vec!["*.pdf".into()],
+            newer: "7d".into(),
+            older: " ".into(),
+            links: "skip".into(),
+            streams: true,
+            atime: true,
+            volume: "700M".into(),
+            newest_time: true,
+            move_files: true,
+            update: "sync".into(),
+            versions: 3,
+            knobs: "tables=512, threads=4,solid=64".into(),
+            ..NewOpts::default()
+        };
+        let c = create_cmd(Path::new("o.sloot"), &[PathBuf::from("d")], &o);
+        assert_eq!(
+            a(&c),
+            "a -p high --exclude-name=Thumbs.db --exclude-name=*.tmp --include=*.pdf --newer=7d --links=skip --volume=700M --streams --atime --archive-time=newest --move -- o.sloot d"
+        );
+        assert_eq!(env(&c, "SLOOT_KNOBS").as_deref(), Some("tables=512,threads=4,solid=64"));
+        assert_eq!(env(&c, "SLOOT_PASSWORD"), None);
+        // adding to an archive: no profile, only the knobs of this run; no typed password is said so
+        o.add_to_existing = true;
+        o.volume.clear();
+        o.cipher = "chacha".into();
+        let c = create_cmd(Path::new("o.sloot"), &[PathBuf::from("d")], &o);
+        assert_eq!(
+            a(&c),
+            "a --exclude-name=Thumbs.db --exclude-name=*.tmp --include=*.pdf --newer=7d --links=skip --streams --atime --archive-time=newest --move --update=sync --versions=3 -- o.sloot d"
+        );
+        assert_eq!(env(&c, "SLOOT_KNOBS").as_deref(), Some("threads=4,solid=64"));
+        assert_eq!(env(&c, "SLOOT_PASSWORD").as_deref(), Some(NO_PASSWORD));
+        // a typed password keeps -e, so sloot refuses an archive that is not encrypted
+        o.password = Secret::from("pw".to_string());
+        let c = create_cmd(Path::new("o.sloot"), &[PathBuf::from("d")], &o);
+        assert!(a(&c).starts_with("a -e=chacha --show-names ") && env(&c, "SLOOT_PASSWORD").as_deref() == Some("pw"));
+        o.add_to_existing = false;
+        assert!(a(&create_cmd(Path::new("o.sloot"), &[], &o)).starts_with("a -p high -e=chacha --show-names "));
+        // update and versions mean nothing for a new archive
+        assert!(!a(&create_cmd(Path::new("o.sloot"), &[], &o)).contains("--update"));
+        assert_eq!(runtime_knobs("tables=1, solid=4,threads=2,,x"), "solid=4,threads=2");
+        assert_eq!(runtime_knobs(""), "");
+        let mut c = extract_cmd(Path::new("x.sloot"), Path::new("out"), None);
+        c.insert_option("--overwrite=skip");
+        assert_eq!(a(&c), "x --overwrite=skip -- x.sloot out");
     }
 
     #[test]

@@ -150,7 +150,7 @@ impl<'a> Emu<'a> {
         let mut best_start = self.match_start;
         let lookahead = (self.n - strstart) as u32;
         let mut nice = self.nice;
-        let limit = if strstart > self.max_dist { strstart - self.max_dist } else { 0 };
+        let limit = strstart.saturating_sub(self.max_dist);
         if prev_length >= self.good {
             chain >>= 2;
         }
@@ -346,6 +346,20 @@ impl<'a> Emu<'a> {
         self.strstart = after;
     }
 
+    /// What the emulator can still see of its state at position `x` (exp 252): table entries for positions more
+    /// than a window back count as empty (a chain stops at them and a head that old is never used: `usable`,
+    /// `longest_match`'s limit), plus the insert point, the position and the lazy-match state. Two emulators with the
+    /// same view at `x` predict the same tokens from there.
+    fn view(&self, x: usize) -> (Vec<u32>, Vec<u32>, [usize; 4]) {
+        let lo = x.saturating_sub(self.wmask + 1).min(NIL as usize) as u32;
+        let seen = |v: u32| if v == NIL || v < lo { NIL } else { v };
+        (
+            self.head[..self.hmask + 1].iter().map(|&v| seen(v)).collect(),
+            self.prev[..self.wmask + 1].iter().map(|&v| seen(v)).collect(),
+            [self.ins, self.strstart, self.match_available as usize, self.match_length as usize],
+        )
+    }
+
     /// Force the state to "token t was emitted at position x" after a misprediction.
     fn resync(&mut self, x: usize, t: Tok) {
         let len = match t {
@@ -400,6 +414,18 @@ fn score(plain: &[u8], toks: &[Tok], c: Cfg, limit: usize) -> usize {
     hits
 }
 
+/// A correction: 0 = literal, 1 = match (len - 3, dist - 1 as LE16).
+fn put_corr(o: &mut Vec<u8>, t: Tok) {
+    match t {
+        Tok::Lit => o.push(0),
+        Tok::Match { len, dist } => {
+            o.push(1);
+            o.push((len - 3) as u8);
+            o.extend_from_slice(&(dist - 1).to_le_bytes());
+        }
+    }
+}
+
 fn put_var(o: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         o.push((v as u8) | 0x80);
@@ -440,6 +466,108 @@ impl<'a> Rd<'a> {
         Ok(s)
     }
 }
+
+/// Parse differences of `toks` (no stored blocks among them), the first starting at plain position `x`: each miss
+/// as (hits before it, the token), and the hits after the last one.
+fn diffs(e: &mut Emu, toks: &[Tok], mut x: usize) -> (Vec<(u64, Tok)>, u64) {
+    let mut out = Vec::new();
+    let mut run = 0u64;
+    for &t in toks {
+        match e.next() {
+            Some((pt, px)) if pt == t && px == x => run += 1,
+            _ => {
+                out.push((run, t));
+                run = 0;
+                e.resync(x, t);
+            }
+        }
+        x += tlen(t);
+    }
+    (out, run)
+}
+
+/// Fewest tokens per piece for `diffs_par` (a 19 MB PNG has 26 M tokens; its emulation took 3.5 s on one core at
+/// the end of a folder's unwrapping).
+const PAR_PIECE: usize = 1 << 20;
+
+/// `diffs` of a whole stream on several threads (exp 252), or None to do it on one. The stream is cut after match
+/// tokens: there zlib holds no pending match, and only the last window of positions matters, so a piece starts from
+/// an emulator run over the few windows before it. When the pieces are joined, each piece's starting `view` is
+/// compared with the view of the emulator that really got there (the one before it); where they differ, the piece
+/// is worked through again from that emulator. So the answer is always exactly what `diffs` gives on one thread.
+fn diffs_par(p: &Parsed, c: Cfg, min_piece: usize) -> Option<(Vec<(u64, Tok)>, u64)> {
+    let toks = &p.toks;
+    let n = toks.len();
+    let pieces = (n / min_piece.max(1)).min(crate::knobs::threads());
+    if pieces < 2 || p.blocks.iter().any(|b| b.btype == 0) {
+        return None;
+    }
+    let wsize = 1usize << c.wbits;
+    // cuts: (token index, plain position), after a match, from one window in
+    let mut cuts = vec![(0usize, 0usize)];
+    let mut x = 0usize;
+    for (i, &t) in toks.iter().enumerate() {
+        x += tlen(t);
+        if cuts.len() < pieces && i + 1 >= cuts.len() * n / pieces && i + 1 < n && x > wsize && matches!(t, Tok::Match { .. }) {
+            cuts.push((i + 1, x));
+        }
+    }
+    cuts.push((n, x));
+    if cuts.len() < 3 {
+        return None;
+    }
+    let k = cuts.len() - 1;
+    let piece = |j: usize| {
+        let ((ti, xi), (te, _)) = (cuts[j], cuts[j + 1]);
+        let mut e = Emu::new(&p.plain, c);
+        let start = (j > 0).then(|| {
+            // run the emulator over the windows before the cut, as `diffs` does (a miss keeps the side effects of
+            // the prediction it replaced: a long match predicted under levels 1-3 skips inserting its positions)
+            let (mut y, mut xy) = (ti, xi);
+            while y > 0 && xi - xy < WARM_WINDOWS * wsize {
+                y -= 1;
+                xy -= tlen(toks[y]);
+            }
+            e.ins = xy;
+            e.strstart = xy;
+            diffs(&mut e, &toks[y..ti], xy);
+            e.view(xi)
+        });
+        let d = diffs(&mut e, &toks[ti..te], xi);
+        (start, d, e)
+    };
+    let got: Vec<_> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (1..k).map(|j| sc.spawn(move || piece(j))).collect();
+        let first = piece(0);
+        std::iter::once(first).chain(hs.into_iter().map(|h| h.join().unwrap())).collect()
+    });
+    // join in order: a piece whose start differs from where the one before really ended is done again from there
+    // (on this thread, from that emulator: exactly what one thread does)
+    let mut all = Vec::new();
+    let mut carry = 0u64;
+    let mut prev: Option<Emu> = None;
+    for (j, (start, d, e)) in got.into_iter().enumerate() {
+        let (ms, tail, e) = match (prev.take(), start) {
+            (Some(mut pe), Some(st)) if pe.view(cuts[j].1) != st => {
+                drop(e);
+                let (ti, xi) = cuts[j];
+                let (ms, tail) = diffs(&mut pe, &toks[ti..cuts[j + 1].0], xi);
+                (ms, tail, pe)
+            }
+            _ => (d.0, d.1, e),
+        };
+        for (r, t) in ms {
+            all.push((carry + r, t));
+            carry = 0;
+        }
+        carry += tail;
+        prev = Some(e);
+    }
+    Some((all, carry))
+}
+
+/// Windows of plain data the emulator of a piece runs over before its start (`diffs_par`).
+const WARM_WINDOWS: usize = 4;
 
 pub struct Stats {
     pub toks: usize,
@@ -530,6 +658,14 @@ pub fn describe(p: &Parsed, wbits: u8) -> (Vec<u8>, Stats) {
     o.push(p.pad_bits);
     o.push(p.pad);
     // parse differences: [hit run][correction]... ; correction 0 = literal, 1 = match(len-3, dist-1 LE16)
+    if let Some((ms, tail)) = diffs_par(p, c, PAR_PIECE) {
+        for &(r, t) in &ms {
+            put_var(&mut o, r);
+            put_corr(&mut o, t);
+        }
+        put_var(&mut o, tail);
+        return (o, Stats { toks: p.toks.len(), misses: ms.len(), cfg: c });
+    }
     let mut e = Emu::new(&p.plain, c);
     let mut x = 0;
     let mut run = 0u64;
@@ -662,4 +798,102 @@ pub fn rebuild(plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
         ti += n;
     }
     deflate::encode_parts(plain, &toks, &blocks, pad, pad_bits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Text-like data with repeats near and far, ~1.5 MB.
+    fn sample() -> Vec<u8> {
+        let words: Vec<&[u8]> = vec![b"the ", b"quick ", b"brown ", b"fox ", b"jumps ", b"over ", b"lazy ", b"dog ", b"0123 ", b"\n", b"zlib ", b"window "];
+        let mut s = 12345u32;
+        let mut d = Vec::new();
+        while d.len() < 1_500_000 {
+            s = s.wrapping_mul(1103515245).wrapping_add(12345);
+            if s >> 28 == 0 && d.len() > 70_000 {
+                // a copy from far back (beyond and within the window)
+                let from = (s as usize >> 5) % (d.len() - 60_000);
+                let piece = d[from..from + 300].to_vec();
+                d.extend_from_slice(&piece);
+            } else {
+                d.extend_from_slice(words[(s >> 20) as usize % words.len()]);
+                if s & 7 == 0 {
+                    d.push((s >> 8) as u8);
+                }
+            }
+        }
+        d
+    }
+
+    fn parsed(plain: &[u8], toks: Vec<Tok>) -> Parsed {
+        let ntok = toks.len() as u32;
+        Parsed { plain: plain.to_vec(), toks, blocks: vec![Block { last: true, btype: 1, hdr: Vec::new(), hdr_bits: 0, ntok }], pad: 0, pad_bits: 0, used: 0 }
+    }
+
+    /// The tokens the emulator itself would give (every one a hit), with some of them changed into literals
+    /// (misses that move it off its own path).
+    fn own_parse(plain: &[u8], c: Cfg, every: usize) -> Vec<Tok> {
+        let mut e = Emu::new(plain, c);
+        let mut toks = Vec::new();
+        let mut x = 0;
+        while let Some((t, _)) = e.next() {
+            let t = if every > 0 && toks.len() % every == every - 1 { Tok::Lit } else { t };
+            if t == Tok::Lit {
+                e.resync(x, t);
+            }
+            x += tlen(t);
+            toks.push(t);
+            if t == Tok::Lit && every > 0 && toks.len() % every == 0 {
+                // resynced: the emulator continues from here
+            }
+        }
+        toks
+    }
+
+    /// Split work gives exactly the one-thread parse differences, for every kind of zlib parse, with streams the
+    /// emulator predicts fully, partly, and hardly at all (exp 252).
+    #[test]
+    fn split_parse_differences_are_the_same() {
+        let plain = sample();
+        let mut miniz = Vec::new();
+        {
+            use std::io::Write;
+            let mut w = flate2::write::DeflateEncoder::new(&mut miniz, flate2::Compression::new(6));
+            w.write_all(&plain).unwrap();
+            w.finish().unwrap();
+        }
+        let foreign = crate::precomp::deflate::inflate(&miniz, 1 << 30).unwrap();
+        assert_eq!(foreign.plain, plain);
+        let mut tried = 0;
+        for (level, strat) in [(1u8, 0u8), (3, 0), (6, 0), (9, 0), (6, 1), (6, 2)] {
+            let c = Cfg { level, mem: 8, wbits: 15, strat };
+            for every in [0usize, 997] {
+                let p = parsed(&plain, own_parse(&plain, c, every));
+                let one = diffs(&mut Emu::new(&p.plain, c), &p.toks, 0);
+                let split = diffs_par(&p, c, 20_000).expect("split and checked");
+                assert!(one == split, "level {level} strat {strat} every {every}: {} vs {} misses", one.0.len(), split.0.len());
+                tried += 1;
+            }
+            let p = parsed(&plain, foreign.toks.clone());
+            let one = diffs(&mut Emu::new(&p.plain, c), &p.toks, 0);
+            if let Some(split) = diffs_par(&p, c, 20_000) {
+                assert!(one == split, "foreign stream, level {level} strat {strat}");
+                tried += 1;
+            }
+        }
+        assert!(tried >= 12, "{tried}");
+    }
+
+    /// `describe` with the split gives the same bytes as without, and they rebuild the stream.
+    #[test]
+    fn describe_split_rebuilds() {
+        let plain = sample();
+        let c = Cfg { level: 6, mem: 8, wbits: 15, strat: 0 };
+        let p = parsed(&plain, own_parse(&plain, c, 4999));
+        let raw = deflate::encode_parts(&p.plain, &p.toks, &p.blocks, p.pad, p.pad_bits).unwrap();
+        let (d, st) = describe(&p, 15);
+        assert!(st.misses > 0);
+        assert_eq!(rebuild(&plain, &d).unwrap(), raw);
+    }
 }

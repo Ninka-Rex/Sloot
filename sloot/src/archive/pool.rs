@@ -141,22 +141,26 @@ pub(super) fn commit_free() -> u64 {
 /// tables, working copies of the data). Calibrated on 1 MB..1 GB of text; it only
 /// decides how many blocks run at once.
 pub(crate) fn block_mem(len: u64) -> u64 {
-    let tb = table_bits(len);
+    block_mem_for(crate::knobs::cfg(), len)
+}
+
+pub(crate) fn block_mem_for(s: &crate::knobs::Settings, len: u64) -> u64 {
+    let tb = table_bits(s, len);
     let slot = 64u64 << tb;
     // + the thin slots, a quarter of the table
-    slot + slot / 4 + own_mem(len, tb) + pmx_mem(len)
+    slot + slot / 4 + own_mem(len, tb) + pmx_mem(s, len)
 }
 
 /// log2 of the slots in the table of a model of a `len`-byte block.
-fn table_bits(len: u64) -> i64 {
+fn table_bits(s: &crate::knobs::Settings, len: u64) -> i64 {
     let lg = 64 - len.max(1).leading_zeros() as i64;
-    (lg + 1).clamp(12, crate::knobs::cfg().model_table_bits())
+    (lg + 1).clamp(12, s.model_table_bits())
 }
 
 /// The PPM byte model inside the mixer (knob `ppm_mixer`): its trie (`ppmi::Engine::new`: len / 120000 MB, 32..420)
 /// plus tables and a copy of the text. A gang member has none.
-fn pmx_mem(len: u64) -> u64 {
-    if !crate::knobs::cfg().ppm_mixer {
+fn pmx_mem(s: &crate::knobs::Settings, len: u64) -> u64 {
+    if !s.ppm_mixer {
         return 0;
     }
     ((len / 120_000).clamp(32, 420) << 20) + (96 << 20) + len
@@ -172,7 +176,8 @@ fn own_mem(len: u64, tb: i64) -> u64 {
 /// source): 8 members of 23 MB 1.2 GB each, 8 members of 196 MB 1.3 GB each. The old estimate (own_mem + 25 %, so
 /// 7 bytes per piece byte) said 2.6 GB for the latter, and a 1.7 GB tar ran with 2 members on ~2 cores.
 pub(crate) fn member_mem(len: u64) -> u64 {
-    let tb = table_bits(len);
+    let s = crate::knobs::cfg();
+    let tb = table_bits(s, len);
     // exp 184, measured (`sloot gangmem`): the run and bit-history side tables (two u32 per 2^min(tb + 2, 28)
     // entries), the word predictor sized for the piece, and ~MEMBER_REST of maps, mixers, match model and buffers
     let side = 8u64 << (tb + 2).min(28);
@@ -184,7 +189,7 @@ pub(crate) fn member_mem(len: u64) -> u64 {
 /// the stream's buffers (input, output, transforms ~3 bytes per byte). `block_mem` describes a model without a gang
 /// (thin tier, own side tables, 7 bytes per byte) and left enwik9 too little room for members.
 pub(crate) fn gang_stream_mem(len: u64) -> u64 {
-    let tb = table_bits(len);
+    let tb = table_bits(crate::knobs::cfg(), len);
     // exp 200: plus the two shared texts of the members' match models and their tables
     let shared = 2 * len + (128 << 20);
     (64u64 << tb) + 3 * len + shared
@@ -225,14 +230,16 @@ pub(super) static FREED: std::sync::Condvar = std::sync::Condvar::new();
 /// taken again only when the last of them finishes (exp 180; external review: with a per-thread count, and then with
 /// a shared amount, a helper's nested work could wait for memory its parent held, or that a sibling had just taken
 /// back - a hang on machines with little memory).
-/// A main model coding on the reservation pins it (`with_model_mem`): lending then keeps it until the last model
-/// ends, since its memory is still in use. Before, a helper's nested work handed back the reservation a sibling's
+/// A main model coding on the reservation pins its share of it (`with_model_mem`): lending then keeps it until the
+/// last model ends, since its memory is still in use. Models side by side (a block's sub-streams run in parallel) pin
+/// no more than it holds together: one that does not fit takes its own (before, any number of them shared one
+/// reservation, so a block's text and binary models together could hold twice what was reserved). Before, a helper's nested work handed back the reservation a sibling's
 /// model was still filling, and the pool let new work into that memory: Ultra on a Minecraft world held 22.5 GB
 /// with 7.5 GB reserved (`memory=8000`). A pinned model never waits for memory, so whoever waits behind it is woken
 /// when it ends.
 pub(crate) struct LeaseCell {
     w: u64,
-    st: std::sync::Mutex<(bool, u32, u32)>, // (reservation held, lenders, models pinning it)
+    st: std::sync::Mutex<(bool, u32, u32, u64)>, // (reservation held, lenders, models pinning it, bytes they pin)
 }
 
 impl LeaseCell {
@@ -245,26 +252,30 @@ impl LeaseCell {
         }
     }
 
-    /// A model starts on this reservation: false if it is lent out (the model then needs its own).
-    fn pin(&self) -> bool {
+    /// A model needing `need` bytes starts on this reservation: false if it is lent out or the models already on it
+    /// leave too little (the model then needs its own).
+    fn pin(&self, need: u64) -> bool {
         let mut g = self.st.lock().unwrap();
-        if g.0 {
+        let ok = g.0 && g.3 + need <= self.w;
+        if ok {
             g.2 += 1;
+            g.3 += need;
         }
-        g.0
+        ok
     }
 
     /// The model ended: a reservation lent meanwhile goes back to the pool now.
-    fn unpin(&self) {
+    fn unpin(&self, need: u64) {
         let mut g = self.st.lock().unwrap();
         g.2 -= 1;
+        g.3 -= need;
         if g.2 == 0 && g.1 > 0 && g.0 {
             g.0 = false;
             pool_give(self.w);
         }
     }
 
-    fn unlend(&self, budget: u64) {
+    fn unlend(&self) {
         let retake = {
             let mut g = self.st.lock().unwrap();
             g.1 -= 1;
@@ -272,7 +283,7 @@ impl LeaseCell {
         };
         if retake {
             // waiting for memory without the lock: a sibling may lend again meanwhile
-            pool_take(self.w, budget);
+            pool_take(self.w);
             let mut g = self.st.lock().unwrap();
             if g.1 == 0 && !g.0 {
                 g.0 = true;
@@ -307,12 +318,18 @@ pub(crate) fn set_lease(l: Lease) {
     HELD.with(|h| *h.borrow_mut() = l);
 }
 
-pub(super) fn pool_take(w: u64, budget: u64) {
+/// Take `w` bytes from the pool, waiting while they do not fit into the budget (`mem_budget`, read afresh: memory
+/// other programs free meanwhile lets more run, memory they take lets less), and while the pool and the fast
+/// engine's models together would pass the light engines' budget (the fast engine counts the pool the same way,
+/// `fast::coder_slot`; each alone used to keep to its own). A waiter looks again every half second, since nothing in
+/// this process wakes it when another program frees memory or a fast model ends. With nothing in the pool a task
+/// always runs, so nothing waits for ever.
+pub(super) fn pool_take(w: u64) {
     let mut p = POOL.lock().unwrap();
-    let blocked_by_front = |p: &MemPool| -> bool {
-        p.waiters.front().is_some_and(|&(_, fw)| p.used + w + fw > budget)
-    };
-    if p.used > 0 && (p.used + w > budget || blocked_by_front(&p)) {
+    let both = || mem_budget().min(light_budget().saturating_sub(crate::fast::held()));
+    let mut budget = both();
+    let blocked_by_front = |p: &MemPool, budget: u64| -> bool { p.waiters.front().is_some_and(|&(_, fw)| p.used + w + fw > budget) };
+    if p.used > 0 && (p.used + w > budget || blocked_by_front(&p, budget)) {
         let ticket = p.next_ticket;
         p.next_ticket += 1;
         p.waiters.push_back((ticket, w));
@@ -325,7 +342,8 @@ pub(super) fn pool_take(w: u64, budget: u64) {
             if can {
                 break;
             }
-            p = FREED.wait(p).unwrap();
+            p = FREED.wait_timeout(p, std::time::Duration::from_millis(500)).unwrap().0;
+            budget = both();
         }
         p.waiters.retain(|&(t, _)| t != ticket);
     }
@@ -338,20 +356,20 @@ pub(super) fn pool_give(w: u64) {
     FREED.notify_all();
 }
 
-/// Run `f` on 0..n with every allowed thread, but only while the running tasks' weights fit into `budget` (a task
-/// heavier than the budget runs alone). Results in order. All calls share one pool, so a nested call (a block
+/// Run `f` on 0..n with every allowed thread, but only while the running tasks' weights fit into the budget
+/// (`mem_budget`; a task heavier than the budget runs alone). Results in order. All calls share one pool, so a nested call (a block
 /// whose stream is cut into pieces, exp 050: Silesia under ultra ran out of memory with two separate budgets)
 /// cannot overshoot: a task that starts nested work hands its own reservation back while the pieces run (it only
 /// waits for them) and takes it again afterwards. A waiting task never holds a reservation, so nothing deadlocks.
-pub(crate) fn par_map_mem<T: Send>(weights: &[u64], budget: u64, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+pub(crate) fn par_map_mem<T: Send>(weights: &[u64], f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let outer = lease();
     if let Some(l) = &outer {
         l.lend();
     }
     let out = par_map(weights.len(), crate::knobs::threads(), |k| {
-        let w = weights[k].min(budget);
-        pool_take(w, budget);
-        let mine = std::sync::Arc::new(LeaseCell { w, st: std::sync::Mutex::new((true, 0, 0)) });
+        let w = weights[k].min(mem_budget());
+        pool_take(w);
+        let mine = std::sync::Arc::new(LeaseCell { w, st: std::sync::Mutex::new((true, 0, 0, 0)) });
         set_lease(Some(mine.clone()));
         let v = f(k);
         set_lease(None);
@@ -359,7 +377,7 @@ pub(crate) fn par_map_mem<T: Send>(weights: &[u64], budget: u64, f: impl Fn(usiz
         v
     });
     if let Some(l) = &outer {
-        l.unlend(budget);
+        l.unlend();
     }
     out
 }
@@ -368,17 +386,16 @@ pub(crate) fn par_map_mem<T: Send>(weights: &[u64], budget: u64, f: impl Fn(usiz
 /// budget: the task's own share is handed back and taken again together with the extra, so a task never waits for
 /// memory it holds itself. Without a reservation (not inside `par_map_mem`) the extra is taken alone.
 pub(crate) fn with_extra<T>(extra: u64, f: impl FnOnce() -> T) -> T {
-    let budget = mem_budget();
     let outer = lease();
     if let Some(l) = &outer {
         l.lend();
     }
-    let w = (outer.as_ref().map_or(0, |l| l.w) + extra).min(budget);
-    pool_take(w, budget);
+    let w = (outer.as_ref().map_or(0, |l| l.w) + extra).min(mem_budget());
+    pool_take(w);
     let v = f();
     pool_give(w);
     if let Some(l) = &outer {
-        l.unlend(budget);
+        l.unlend();
     }
     v
 }
@@ -394,9 +411,9 @@ pub(crate) fn with_model_mem<T>(len: u64, more: u64, f: impl FnOnce() -> T) -> T
     let have = outer.as_ref().map_or(0, |l| l.w);
     if more == 0 && have >= need {
         if let Some(l) = &outer {
-            if l.pin() {
+            if l.pin(need) {
                 let v = f();
-                l.unpin();
+                l.unpin(need);
                 return v;
             }
         }
@@ -418,29 +435,64 @@ pub(crate) fn mem_half() -> u64 {
     m.min(mem_cap())
 }
 
-/// The memory ceiling (knob `memory_limit`, MB, stored with the archive so unpacking keeps to it too). It caps the
-/// budget, not the model: a single block that needs more still runs, alone.
-fn mem_cap() -> u64 {
-    match crate::knobs::cfg().memory_limit_mb {
+/// What the archive holds besides the coders: its index, chunk table and buffers.
+pub(crate) const BASE_MEM: u64 = 256 << 20;
+
+/// Coder memory ceiling for `memory_limit_mb` MB (leaving `BASE_MEM` headroom for the index and buffers).
+pub(crate) fn mem_cap_for(memory_limit_mb: usize) -> u64 {
+    match memory_limit_mb {
         0 => u64::MAX,
-        m => (m as u64) << 20,
+        m => {
+            let lim = (m as u64) << 20;
+            lim.saturating_sub(BASE_MEM).max(lim / 2)
+        }
     }
 }
 
+/// The memory ceiling (knob `memory_limit`, MB, stored with the archive so unpacking keeps to it too).
+pub(crate) fn mem_cap() -> u64 {
+    mem_cap_for(crate::knobs::cfg().memory_limit_mb)
+}
+
 /// Memory the main model's parallel work may fill (knob `memory` = MB): half of the machine's, and not more than
-/// 60% of what is free when the process first asks (other programs keep theirs; the rest is headroom for the
-/// estimate being rough).
+/// 60% of what is free (other programs keep theirs; the rest is headroom for the estimate being rough), counting
+/// what this process holds as free to it. Read afresh (at most every 250 ms): memory other programs free during a
+/// run is used, and memory they take is given up as work ends. Capped by `memory_limit`.
 pub(crate) fn mem_budget() -> u64 {
-    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static LIVE: Live = Live::new();
     let b = match crate::knobs::cfg().memory_mb {
         m if m > 0 => (m as u64) << 20,
-        _ => *B.get_or_init(|| match physical_memory() {
-            (0, _) => 8 << 30,
-            // (commit: a pool that fills 60 % of the commit left leaves the rest for the estimate being rough)
-            (total, free) => (total / 2).min(free / 5 * 3).min(commit_free() / 5 * 3).max(2 << 30),
-        }),
+        _ => LIVE.get(|total, room, commit| (total / 2).min(room / 5 * 3).min(commit / 5 * 3).max(2 << 30)),
     };
     b.min(mem_cap())
+}
+
+/// A budget read from the machine's memory, again once it is 250 ms old.
+struct Live(std::sync::Mutex<Option<(std::time::Instant, u64)>>);
+
+impl Live {
+    const fn new() -> Live {
+        Live(std::sync::Mutex::new(None))
+    }
+
+    /// `f(total, free, commit left)`, both "free" figures counting what this process holds (8 GB if unknown).
+    fn get(&self, f: impl Fn(u64, u64, u64) -> u64) -> u64 {
+        let mut g = self.0.lock().unwrap();
+        if let Some((t, b)) = *g {
+            if t.elapsed() < std::time::Duration::from_millis(250) {
+                return b;
+            }
+        }
+        let b = match physical_memory() {
+            (0, _) => 8 << 30,
+            (total, free) => {
+                let ours = process_memory();
+                f(total, free.saturating_add(ours), commit_free().saturating_add(ours))
+            }
+        };
+        *g = Some((std::time::Instant::now(), b));
+        b
+    }
 }
 
 /// What the memory pool's tasks hold right now.
@@ -450,16 +502,14 @@ pub(crate) fn pool_used() -> u64 {
 
 /// Memory the fast engine's models may fill side by side (knob `memory` = MB). More than the main model's budget,
 /// since one model per core is its normal speed: two thirds of the machine, and not more than 80 % of what is free
-/// when first asked.
+/// (with what this process holds). Read afresh like `mem_budget`, and capped by `memory_limit` too.
 pub(crate) fn light_budget() -> u64 {
-    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    match crate::knobs::cfg().memory_mb {
+    static LIVE: Live = Live::new();
+    let b = match crate::knobs::cfg().memory_mb {
         m if m > 0 => (m as u64) << 20,
-        _ => *B.get_or_init(|| match physical_memory() {
-            (0, _) => 8 << 30,
-            (total, free) => (total / 3 * 2).min(free / 5 * 4).min(commit_free() / 5 * 4).max(2 << 30),
-        }),
-    }
+        _ => LIVE.get(|total, room, commit| (total / 3 * 2).min(room / 5 * 4).min(commit / 5 * 4).max(2 << 30)),
+    };
+    b.min(mem_cap())
 }
 
 /// Blocks of the main model run on every core as long as their estimated memory fits into half of the machine's
@@ -474,17 +524,26 @@ pub(super) fn par_blocks<T: Send>(light: bool, lens: &[u64], drained: &(dyn Fn()
     if lens.is_empty() {
         once.call_once(drained);
     }
+    // a core's share of the batch: a long stream of the fast engine is cut into pieces no shorter than this, so the
+    // cores all have work and each model sees as much of its block as that allows (`batch_share`)
+    let share = lens.iter().sum::<u64>().div_ceil(if light { light_jobs() } else { crate::knobs::threads() }.max(1) as u64);
     let g = |k: usize| {
         if k + 1 == lens.len() {
             once.call_once(drained);
         }
-        f(order[k])
+        set_batch_share(share);
+        let v = f(order[k]);
+        set_batch_share(0);
+        v
     };
-    let out = if light {
-        par_map(lens.len(), jobs_for(light), g)
+    // the fast engine's coders count their own memory (`fast::coder_slot`); LZ blocks go by memory like the main
+    // model's (before, any number of them ran: with 1 GB blocks, ~2 GB each, whatever the budget or memory_limit)
+    let lz = crate::knobs::cfg().lz;
+    let out = if light && lz.is_none() {
+        par_map(lens.len(), light_jobs(), g)
     } else {
-        let weights: Vec<u64> = order.iter().map(|&i| block_mem(lens[i])).collect();
-        par_map_mem(&weights, mem_budget(), g)
+        let weights: Vec<u64> = order.iter().map(|&i| if light { lz_block_mem(lens[i]) } else { block_mem(lens[i]) }).collect();
+        par_map_mem(&weights, g)
     };
     let mut slots: Vec<Option<T>> = (0..lens.len()).map(|_| None).collect();
     for (k, v) in out.into_iter().enumerate() {
@@ -493,18 +552,53 @@ pub(super) fn par_blocks<T: Send>(light: bool, lens: &[u64], drained: &(dyn Fn()
     slots.into_iter().map(|v| v.unwrap()).collect()
 }
 
-/// Blocks coded at once when the count is fixed: 3 for the main model (memory), every physical core for the light
-/// engines.
-pub(crate) fn jobs_for(light: bool) -> usize {
-    let cores = crate::knobs::threads();
-    let n = if light { cores.min(64) } else { cores.min(3) };
-    // light engines: one worker per physical core (`cpu::physical`), unless `threads` is given.
-    // Not when packing with an LZ profile: its pieces follow the worker count, so its archives would change.
+thread_local!(static SHARE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+
+/// The bytes of the blocks coded side by side with this one, a core's share (0 outside `par_blocks`).
+pub(crate) fn batch_share() -> u64 {
+    SHARE.with(|s| s.get())
+}
+
+pub(crate) fn set_batch_share(share: u64) {
+    SHARE.with(|s| s.set(share));
+}
+
+/// Memory of an LZ profile's block of `len` bytes: its output and a working copy, the far-match table (`long_range`)
+/// and the coders of its pieces (match finders, PPMd: ~256 MB).
+pub(crate) fn lz_block_mem(len: u64) -> u64 {
+    let far = if crate::knobs::cfg().lz.is_some_and(|l| l.long_range) { crate::lz::far_mem(len as usize) } else { 0 };
+    2 * len + far + (256 << 20)
+}
+
+/// Coders of the light engines (fast, LZ, PPMd) at once: every thread allowed (at most 64), and for the fast engine
+/// one per physical core (`cpu::physical`) unless `threads` is given. (Not with an LZ profile: its pieces follow the
+/// worker count, so its archives would change.) The main model's blocks run by memory instead (`par_blocks`).
+pub(crate) fn light_jobs() -> usize {
+    let n = crate::knobs::threads().min(64);
     let s = crate::knobs::cfg();
-    if light && s.threads == 0 && s.lz.is_none() {
+    if s.threads == 0 && s.lz.is_none() {
         if let Some(p) = crate::cpu::physical() {
             return n.min(p.max(1));
         }
     }
     n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Models side by side pin no more of a reservation than it holds; once they end, it can be lent again.
+    #[test]
+    fn models_share_a_reservation_only_as_far_as_it_goes() {
+        let c = LeaseCell { w: 100, st: std::sync::Mutex::new((true, 0, 0, 0)) };
+        assert!(c.pin(60));
+        assert!(!c.pin(60), "two 60-byte models on 100 bytes");
+        assert!(c.pin(40));
+        c.unpin(60);
+        assert!(c.pin(60));
+        c.unpin(60);
+        c.unpin(40);
+        assert_eq!(*c.st.lock().unwrap(), (true, 0, 0, 0));
+    }
 }

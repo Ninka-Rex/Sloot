@@ -234,17 +234,34 @@ pub fn without_helper<T>(f: impl FnOnce() -> T) -> T {
     v
 }
 
+/// Whether this thread codes a piece of a long stream (`without_helper` marks them).
+pub fn in_piece() -> bool {
+    NO_ENS.with(|c| c.get())
+}
+
 /// The ensemble helper's table: about 2 buckets per byte, at most the `tables` limit and at
 /// most the main model's own table (`Model::new` takes the smaller).
 pub fn ens_tbits(len: usize) -> u32 {
     ((len * 2).max(1 << 16).next_power_of_two().trailing_zeros()).clamp(16, crate::knobs::cfg().fast_table_bits().min(27))
 }
 
-/// Helper threads running now: at most half the physical cores get one, the rest run in line (same output).
+/// Helper threads allowed at once: half the physical cores; with `threads=N` (sloot kept to N processors), those the
+/// models leave free (`super::coders`). A helper waits for its coder bit by bit, spinning, so two sharing one
+/// processor mostly take turns: High on two 16 MB texts with threads=2 took 1,059 s with a helper beside each
+/// coder, 67 s with them in line (same bytes).
+pub(super) fn helper_cap() -> usize {
+    match crate::cpu::thread_limit() {
+        Some(n) => n.saturating_sub(super::coders()),
+        None => (crate::cpu::physical().unwrap_or(4) / 2).max(1),
+    }
+}
+
+/// Helper threads running now: at most half the physical cores get one (with `threads=N`, the processors the models
+/// leave free), the rest run in line (same output).
 pub(super) static HELPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub(super) fn helper_slot() -> bool {
-    let cap = (crate::cpu::physical().unwrap_or(4) / 2).max(1);
+    let cap = helper_cap();
     // a compare-exchange loop: `fetch_update` is deprecated by new compilers and its successor is too new for old ones
     use std::sync::atomic::Ordering::{AcqRel, Acquire};
     let mut n = HELPERS.load(Acquire);

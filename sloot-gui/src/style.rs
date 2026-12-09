@@ -203,6 +203,14 @@ pub fn ok(ui: &egui::Ui) -> egui::Color32 {
 pub const ERR: egui::Color32 = egui::Color32::from_rgb(218, 54, 51);
 
 /// Explanatory caption text under form controls (a step larger than egui's 10 pt small text so it reads easily).
+/// The width of a choice box that shows the longest of `texts` whole, with its arrow: as wide as it needs, no wider.
+pub fn choice_width<'a>(ui: &egui::Ui, texts: impl IntoIterator<Item = &'a str>) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let widest = texts.into_iter().map(|t| ui.painter().layout_no_wrap(t.to_string(), font.clone(), egui::Color32::WHITE).size().x).fold(0.0, f32::max);
+    let s = &ui.style().spacing;
+    (widest + 2.0 * s.button_padding.x + s.icon_width + s.icon_spacing).ceil()
+}
+
 pub fn note(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text).weak().size(12.0)
 }
@@ -340,5 +348,41 @@ unwrapping formats: 2.14 GB of 3.09 GB, still on linuxmint-22.3-cinnamon-64bit.i
         }
         assert!(seen, "the tooltip never showed");
         assert!(right <= screen.max.x, "tooltip text ends at {right}, the window at {}", screen.max.x);
+    }
+}
+
+/// For tests that lay the windows out: a context with the app's fonts and look, and the measures used.
+#[cfg(test)]
+pub mod testing {
+    /// A context set up as the app's.
+    pub fn ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+        super::apply_theme(&ctx, crate::settings::Theme::Dark);
+        ctx
+    }
+
+    /// Run `f` on a few frames of a screen `w` x `h` (fonts are ready from the second; sizes settle after that):
+    /// the last frame's answer.
+    pub fn frames<T>(ctx: &egui::Context, w: f32, h: f32, mut f: impl FnMut(&mut egui::Ui) -> T) -> T {
+        let mut last = None;
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))), ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| last = Some(f(ui)));
+        }
+        last.expect("a frame ran")
+    }
+
+    /// Does `text` show whole in a choice box `width` wide (the box keeps room for its arrow and padding)?
+    pub fn fits_box(ui: &egui::Ui, text: &str, width: f32) -> bool {
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let g = ui.painter().layout_no_wrap(text.to_string(), font, egui::Color32::WHITE);
+        let s = &ui.style().spacing;
+        g.size().x + 2.0 * s.button_padding.x + s.icon_width + s.icon_spacing <= width
+    }
+
+    /// The choices in `texts` that do not fit a box `width` wide.
+    pub fn cut_off<'a>(ui: &egui::Ui, texts: impl IntoIterator<Item = &'a str>, width: f32) -> Vec<String> {
+        texts.into_iter().filter(|t| !fits_box(ui, t, width)).map(|t| format!("{t:?} in {width}")).collect()
     }
 }

@@ -40,6 +40,8 @@ cargo +1.99.1-x86_64-pc-windows-msvc check --release --tests --target x86_64-unk
 - `cargo test` does not rebuild the program: build before running it by hand.
 - Use only these build folders: `sloot/target`, `sloot/target-np`, `sloot-gui/target`.
 - The Linux check compiles only. It does not show that something works on Linux.
+- Program size: the published Windows programs are MSVC builds. A local `cargo build` uses the default toolchain
+  (stable-gnu here), which makes sloot.exe 0.4 MB larger. Measure size with the MSVC toolchain (exp 248).
 
 End-to-end tests of archives (both must end with `ALL OK`):
 
@@ -75,7 +77,7 @@ The first input folder needs a `tiny.txt` at its top and at least 1 MB of data.
 
 ## Archive format
 
-- Every archive starts with `SLR` and the format number, `BUILD_REV` in `sloot/src/header.rs` (now 93), the profile
+- Every archive starts with `SLR` and the format number, `BUILD_REV` in `sloot/src/header.rs` (now 96), the profile
   number and the knobs it was made with. The decoder uses those.
 - Bump `BUILD_REV` whenever decoding changes, and say so. `OLDEST_REV` is the oldest format still read.
 - Also bump the engine's own number when its predictions change: `MODEL_REV` (`model/mod.rs`), `FAST_REV`
@@ -98,6 +100,20 @@ Profiles: `fastest`, `fast`, `normal`, `medium`, `high` (default), `ultra`. What
 - The app shows the knobs in `sloot-gui/src/knob_help.rs`, with each profile's defaults. Keep them in step.
 - Adding to an existing archive uses the profile and knobs it was made with.
 
+## Files that cannot be read
+
+`sloot a --unreadable=ask|retry|skip|fail` (`archive/unreadable.rs`): a file locked by another program, without
+permission or gone since the listing. `ask` (default) asks at a terminal, or the app through `SLOOT_ASK`, with retry,
+skip, retry all, skip all and cancel; with nobody to ask it stops and writes nothing, as it always did. `retry` tries
+each file 5 times, 2 s apart, then asks. `skip` leaves files out and lists them (`sloot: left out <file>: <why>`; the
+app reads those lines). A skipped file is never deleted by `--move`. The command still exits 0 after skips.
+
+## Names of the context mixers
+
+`sloot info` and the Method column say `cm-light` (fast engine level 1: medium), `cm-medium` (fast engine level 2:
+high) or `cm-full` (main model: ultra), then what the stream holds, for example `cm-medium-text`. The names are built in
+`container/decode.rs` (`fast_name`, `leaves`) and stored as plain labels in the index; nothing reads them back.
+
 ## Command line
 
 Archives: `a x l t rm compact comment repair rr encrypt decrypt` (`sloot help archive`).
@@ -114,12 +130,14 @@ Useful environment variables:
 | `SLOOT_NOLARGE=1`, `SLOOT_LPSTAT=1` | turn large memory pages off, or report on them |
 | `SLOOT_STATUS=<file>`, `SLOOT_PROGRESS` | write live progress |
 | `SLOOT_CONTROL=<file>` | change priority and cores while it runs (`priority=low`, `cores=p:4`; see `cpu.rs`) |
+| `SLOOT_ASK=<file>` | where `a` puts its question about a file it cannot read (the app answers in `<file>.answer`; see `archive/unreadable.rs`) |
 
 ## Measuring
 
 ```sh
 python bench/bench.py run -c sloot -t tiny
 python tools/cpumon.py -- <command>      # CPU and memory while it runs
+python experiments/247-unwrap-tail/phases.py <sloot> <out.sloot> <log> -- <folder>   # time of each stage before coding
 ```
 
 Put each experiment in `experiments/NNN-name/` with a `NOTES.md` (idea, change, result, verdict) and one line in

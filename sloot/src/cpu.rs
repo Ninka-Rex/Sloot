@@ -23,13 +23,15 @@ pub struct Layout {
 }
 
 static CAP: OnceLock<usize> = OnceLock::new();
+/// The processors `SLOOT_CORES` allowed (a mask of group 0), when it narrowed them.
+static MASK: OnceLock<u64> = OnceLock::new();
 
-/// Physical cores (hyperthread pairs counted once; None if unknown). The light engines (fast engine, unpacking) are
+/// Physical cores sloot may use (hyperthread pairs counted once, only cores `SLOOT_CORES` allows; None if unknown). The light engines (fast engine, unpacking) are
 /// memory bound and gain nothing from a core's second thread (exp 176 / 180: high on dev, 20 threads 118.8 s,
 /// 12 threads 120.9 s with the same bytes and 31 % less CPU time), so they run one worker per physical core.
 pub fn physical() -> Option<usize> {
     static P: OnceLock<usize> = OnceLock::new();
-    match *P.get_or_init(sys::physical) {
+    match *P.get_or_init(|| sys::physical(MASK.get().copied().unwrap_or(0))) {
         0 => None,
         n => Some(n),
     }
@@ -77,18 +79,72 @@ fn split_low_power(l: Layout, has_l3: impl Fn(u32) -> bool) -> Layout {
 
 /// Apply `SLOOT_PRIORITY` and `SLOOT_CORES` to this process (call first thing in main).
 pub fn apply() {
-    let pri = std::env::var("SLOOT_PRIORITY").unwrap_or_default().to_ascii_lowercase();
+    let pri = std::env::var("SLOOT_PRIORITY").unwrap_or_default().trim().to_ascii_lowercase();
     if pri == "low" || pri == "idle" {
         set_priority(pri == "idle");
+    } else if !pri.is_empty() && pri != "normal" {
+        eprintln!("sloot: SLOOT_PRIORITY={pri} is not one of normal, low, idle: running at normal priority");
     }
-    let cores = std::env::var("SLOOT_CORES").unwrap_or_default().to_ascii_lowercase();
-    if !cores.is_empty() && cores != "all" {
+    let cores = std::env::var("SLOOT_CORES").unwrap_or_default().trim().to_ascii_lowercase();
+    if !matches!(cores.as_str(), "" | "all" | "p" | "perf" | "e" | "eff" | "lpe" | "ultra") {
+        eprintln!("sloot: SLOOT_CORES={cores} is not one of all, p, e, lpe: using all cores");
+    } else if cores != "all" && !cores.is_empty() {
         let mask = pick(layout(), &cores);
         if mask != 0 && set_affinity(mask) {
             let _ = CAP.set(mask.count_ones() as usize);
+            let _ = MASK.set(mask);
             RESTRICTED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
+}
+
+/// `threads=N` (fewer than the processors allowed): sloot keeps to N processors, one per physical core first and
+/// performance cores first. The engines start work inside work (a block's pieces, its sub-streams), so their
+/// threads could add up to more than N busy cores (normal with threads=4 averaged 5.4); the processors they may run
+/// on cannot.
+/// A live `cores=` change (`SLOOT_CONTROL`) keeps to the same count.
+pub fn limit_threads(n: usize) {
+    let allowed = MASK.get().copied().unwrap_or_else(sys::all_mask);
+    if n == 0 || allowed == 0 || allowed.count_ones() as usize <= n {
+        return;
+    }
+    let _ = LIMIT.set(n);
+    let mask = first_n(allowed, n);
+    if mask != 0 {
+        sys::set_affinity_all(mask);
+    }
+}
+
+/// The thread count `limit_threads` keeps to.
+static LIMIT: OnceLock<usize> = OnceLock::new();
+
+/// The processors `threads=N` keeps sloot to (None: no such limit).
+pub fn thread_limit() -> Option<usize> {
+    LIMIT.get().copied()
+}
+
+/// `n` processors of `allowed`: one per physical core first, performance cores first (all of `allowed` if it has no
+/// more, or the layout is unknown).
+fn first_n(allowed: u64, n: usize) -> u64 {
+    if allowed.count_ones() as usize <= n {
+        return allowed;
+    }
+    let p = layout().p;
+    let mut lps: Vec<(u32, u32)> = sys::cores().into_iter().filter(|&(lp, _)| lp < 64 && allowed >> lp & 1 == 1).collect();
+    if lps.is_empty() {
+        return allowed;
+    }
+    lps.sort_by_key(|&(lp, _)| (p >> lp & 1 == 0, lp));
+    let mut seen = std::collections::HashSet::new();
+    let (mut first, mut rest) = (Vec::new(), Vec::new());
+    for (lp, core) in lps {
+        if seen.insert(core) {
+            first.push(lp)
+        } else {
+            rest.push(lp)
+        }
+    }
+    first.into_iter().chain(rest).take(n).fold(0u64, |m, lp| m | 1 << lp)
 }
 
 /// `SLOOT_CONTROL=<file>`: the file is read every half second while sloot runs. Lines `priority=normal|low|idle`
@@ -146,7 +202,11 @@ fn control(s: &str, l: Layout, all: u64) {
                 _ => 0,
             }),
             "cores" => {
-                let m = cores_mask(v, l, all);
+                let mut m = cores_mask(v, l, all);
+                // (a thread count stays: `limit_threads`)
+                if let Some(&n) = LIMIT.get() {
+                    m = first_n(m, n);
+                }
                 // "every core" is applied only to undo a restriction made earlier in this run: the masks have 64
                 // bits, so on a machine with more logical processors (Windows: more than one processor group) it
                 // would confine the run to the first 64, and the app sends it at every start
@@ -218,8 +278,8 @@ mod sys {
         }
     }
 
-    /// Distinct physical cores (CoreIndex) of processor group 0; 0 if unknown.
-    pub fn physical() -> usize {
+    /// Physical cores of processor group 0 (CoreIndex) with a logical processor in `mask` (0: all); 0 if unknown.
+    pub fn physical(mask: u64) -> usize {
         let mut len = 0u32;
         // SAFETY: as in `layout`
         unsafe {
@@ -240,13 +300,46 @@ mod sys {
                     break;
                 }
                 let group = u16::from_le_bytes(buf[off + 12..off + 14].try_into().unwrap());
-                if kind == 0 && group == 0 {
+                // (byte 14: the logical processor's index in its group, 15: its core's)
+                let lp = buf[off + 14] as u32;
+                if kind == 0 && group == 0 && (mask == 0 || (lp < 64 && mask >> lp & 1 == 1)) {
                     cores.insert(buf[off + 15]);
                 }
                 off += size;
             }
             cores.len()
         }
+    }
+
+    /// (logical processor, its physical core) of processor group 0; empty if unknown.
+    pub fn cores() -> Vec<(u32, u32)> {
+        let mut len = 0u32;
+        let mut out = Vec::new();
+        // SAFETY: as in `layout`
+        unsafe {
+            GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut len, 0, 0);
+            if len == 0 {
+                return out;
+            }
+            let mut buf = vec![0u8; len as usize];
+            if GetSystemCpuSetInformation(buf.as_mut_ptr(), len, &mut len, 0, 0) == 0 {
+                return out;
+            }
+            let mut off = 0usize;
+            while off + 20 <= len as usize {
+                let size = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+                let kind = u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap());
+                if size < 20 {
+                    break;
+                }
+                let group = u16::from_le_bytes(buf[off + 12..off + 14].try_into().unwrap());
+                if kind == 0 && group == 0 {
+                    out.push((buf[off + 14] as u32, buf[off + 15] as u32));
+                }
+                off += size;
+            }
+        }
+        out
     }
 
     pub fn layout() -> Layout {
@@ -368,12 +461,17 @@ mod sys {
     }
 
     /// Distinct (package, core) pairs of the online processors; 0 if unknown.
-    pub fn physical() -> usize {
+    /// Physical cores with a logical processor in `mask` (0: all).
+    pub fn physical(mask: u64) -> usize {
         let mut cores = std::collections::HashSet::new();
         let Ok(dir) = std::fs::read_dir("/sys/devices/system/cpu") else { return 0 };
         for e in dir.flatten() {
             let n = e.file_name().to_string_lossy().to_string();
             if !n.starts_with("cpu") || !n[3..].bytes().all(|b| b.is_ascii_digit()) || n.len() == 3 {
+                continue;
+            }
+            let cpu: u32 = n[3..].parse().unwrap_or(u32::MAX);
+            if mask != 0 && (cpu >= 64 || mask >> cpu & 1 == 0) {
                 continue;
             }
             let t = e.path().join("topology");
@@ -383,6 +481,27 @@ mod sys {
             }
         }
         cores.len()
+    }
+
+    /// (logical processor, its physical core) of the first 64; empty if unknown.
+    pub fn cores() -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        let mut ids = std::collections::HashMap::new();
+        let Ok(dir) = std::fs::read_dir("/sys/devices/system/cpu") else { return out };
+        for e in dir.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if !n.starts_with("cpu") || n.len() == 3 || !n[3..].bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(cpu) = n[3..].parse::<u32>() else { continue };
+            let t = e.path().join("topology");
+            let rd = |f: &str| std::fs::read_to_string(t.join(f)).ok().map(|s| s.trim().to_string());
+            if let (Some(c), Some(p)) = (rd("core_id"), rd("physical_package_id")) {
+                let k = ids.len() as u32;
+                out.push((cpu, *ids.entry((p, c)).or_insert(k)));
+            }
+        }
+        out
     }
 
     pub fn layout() -> Layout {
@@ -411,8 +530,11 @@ mod sys {
     pub fn all_mask() -> u64 {
         0
     }
-    pub fn physical() -> usize {
+    pub fn physical(_mask: u64) -> usize {
         0
+    }
+    pub fn cores() -> Vec<(u32, u32)> {
+        Vec::new()
     }
     pub fn layout() -> Layout {
         Layout::default()
@@ -458,6 +580,23 @@ pub fn no_eco_qos() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A thread count picks that many of the allowed processors, never one outside them.
+    #[test]
+    fn first_n_picks_within_the_mask() {
+        let all = sys::all_mask();
+        for n in [1usize, 2, 3, 64] {
+            let m = first_n(all, n);
+            assert_eq!(m & !all, 0);
+            assert_eq!(m.count_ones() as usize, n.min(all.count_ones() as usize));
+        }
+        // one per physical core first: two processors are on two cores where the machine has two
+        if let (Some(p), true) = (physical(), all.count_ones() >= 2) {
+            let two = first_n(all, 2);
+            let cores: std::collections::HashSet<u32> = sys::cores().into_iter().filter(|&(lp, _)| two >> lp & 1 == 1).map(|c| c.1).collect();
+            assert!(p < 2 || cores.len() == 2 || sys::cores().is_empty());
+        }
+    }
 
     #[test]
     fn control_masks() {

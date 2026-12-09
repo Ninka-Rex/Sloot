@@ -41,10 +41,10 @@ pub const GROUPS: &[(&str, &[KnobDef])] = &[
             KnobDef {
                 name: "memory_limit",
                 label: "Memory limit",
-                help: "The most memory the work running side by side may use. 0 = no limit beyond what the PC has. Kept in the archive, so unpacking stays under it too.",
+                help: "The most memory this run may use. 0 = no limit beyond what the PC has. Fewer parts run at once, and solid blocks or working tables shrink if needed to fit inside it. Kept in the archive, so unpacking stays under it too.",
                 kind: Kind::Num { min: 0, max: 1 << 20, unit: "MB" },
                 defaults: [0; 6],
-                profiles: CM,
+                profiles: UNPACKING,
             },
         ],
     ),

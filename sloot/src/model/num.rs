@@ -271,20 +271,14 @@ impl Num {
             return;
         }
         // guesses follow the text
-        let mut any = false;
         for i in 0..NSRC {
-            if self.alive[i] {
-                if self.q < self.len[i] as usize && self.buf[i][self.q] == b {
-                    any = true;
-                } else {
-                    if self.dm == 0 && self.q < self.len[i] as usize && b.is_ascii_digit() && self.buf[i][self.q].is_ascii_digit() {
-                        self.dm = (b as i32 - self.buf[i][self.q] as i32).clamp(-2, 2) as u32 as u32 & 7 | 8;
-                    }
-                    self.alive[i] = false;
+            if self.alive[i] && !(self.q < self.len[i] as usize && self.buf[i][self.q] == b) {
+                if self.dm == 0 && self.q < self.len[i] as usize && b.is_ascii_digit() && self.buf[i][self.q].is_ascii_digit() {
+                    self.dm = (b as i32 - self.buf[i][self.q] as i32).clamp(-2, 2) as u32 & 7 | 8;
                 }
+                self.alive[i] = false;
             }
         }
-        let _ = any;
         self.q += 1;
         let dig = b.is_ascii_digit();
         if self.in_num {

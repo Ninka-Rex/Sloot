@@ -192,16 +192,23 @@ impl Drop for ScanGuard {
 /// least, and never more than a quarter of the memory budget (the blocks made of it are copied, and then coded).
 fn scan_cap(len: usize) -> u64 {
     let wanted = (len as u64).saturating_mul(16).max(512 << 20);
-    wanted.min((crate::archive::mem_budget() / 4).max(512 << 20))
+    let floor = (512 << 20).min(crate::archive::mem_cap() / 4).max(16 << 20);
+    wanted.min((crate::archive::mem_budget() / 4).max(floor))
 }
 
-/// Add what a scan worker has found since the last call, and say whether the scan holds too much now.
-fn held_too_much(out: &[Seg], counted: &mut usize, len: usize) -> bool {
-    use std::sync::atomic::Ordering::SeqCst;
-    let new: u64 = out[*counted..].iter().map(|s| s.plain.len() as u64).sum();
-    *counted = out.len();
-    let held = HELD.fetch_add(new, SeqCst) + new;
-    let cap = scan_cap(len);
+/// Add what a scan worker has found since the last call, and say whether the scan holds more than `cap` now
+/// (`scan_cap`, taken once per scan: this runs at every byte, on every worker). Nothing found since: the shared
+/// figure is only read. (Each call took the live memory budget's lock and added to the shared figure: 20 workers
+/// scanning 47 MB took 9 s where one took 2.)
+fn held_too_much(out: &[Seg], counted: &mut usize, cap: u64) -> bool {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    let held = if *counted == out.len() {
+        HELD.load(Relaxed)
+    } else {
+        let new: u64 = out[*counted..].iter().map(|s| s.plain.len() as u64).sum();
+        *counted = out.len();
+        HELD.fetch_add(new, SeqCst) + new
+    };
     let over = held > cap;
     if over && !CAP_TOLD.swap(true, SeqCst) {
         eprintln!("sloot: this data unpacks to more than {} MB, so the rest of it is kept packed", cap >> 20);
@@ -213,18 +220,86 @@ fn zlib_hdr_ok(a: u8, b: u8) -> bool {
     a & 0x0f == 8 && a >> 4 <= 7 && ((a as u32) << 8 | b as u32) % 31 == 0 && b & 0x20 == 0
 }
 
-/// Parse a zlib stream at z; returns (bytes used, parsed deflate stream, recon-without-kind).
-fn try_zlib_p(z: &[u8]) -> Option<(usize, deflate::Parsed, Vec<u8>)> {
+/// Scan memory of the last rejected `try_zlib_p` block chain, so false starts that land on an already-walked
+/// byte-aligned block start do not re-inflate the tail.
+#[derive(Default)]
+struct ZlibRejected {
+    blocks: Vec<(usize, usize)>,
+    why: ZlibFail,
+}
+
+#[derive(Default)]
+enum ZlibFail {
+    #[default]
+    None,
+    InflateErr,
+    Adler { expected: u32, suffix_adler: Vec<u32> },
+}
+
+fn adler32_suffixes(plain: &[u8], blocks: &[(usize, usize)]) -> Vec<u32> {
+    let mut out = vec![0u32; blocks.len()];
+    let mut bi = blocks.len();
+    while bi > 0 && blocks[bi - 1].1 == plain.len() {
+        bi -= 1;
+        out[bi] = 1;
+    }
+    let (mut sum, mut wsum, mut m) = (0u64, 0u64, 0u64);
+    for t in (0..plain.len()).rev() {
+        m += 1;
+        let x = plain[t] as u64;
+        sum = (sum + x) % 65521;
+        wsum = (wsum + m * x) % 65521;
+        while bi > 0 && blocks[bi - 1].1 == t {
+            bi -= 1;
+            let a = (1 + sum) % 65521;
+            let b = (m + wsum) % 65521;
+            out[bi] = ((b << 16) | a) as u32;
+        }
+    }
+    out
+}
+
+/// Parse a zlib stream at `data[i..]`, reusing `memo` across calls on the same `data`.
+fn try_zlib_p_at(data: &[u8], i: usize, memo: &mut ZlibRejected) -> Option<(usize, deflate::Parsed, Vec<u8>)> {
+    let z = &data[i..];
     if z.len() < 8 || !zlib_hdr_ok(z[0], z[1]) {
         return None;
     }
-    let p = deflate::inflate(&z[2..], MAX_OUT).ok()?;
+    if let Ok(k) = memo.blocks.binary_search_by_key(&(i + 2), |b| b.0) {
+        if k > 0 {
+            match &memo.why {
+                ZlibFail::None => {}
+                ZlibFail::InflateErr => return None,
+                ZlibFail::Adler { expected, suffix_adler } if suffix_adler[k] != *expected => return None,
+                ZlibFail::Adler { .. } => {}
+            }
+        }
+    }
+    let (p, mut trace) = match deflate::inflate_traced(&z[2..], MAX_OUT) {
+        Ok(v) => v,
+        Err(mut trace) => {
+            if !trace.hit_cap && trace.block_bytes.len() > 1 {
+                trace.block_bytes.iter_mut().for_each(|b| b.0 += i + 2);
+                *memo = ZlibRejected { blocks: trace.block_bytes, why: ZlibFail::InflateErr };
+            }
+            return None;
+        }
+    };
     let end = 2 + p.used;
     if end + 4 > z.len() {
+        if !trace.hit_cap && trace.block_bytes.len() > 1 {
+            trace.block_bytes.iter_mut().for_each(|b| b.0 += i + 2);
+            *memo = ZlibRejected { blocks: trace.block_bytes, why: ZlibFail::InflateErr };
+        }
         return None;
     }
     let ad = u32::from_be_bytes(z[end..end + 4].try_into().unwrap());
     if ad != adler32(&p.plain) {
+        if !trace.hit_cap && trace.block_bytes.len() > 1 {
+            let suffix_adler = adler32_suffixes(&p.plain, &trace.block_bytes);
+            trace.block_bytes.iter_mut().for_each(|b| b.0 += i + 2);
+            *memo = ZlibRejected { blocks: trace.block_bytes, why: ZlibFail::Adler { expected: ad, suffix_adler } };
+        }
         return None; // not a real zlib stream (or damaged): leave it alone
     }
     if !expansion_ok(p.used, &p.plain) {
@@ -235,6 +310,11 @@ fn try_zlib_p(z: &[u8]) -> Option<(usize, deflate::Parsed, Vec<u8>)> {
     let mut r = vec![z[0], z[1]];
     r.extend_from_slice(&d);
     Some((end + 4, p, r))
+}
+
+/// Parse a zlib stream at z; returns (bytes used, parsed deflate stream, recon-without-kind).
+fn try_zlib_p(z: &[u8]) -> Option<(usize, deflate::Parsed, Vec<u8>)> {
+    try_zlib_p_at(z, 0, &mut ZlibRejected::default())
 }
 
 fn try_raw_p(z: &[u8]) -> Option<(usize, deflate::Parsed, Vec<u8>)> {
@@ -359,7 +439,10 @@ fn read_png_lens(r: &mut Rd) -> Result<Vec<usize>, ()> {
 fn rebuild_once(plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
     let kind = *recon.first().ok_or(())?;
     match kind {
-        // outlined-text content stream: coordinates back to absolute, then the wrapped segment's own rebuild
+        // outlined-text content stream: coordinates back to absolute, then the wrapped segment's own rebuild (never
+        // another 35: `pdfpath::wrap` wraps a segment once. Kinds that hold another recipe (35, 4) refuse their own
+        // kind inside, so a crafted chain cannot recurse until the stack runs out)
+        35 if recon.get(1) == Some(&35) => Err(()),
         35 => rebuild(&crate::precomp::pdfpath::unwrap(plain).ok_or(())?, &recon[1..]),
         0 => redeflate::rebuild(plain, &recon[1..]),
         1 => rebuild_zlib(plain, &recon[1..]),
@@ -371,7 +454,7 @@ fn rebuild_once(plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
         }
         3 => Ok(plain.to_vec()),
         8 => crate::precomp::jpeg::rebuild(plain, &recon[1..]).ok_or(()),
-        11 => crate::precomp::mp3::rebuild(plain, &recon[1..]).ok_or(()),
+        11 => crate::precomp::mp3::rebuild(plain).ok_or(()),
         14 => crate::precomp::sqlite::rebuild(plain, &recon[1..]).ok_or(()),
         15 => crate::precomp::nls::rebuild(plain, &recon[1..]).ok_or(()),
         16 => crate::precomp::mp4::rebuild(plain, &recon[1..]).ok_or(()),
@@ -437,6 +520,10 @@ fn rebuild_once(plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
             }
             let h = plain.len() / rb;
             let f = r.bytes(h)?;
+            // (the wrapped recipe is a zlib or PNG stream's, never another 4 or a 35)
+            if matches!(recon.get(r.p), Some(&4 | &35)) {
+                return Err(());
+            }
             let filtered = png_refilter(plain, f, rb, bpp).ok_or(())?;
             rebuild(&filtered, &recon[r.p..])
         }
@@ -504,6 +591,7 @@ fn accept_deflate(data: &[u8], pos: usize, clen: usize, parsed: &deflate::Parsed
     if clen < MIN_CLEN {
         return false;
     }
+    crate::precomp::relzma::clear_last_chunks();
     let (toks, misses, ..) = LAST.with(|l| l.get());
     if misses * 200 > toks && !worth_expanding(&data[pos..pos + clen], &plain, &recon, hint) {
         return false;
@@ -664,7 +752,7 @@ pub fn find(data: &[u8]) -> Vec<Seg> {
 }
 
 /// Does `data` start like a sloot archive or stream (settings header, packed settings or the bare format)?
-fn is_sloot(data: &[u8]) -> bool {
+pub(crate) fn is_sloot(data: &[u8]) -> bool {
     data.starts_with(b"SLR") || data.starts_with(b"SLZ") || data.starts_with(b"SLT\x02")
 }
 
@@ -840,8 +928,14 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
     let (want_jpeg, want_mp3, slow) = (cfg.jpeg, cfg.mp3, cfg.slow_formats);
     let mut pending_lzma: Vec<crate::precomp::sevenz::LzmaSeg> = Vec::new();
     let mut counted = out.len();
+    let cap = scan_cap(n);
+    let mut b64_rejected = crate::precomp::b64::Rejected::default();
+    let mut mp3_rejected = crate::precomp::mp3::Rejected::default();
+    let mut jpeg_rejected = crate::precomp::jpeg::Rejected::default();
+    let mut pym_rejected = crate::precomp::pym::Rejected::default();
+    let mut zlib_rejected = ZlibRejected::default();
     while i + 8 <= n && (i < stop || !pending_lzma.is_empty()) {
-        if held_too_much(out, &mut counted, n) {
+        if held_too_much(out, &mut counted, cap) {
             return n;
         }
         if i >= stop {
@@ -936,8 +1030,6 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
                 continue;
             }
         }
-        LAST.with(|l| l.set((0, 0, 0, 0)));
-        crate::precomp::relzma::clear_last_chunks();
         let w = &data[i..];
         // Standalone .lzma at offset 0 (kind 40)
         if i == 0 && slow {
@@ -1040,7 +1132,7 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
             }
         }
         if w[0] & 0x7F == b'c' {
-            if let Some((used, plain, recon)) = crate::precomp::pym::analyse(w) {
+            if let Some((used, plain, recon)) = crate::precomp::pym::analyse_at(data, i, &mut pym_rejected) {
                 if rebuild(&plain, &recon).map(|b| b == data[i..i + used]).unwrap_or(false) {
                     out.push(Seg { pos: i, clen: used, plain, recon, hint: None });
                     i += used;
@@ -1085,7 +1177,7 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
             }
         }
         if crate::precomp::b64::is_char(w[0]) && (i == 0 || !crate::precomp::b64::is_char(data[i - 1])) {
-            if let Some((used, plain, recon)) = crate::precomp::b64::analyse(w) {
+            if let Some((used, plain, recon)) = crate::precomp::b64::analyse_at(data, i, &mut b64_rejected) {
                 if rebuild(&plain, &recon).map(|b| b == data[i..i + used]).unwrap_or(false) {
                     out.push(Seg { pos: i, clen: used, plain, recon, hint: None });
                     i += used;
@@ -1123,16 +1215,19 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
         }
         // knobs nojpg / nomp3 (profile `fast`): leave JPEG / MP3 packed - their symbol models cost ~30x the LZ time
         if w.starts_with(&[0xFF, 0xD8, 0xFF]) && want_jpeg {
-            if let Some((used, plain, jr)) = crate::precomp::jpeg::analyse(w) {
+            if let Some((used, plain, jr)) = crate::precomp::jpeg::analyse_at(data, i, &mut jpeg_rejected) {
                 let mut recon = vec![8u8];
                 recon.extend_from_slice(&jr);
+                // `analyse` rebuilt it and compared: the check after unwrapping need not do it again (exp 253)
+                record_rebuilt(&plain, &recon, &w[..used]);
                 out.push(Seg { pos: i, clen: used, plain, recon, hint: Some((0, 0xD0)) });
                 i += used;
                 continue;
             }
         }
         if w[0] == 0xFF && w[1] & 0xFE == 0xFA && want_mp3 {
-            if let Some((used, plain, recon)) = crate::precomp::mp3::analyse(w) {
+            if let Some((used, plain, recon)) = crate::precomp::mp3::analyse_at(data, i, &mut mp3_rejected) {
+                record_rebuilt(&plain, &recon, &w[..used]); // (rebuilt and compared there, as for JPEG)
                 out.push(Seg { pos: i, clen: used, plain, recon, hint: Some((0, 0xA3)) });
                 i += used;
                 continue;
@@ -1228,7 +1323,7 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
                 }
             }
         } else if zlib_hdr_ok(w[0], w[1]) {
-            if let Some((used, parsed, rz)) = try_zlib_p(w) {
+            if let Some((used, parsed, rz)) = try_zlib_p_at(data, i, &mut zlib_rejected) {
                 let mut recon = vec![1u8];
                 recon.extend_from_slice(&rz);
                 let before = &data[i.saturating_sub(1024)..i];
@@ -1288,6 +1383,20 @@ mod chunk_tests {
 mod bomb_tests {
     use super::*;
 
+    /// Recipes that hold another recipe refuse a chain of themselves: a crafted archive cannot make the rebuild
+    /// recurse until the stack runs out (which would end sloot, not give an error).
+    #[test]
+    fn nested_recipes_cannot_recurse_without_end() {
+        let chain = vec![35u8; 200_000];
+        assert!(rebuild(b"0 0 m 1 1 l S", &chain).is_err());
+        // [4][bpp 1][row of 1 byte][its filter 0] wrapping another 4
+        let mut r = Vec::new();
+        for _ in 0..50_000 {
+            r.extend_from_slice(&[4, 1, 1, 0]);
+        }
+        assert!(rebuild(b"x", &r).is_err());
+    }
+
     #[test]
     fn the_scan_cap_has_a_floor_and_follows_the_input() {
         assert_eq!(scan_cap(0), 512 << 20);
@@ -1302,10 +1411,120 @@ mod bomb_tests {
         let _g = ScanGuard::enter();
         let out = vec![seg(1000), seg(2000)];
         let mut counted = 0;
-        assert!(!held_too_much(&out, &mut counted, 1 << 20));
+        assert!(!held_too_much(&out, &mut counted, scan_cap(1 << 20)));
         assert_eq!(counted, 2);
         let before = HELD.load(std::sync::atomic::Ordering::SeqCst);
-        assert!(!held_too_much(&out, &mut counted, 1 << 20));
+        assert!(!held_too_much(&out, &mut counted, scan_cap(1 << 20)));
         assert_eq!(HELD.load(std::sync::atomic::Ordering::SeqCst), before, "nothing new, nothing added");
+    }
+}
+
+#[cfg(test)]
+mod memo_tests {
+    use super::*;
+
+    #[test]
+    fn zlib_memo_matches_fresh_scan_and_finds_inner_stream() {
+        let plain: Vec<u8> = (0..500u32).map(|i| (i * 37 % 251) as u8).collect();
+        let blocks = [(0usize, 0usize), (10, 0), (20, 123), (30, 500)];
+        let got = adler32_suffixes(&plain, &blocks);
+        let want: Vec<u32> = blocks.iter().map(|&(_, s)| adler32(&plain[s..])).collect();
+        assert_eq!(got, want);
+
+        // Build a chain of 2-byte stored blocks where every 7 bytes holds `78 9C` + stored block header
+        // ending with a valid final stored block + the Adler-32 of the tail starting at the 4th entry.
+        let mut d = Vec::new();
+        let prefix_unit = b"\x00\x02\x00\xFD\xFF\x78\x9C";
+        for _ in 0..8 {
+            d.extend_from_slice(prefix_unit);
+        }
+        // Final stored block (last=1) of 32 bytes of plain data, starting right after the 8th `78 9C`
+        let inner_payload: Vec<u8> = b"hello zlib suffix inside stored!!".to_vec();
+        d.push(0x01);
+        d.extend_from_slice(&(inner_payload.len() as u16).to_le_bytes());
+        d.extend_from_slice(&(!(inner_payload.len() as u16)).to_le_bytes());
+        d.extend_from_slice(&inner_payload);
+        // Adler-32 only matches starting from the 4th `78 9C` (5 units * 2 bytes + inner_payload)
+        let mut suffix_plain = Vec::new();
+        for _ in 0..4 {
+            suffix_plain.extend_from_slice(b"\x78\x9C");
+        }
+        suffix_plain.extend_from_slice(&inner_payload);
+        d.extend_from_slice(&adler32(&suffix_plain).to_be_bytes());
+
+        let mut memo = ZlibRejected::default();
+        let mut with_memo = Vec::new();
+        let mut fresh = Vec::new();
+        for i in 0..d.len() {
+            with_memo.push(try_zlib_p_at(&d, i, &mut memo).map(|x| (x.0, x.1.plain)));
+            fresh.push(try_zlib_p(&d[i..]).map(|x| (x.0, x.1.plain)));
+        }
+        assert_eq!(with_memo, fresh);
+        // Verify the inner stream at the 4th `78 9C` (offset 5 + 3*7 = 26) actually matched!
+        assert!(fresh[26].is_some());
+    }
+
+    #[test]
+    fn jpeg_memo_matches_fresh_analyse() {
+        let mut d = Vec::new();
+        for k in 0..40u16 {
+            d.extend_from_slice(b"\xFF\xD8\xFF\xFE\x00\x06");
+            d.extend_from_slice(&k.to_le_bytes());
+        }
+        // Insert a duplicate-SOF sequence at the end to verify `dup_sof` doesn't suppress valid checks
+        let sof = [0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0];
+        let mut d2 = Vec::new();
+        d2.extend_from_slice(b"\xFF\xD8\xFF\xFE\x00\x06\x00\x00\xFF\xD8\xFF\xFE\x00\x02");
+        d2.extend_from_slice(&sof);
+        d2.extend_from_slice(&sof);
+        for buf in [&d, &d2] {
+            let mut memo = crate::precomp::jpeg::Rejected::default();
+            for i in 0..buf.len() {
+                assert_eq!(
+                    crate::precomp::jpeg::analyse_at(buf, i, &mut memo),
+                    crate::precomp::jpeg::analyse(&buf[i..]),
+                    "at {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pym_memo_matches_fresh_analyse() {
+        let make_leaf = |extra: &[u8]| -> Vec<u8> {
+            let mut v = Vec::new();
+            v.push(b'c' | 0x80);
+            v.extend_from_slice(&[0u8; 16]); // 4 header ints = 0
+            v.extend_from_slice(&1u32.to_le_bytes()); // stacksize
+            v.extend_from_slice(b"s\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"); // R_CODE
+            if extra.is_empty() {
+                v.extend_from_slice(b")\x00");
+            } else {
+                v.extend_from_slice(b")\x01u");
+                v.extend_from_slice(&(extra.len() as u32).to_le_bytes());
+                v.extend_from_slice(extra);
+            }
+            v.extend_from_slice(b")\x00)\x00s\x00\x00\x00\x00z\x01xz\x01xz\x01x");
+            v.extend_from_slice(&1u32.to_le_bytes());
+            v.extend_from_slice(b"s\x00\x00\x00\x00");
+            v
+        };
+        let mut d = Vec::new();
+        for _ in 0..12 {
+            d.extend_from_slice(&make_leaf(b""));
+        }
+        // Trailing objects with enough prose (>= 64 bytes) so later starts succeed
+        let prose = b"this is a sufficiently long prose string constant inside marshal";
+        d.extend_from_slice(&make_leaf(prose));
+        d.extend_from_slice(&make_leaf(prose));
+
+        let mut memo = crate::precomp::pym::Rejected::default();
+        for i in 0..d.len() {
+            assert_eq!(
+                crate::precomp::pym::analyse_at(&d, i, &mut memo),
+                crate::precomp::pym::analyse(&d[i..]),
+                "at {i}"
+            );
+        }
     }
 }

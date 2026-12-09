@@ -291,7 +291,127 @@ impl Settings {
 
     /// Fast engine: log2 of the most 16-byte buckets in a table.
     pub fn fast_table_bits(&self) -> u32 {
-        (self.table_log() + 16).clamp(16, 28)
+        (self.table_log() + 16).clamp(16, 29)
+    }
+
+    /// Auto-fit solid block, BWT block and table sizes so a single coder stays inside `memory_limit` (when set).
+    fn fit_memory_limit(&mut self) {
+        if self.memory_limit_mb == 0 {
+            return;
+        }
+        let avail = crate::archive::mem_cap_for(self.memory_limit_mb);
+        // BWT uses ~7x its block size plus 1 MB; clamp or disable if even 16 MB (~113 MB) does not fit
+        let max_bwt = ((avail.saturating_sub(1 << 20) / 7) >> 20) as usize;
+        if max_bwt < 16 {
+            self.bwt_block_mb = 0;
+            self.bwt_from_kb = 0;
+        } else {
+            self.bwt_block_mb = self.bwt_block_mb.min(max_bwt);
+        }
+        if let Some(mut l) = self.lz {
+            let lz_need = |mb: usize, long_range: bool| -> u64 {
+                let b = (mb as u64) << 20;
+                let far = if long_range { crate::lz::far_mem(b as usize) } else { 0 };
+                3 * b + far + (256 << 20)
+            };
+            if lz_need(self.block_mb, l.long_range) > avail {
+                let fit = |long_range: bool, hi: usize| -> usize {
+                    let (mut lo, mut hi, mut best) = (1usize, hi.max(1), 0usize);
+                    while lo <= hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if lz_need(mid, long_range) <= avail {
+                            best = mid;
+                            lo = mid + 1;
+                        } else {
+                            if mid == 0 { break; }
+                            hi = mid - 1;
+                        }
+                    }
+                    best
+                };
+                let b = fit(l.long_range, self.block_mb);
+                if b > 0 {
+                    self.block_mb = b;
+                } else {
+                    l.long_range = false;
+                    self.lz = Some(l);
+                    self.block_mb = fit(false, self.block_mb).max(1);
+                }
+            }
+            self.alone_kb = self.alone_kb.min(self.block_mb << 10);
+            return;
+        }
+        if self.fast > 0 {
+            let fast_need = |s: &Settings| -> u64 {
+                let stream = (s.block_mb << 20).max(24 << 20);
+                let tb = crate::fast::tbits_stream_for(s, s.fast, 1 << 30, None);
+                crate::fast::model_mem_for(s, s.fast, tb, stream) + stream as u64
+            };
+            if fast_need(self) > avail && self.block_mb > 24 {
+                let (mut lo, mut hi, mut best) = (24usize, self.block_mb, 24usize);
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let mut probe = self.clone();
+                    probe.block_mb = mid;
+                    if fast_need(&probe) <= avail {
+                        best = mid;
+                        lo = mid + 1;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                self.block_mb = best;
+            }
+            while fast_need(self) > avail {
+                if self.word_helper && self.tables_mb <= 256 {
+                    self.word_helper = false;
+                } else if self.tables_mb > 1 {
+                    self.tables_mb = (self.tables_mb / 2).max(1);
+                } else if self.word_helper {
+                    self.word_helper = false;
+                } else if self.block_mb > 1 {
+                    self.block_mb = (self.block_mb / 2).max(1);
+                } else {
+                    break;
+                }
+            }
+            self.alone_kb = self.alone_kb.min(self.block_mb << 10);
+            return;
+        }
+        let cm_need = |s: &Settings| -> u64 {
+            let blk = (1u64 << (s.model_table_bits() - 1)).max((s.block_mb as u64) << 20);
+            crate::archive::block_mem_for(s, blk) + blk
+        };
+        if cm_need(self) > avail {
+            // First fit `block_mb` down to the profile's natural slot-table size (16 MB at default 2 GB), then shrink
+            // `tables_mb` and `block_mb` together if still above `avail`.
+            let cap_blk = (1usize << (self.model_table_bits() - 1)) >> 20;
+            if self.block_mb > cap_blk.max(4) {
+                let (mut lo, mut hi, mut best) = (4usize, self.block_mb, 4usize);
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let mut probe = self.clone();
+                    probe.block_mb = mid;
+                    if cm_need(&probe) <= avail {
+                        best = mid;
+                        lo = mid + 1;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                self.block_mb = best;
+            }
+            while cm_need(self) > avail {
+                if self.tables_mb > 1 {
+                    self.tables_mb = (self.tables_mb / 2).max(1);
+                } else if self.block_mb > 1 {
+                    self.block_mb = (self.block_mb / 2).max(1);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.alone_kb = self.alone_kb.min(self.block_mb << 10);
     }
 }
 
@@ -329,7 +449,7 @@ pub fn env() -> String {
     std::env::var("SLOOT_KNOBS").unwrap_or_default()
 }
 
-fn config(profile: usize, knobs: &str) -> Result<Config, String> {
+pub(crate) fn config(profile: usize, knobs: &str) -> Result<Config, String> {
     let (stored, mut run) = split_knobs(knobs)?;
     // runtime knobs also come from the environment (a decoder passes the archive's stored knobs only)
     for (k, v) in split_knobs(&env()).map(|e| e.1).unwrap_or_default() {
@@ -341,6 +461,7 @@ fn config(profile: usize, knobs: &str) -> Result<Config, String> {
     for (k, v) in header::parse(&stored)?.into_iter().chain(run) {
         s.apply(&k, v);
     }
+    s.fit_memory_limit();
     Ok(Config { profile, knobs: stored, s })
 }
 
@@ -349,8 +470,14 @@ fn config(profile: usize, knobs: &str) -> Result<Config, String> {
 pub fn set(profile: usize, knobs: &str) -> Result<(), String> {
     let c = config(profile, knobs)?;
     let (p, k) = (c.profile, c.knobs.clone());
-    let have = CONFIG.get_or_init(|| c);
+    let have = CONFIG.get_or_init(|| in_effect(c));
     if have.profile == p && have.knobs == k { Ok(()) } else { Err("internal error: settings read too late".into()) }
+}
+
+/// Settings taking effect: a thread count keeps the process to that many processors (`cpu::limit_threads`).
+fn in_effect(c: Config) -> Config {
+    crate::cpu::limit_threads(c.s.threads);
+    c
 }
 
 /// `set` by profile name.
@@ -368,7 +495,7 @@ pub const DEFAULT_PROFILE: &str = "high";
 pub fn config_now() -> &'static Config {
     CONFIG.get_or_init(|| {
         let p = index(DEFAULT_PROFILE).unwrap_or(0);
-        config(p, &env()).or_else(|_| config(p, "")).expect("the default profile")
+        in_effect(config(p, &env()).or_else(|_| config(p, "")).expect("the default profile"))
     })
 }
 

@@ -26,6 +26,34 @@ fn meta(path: &Path) -> (u64, u64) {
     (mtime, attrs)
 }
 
+/// Is `a` the same file as `b`? (False when either does not exist.)
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// Write `data` as the whole content of `out`: to a file beside it first, flushed, then renamed over it, so a full
+/// disk or a stop leaves what was there before (`std::fs::write` cut the old file to nothing first).
+fn write_whole(out: &Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let err = |e: std::io::Error| format!("{}: {e}", out.display());
+    let name = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    // `<name>.<number>.sloot-tmp`: the app removes these when it stops a job
+    let tmp = out.with_file_name(format!("{name}.{:x}{:x}.sloot-tmp", std::process::id(), nanos));
+    let r = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, out)
+    })();
+    if let Err(e) = r {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err(e));
+    }
+    Ok(())
+}
+
 /// End-of-run summary (interactive only): sizes, ratio, time, and every leaf stream with its method.
 fn summary(verb: &str, name: &str, raw: usize, comp: usize, t: std::time::Instant, stream: &Stream) {
     if !progress::enabled() {
@@ -49,6 +77,18 @@ fn summary(verb: &str, name: &str, raw: usize, comp: usize, t: std::time::Instan
 
 /// `sloot c`
 pub fn compress(inp: &Path, out: &Path) -> Result<(), String> {
+    if same_file(inp, out) {
+        return Err(format!("{}: the input and the output are the same file", out.display()));
+    }
+    // a file that is there is replaced only if it is a sloot archive: `sloot c archive.sloot notes.txt` (the names the
+    // wrong way round) used to replace notes.txt
+    if let Ok(mut f) = std::fs::File::open(out) {
+        let mut head = [0u8; 4];
+        let n = std::io::Read::read(&mut f, &mut head).unwrap_or(0);
+        if n > 0 && !crate::precomp::is_sloot(&head[..n]) {
+            return Err(format!("{}: this file exists and is not a sloot archive, so it was not replaced (the input comes first: sloot c <file> <archive>)", out.display()));
+        }
+    }
     let data = std::fs::read(inp).map_err(|e| format!("{}: {e}", inp.display()))?;
     let (mtime_ms, attrs) = meta(inp);
     let name = inp.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -60,7 +100,7 @@ pub fn compress(inp: &Path, out: &Path) -> Result<(), String> {
     let arc = container::write(&files, std::slice::from_ref(&s));
     let mut full = knobs::prefix();
     full.extend_from_slice(&arc);
-    std::fs::write(out, &full).map_err(|e| format!("{}: {e}", out.display()))?;
+    write_whole(out, &full)?;
     rep.stop();
     summary("compressed", &name, data.len(), arc.len(), t0, &s);
     Ok(())
@@ -68,6 +108,9 @@ pub fn compress(inp: &Path, out: &Path) -> Result<(), String> {
 
 /// `sloot d`
 pub fn decompress(inp: &Path, out: &Path) -> Result<(), String> {
+    if same_file(inp, out) {
+        return Err(format!("{}: the archive and the file to write are the same file", out.display()));
+    }
     let b = std::fs::read(inp).map_err(|e| format!("{}: {e}", inp.display()))?;
     // settings stored with the archive win over the environment
     let (stored, b) = knobs::strip(&b)?;
@@ -83,25 +126,14 @@ pub fn decompress(inp: &Path, out: &Path) -> Result<(), String> {
     }
     let t0 = std::time::Instant::now();
     let mut rep = progress::start("decompressing", files[0].name.clone());
-    // Decoding is deterministic, so a checksum mismatch on a valid archive can only come from a transient compute
-    // fault; retry before giving up.
-    let mut data = container::decode_stream(&streams[0]);
-    for _ in 0..2 {
-        match &data {
-            Err(e) if e.contains("checksum mismatch") => {
-                eprintln!("sloot: {e}; retrying decode");
-                data = container::decode_stream(&streams[0]);
-            }
-            _ => break,
-        }
-    }
+    let data = container::decode_retry(&streams[0]);
     rep.stop();
     let data = data?;
     summary("decompressed", &files[0].name, data.len(), b.len(), t0, &streams[0]);
     if data.len() as u64 != files[0].size {
         return Err("size mismatch".into());
     }
-    std::fs::write(out, &data).map_err(|e| format!("{}: {e}", out.display()))?;
+    write_whole(out, &data)?;
     if files[0].mtime_ms > 0 {
         if let Ok(f) = std::fs::File::options().write(true).open(out) {
             let _ = f.set_modified(UNIX_EPOCH + Duration::from_millis(files[0].mtime_ms));
@@ -130,4 +162,38 @@ pub fn info(inp: &Path) -> Result<(), String> {
     let coded: usize = v.iter().map(|x| x.3).sum();
     println!("overhead\t-\t0\t{}", b.len() - coded);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `c` and `d` never replace a file that is not a sloot archive (`c`), nor the input itself, and a result is
+    /// written whole.
+    #[test]
+    fn one_file_commands_protect_files() {
+        let dir = std::env::temp_dir().join(format!("sloot-onefile-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (txt, arc, back) = (dir.join("notes.txt"), dir.join("notes.sloot"), dir.join("back.txt"));
+        std::fs::write(&txt, b"precious notes, precious notes, precious notes").unwrap();
+        compress(&txt, &arc).unwrap();
+        // again over the archive it made: fine
+        compress(&txt, &arc).unwrap();
+        // the names the wrong way round: the text file must stay
+        assert!(compress(&arc, &txt).unwrap_err().contains("not a sloot archive"));
+        assert_eq!(std::fs::read(&txt).unwrap(), b"precious notes, precious notes, precious notes");
+        // input and output the same file
+        assert!(compress(&txt, &txt).unwrap_err().contains("same file"));
+        assert!(decompress(&arc, &arc).unwrap_err().contains("same file"));
+        assert!(std::fs::read(&arc).unwrap().starts_with(b"SLR"));
+        // unpacking replaces what is there (a copy of it, by the name the user gave), and leaves no temporary file
+        std::fs::write(&back, b"old").unwrap();
+        decompress(&arc, &back).unwrap();
+        assert_eq!(std::fs::read(&back).unwrap(), std::fs::read(&txt).unwrap());
+        let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["back.txt", "notes.sloot", "notes.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

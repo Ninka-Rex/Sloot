@@ -284,8 +284,30 @@ pub fn within_ratio(plain: usize, packed: usize) -> bool {
     plain <= packed.saturating_mul(MAX_RATIO).saturating_add(4096)
 }
 
+/// Block boundary trace recorded by `inflate_traced` for the scan's false-start memo.
+#[derive(Default)]
+pub struct InflateTrace {
+    /// `(byte_offset_in_s, plain_len)` at every byte-aligned block header visited.
+    pub block_bytes: Vec<(usize, usize)>,
+    /// True when `inflate` stopped due to `max_out` or `within_ratio` (not a syntax/EOF error).
+    pub hit_cap: bool,
+}
+
 /// Inflate a raw deflate stream starting at s[0]. `max_out` bounds the plain size (zip bombs, garbage), and so does `MAX_RATIO`.
 pub fn inflate(s: &[u8], max_out: usize) -> Result<Parsed, ()> {
+    inflate_inner(s, max_out, None)
+}
+
+/// Like `inflate`, also recording byte-aligned block starts and whether a size/ratio cap stopped it.
+pub fn inflate_traced(s: &[u8], max_out: usize) -> Result<(Parsed, InflateTrace), InflateTrace> {
+    let mut trace = InflateTrace::default();
+    match inflate_inner(s, max_out, Some(&mut trace)) {
+        Ok(p) => Ok((p, trace)),
+        Err(()) => Err(trace),
+    }
+}
+
+fn inflate_inner(s: &[u8], max_out: usize, mut trace: Option<&mut InflateTrace>) -> Result<Parsed, ()> {
     let mut r = BitRd { s, pos: 0 };
     let mut p = Parsed::default();
     // the fixed tables once per process (inflate runs at every candidate the scan finds, most of them false starts)
@@ -295,6 +317,11 @@ pub fn inflate(s: &[u8], max_out: usize) -> Result<Parsed, ()> {
         (Huff::new(&fl).unwrap(), Huff::new(&fd).unwrap())
     });
     loop {
+        if let Some(t) = trace.as_deref_mut() {
+            if r.pos & 7 == 0 {
+                t.block_bytes.push((r.pos >> 3, p.plain.len()));
+            }
+        }
         let last = r.bit()? == 1;
         let btype = r.bits(2)? as u8;
         let mut blk = Block { last, btype, ..Default::default() };
@@ -310,7 +337,13 @@ pub fn inflate(s: &[u8], max_out: usize) -> Result<Parsed, ()> {
                     return Err(());
                 }
                 let i = r.pos >> 3;
-                if i + len as usize > s.len() || p.plain.len() + len as usize > max_out {
+                if i + len as usize > s.len() {
+                    return Err(());
+                }
+                if p.plain.len() + len as usize > max_out {
+                    if let Some(t) = trace {
+                        t.hit_cap = true;
+                    }
                     return Err(());
                 }
                 p.plain.extend_from_slice(&s[i..i + len as usize]);
@@ -349,7 +382,13 @@ pub fn inflate(s: &[u8], max_out: usize) -> Result<Parsed, ()> {
                             return Err(());
                         }
                         let dist = DBASE[di] as u32 + r.bits(DEXT[di] as u32)?;
-                        if dist as usize > p.plain.len() || p.plain.len() + len as usize > max_out || !within_ratio(p.plain.len() + len as usize, r.pos >> 3) {
+                        if dist as usize > p.plain.len() {
+                            return Err(());
+                        }
+                        if p.plain.len() + len as usize > max_out || !within_ratio(p.plain.len() + len as usize, r.pos >> 3) {
+                            if let Some(t) = trace {
+                                t.hit_cap = true;
+                            }
                             return Err(());
                         }
                         let st = p.plain.len() - dist as usize;
@@ -365,6 +404,9 @@ pub fn inflate(s: &[u8], max_out: usize) -> Result<Parsed, ()> {
                     }
                     n += 1;
                     if p.plain.len() > max_out {
+                        if let Some(t) = trace {
+                            t.hit_cap = true;
+                        }
                         return Err(());
                     }
                 }
@@ -437,13 +479,7 @@ fn dist_code(d: u32) -> usize {
     i
 }
 
-/// Re-encode a parsed stream; must reproduce the original bytes exactly.
-#[allow(dead_code)]
-pub fn encode(p: &Parsed) -> Result<Vec<u8>, ()> {
-    encode_parts(&p.plain, &p.toks, &p.blocks, p.pad, p.pad_bits)
-}
-
-/// Re-encode from borrowed components without cloning `plain`.
+/// Re-encode a parsed stream from its parts; must reproduce the original bytes exactly.
 pub fn encode_parts(plain: &[u8], toks: &[Tok], blocks: &[Block], pad: u8, pad_bits: u8) -> Result<Vec<u8>, ()> {
     let mut w = BitWr::new();
     let (fl, fd) = fixed_lens();

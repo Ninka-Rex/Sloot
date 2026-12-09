@@ -3,6 +3,17 @@
 //! Layout: `archive` (folder archives) -> `container` (stream layer) -> `precomp` / `derive` (format transforms) ->
 //! the coders: `lz`, `ppm`, `bwt`, `fast` (light context mixing) and `cm` + `model` (the full model).
 
+/// `eprintln!` for messages that may hold names from an archive or a disk: control characters other than line breaks
+/// and tabs (a terminal escape, which Linux allows in names) are shown as `?` (`printable`).
+macro_rules! say {
+    () => {
+        eprintln!()
+    };
+    ($($t:tt)*) => {
+        eprintln!("{}", $crate::printable(&format!($($t)*), &['\n', '\t']))
+    };
+}
+
 #[macro_use]
 mod isa;
 mod alloc;
@@ -17,6 +28,7 @@ mod derive;
 mod fast;
 mod header;
 mod knobs;
+mod localtime;
 mod lz;
 mod memcli;
 mod model;
@@ -26,6 +38,7 @@ mod ppmi;
 mod pix;
 mod precomp;
 mod progress;
+mod wild;
 
 use std::path::Path;
 
@@ -65,7 +78,7 @@ Single files and information:
   sloot c [-p <profile>] <in> <out.sloot>   compress one file (one stream, no folder)
   sloot d <in.sloot> <out>                  decompress a one-file archive
   sloot info <a.sloot>                      the streams of an archive: method, raw and packed bytes
-  sloot mem <profile> <file or folder>...   roughly how much memory packing these takes
+  sloot mem <profile>                       the most memory a run with this profile takes
   sloot cpus                                the CPU cores sloot sees and uses
   sloot cryptbench [MiB]                    speed of each encryption cipher on one core";
 
@@ -74,12 +87,23 @@ fn title() -> String {
     format!("sloot {} (archive format {}, {} {})", env!("CARGO_PKG_VERSION"), knobs::BUILD_REV, std::env::consts::OS, std::env::consts::ARCH)
 }
 
+/// Text as sloot prints it: control characters (a newline, tab or terminal escape, which Linux allows in names) shown
+/// as `?`, as `ls` does, so a crafted archive can neither send codes to the terminal nor add lines to what a front end
+/// reads. `keep` lists the ones left as they are.
+pub fn printable<'a>(s: &'a str, keep: &[char]) -> std::borrow::Cow<'a, str> {
+    if s.chars().any(|c| c.is_control() && !keep.contains(&c)) {
+        s.chars().map(|c| if c.is_control() && !keep.contains(&c) { '?' } else { c }).collect::<String>().into()
+    } else {
+        s.into()
+    }
+}
+
 /// Print the end-of-run note on memory pages, then the error if there is one.
 fn finish(r: Result<(), String>) {
     #[cfg(any(windows, target_os = "linux"))]
     bigpage::report();
     if let Err(e) = r {
-        eprintln!("sloot: {e}");
+        say!("sloot: {e}");
         std::process::exit(1);
     }
 }
@@ -191,7 +215,7 @@ if let Err(e) = knobs::set_named(&profile, &knobs::env()) {
         (Some("c"), 4) => onefile::compress(Path::new(&a[2]), Path::new(&a[3])),
         (Some("d"), 4) => onefile::decompress(Path::new(&a[2]), Path::new(&a[3])),
         (Some("info"), 3) => onefile::info(Path::new(&a[2])),
-        (Some("mem"), 4..) => memcli::run(&a[2], &a[3..]),
+        (Some("mem"), 3) => memcli::run(&a[2]),
         (Some("cpus"), 2) => cpu::cli(),
         (Some("cryptbench"), 2 | 3) => archive::crypt::bench_cli(a.get(2).and_then(|s| s.parse().ok()).unwrap_or(16)),
         _ => usage_error(),

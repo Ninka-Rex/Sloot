@@ -22,7 +22,13 @@ mod header;
 mod procctl;
 mod knob_help;
 mod largepages;
+#[path = "../../sloot/src/localtime.rs"]
+#[allow(unsafe_code)] // calls into the C library or Windows for the local time
+mod localtime;
 mod new_dialog;
+mod new_more;
+mod overwrite;
+mod power;
 mod properties;
 mod settings;
 mod style;
@@ -33,6 +39,8 @@ mod tray;
 #[cfg(target_os = "linux")]
 #[path = "tray_linux.rs"]
 mod tray;
+#[path = "../../sloot/src/wild.rs"]
+mod wild;
 #[cfg(windows)]
 mod winicon;
 

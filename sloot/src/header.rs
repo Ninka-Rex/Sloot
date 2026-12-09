@@ -5,7 +5,7 @@
 //! byte, and the knob string (`name=value,...`: the knobs the user set, usually none).
 
 /// Format number of this build. Bump it whenever the way an archive is decoded changes.
-pub const BUILD_REV: u8 = 93;
+pub const BUILD_REV: u8 = 96;
 
 /// The oldest archives this build reads.
 pub const OLDEST_REV: u8 = 89;

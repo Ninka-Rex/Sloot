@@ -55,7 +55,7 @@ pub struct Params {
     pub x86: Option<bool>,      // x86 machine code (Some(true) = x64)
     pub arm: bool,              // ARM64 machine code (32-bit little-endian instruction words)
     pub jpeg: bool,             // JPEG coefficient stream (jpeg::serialize layout)
-    pub mp3: bool,              // MP3 Huffman-decoded values (mp3::analyse layout)
+    pub mp3: bool,              // MP3 Huffman-decoded values (mp3::analyse_at layout)
     pub ttf: bool,              // sfnt font (TrueType / OpenType)
     pub audio: Option<(u8, u8)>, // zigzag PCM residuals, MSB first: (channels, bytes per sample)
     pub text: bool,             // the text configuration (marker 0xB0; 0xB5 and 0xB8 are text too)

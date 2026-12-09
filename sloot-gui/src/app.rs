@@ -5,6 +5,8 @@ use crate::archive::{self, Entry, Header, LoadOutcome, Loaded};
 use crate::cli::{self, Job, JobTag, Secret};
 use crate::drag;
 use crate::new_dialog::{self, NewArchive};
+use crate::overwrite::{self, Held, Overwrite};
+use crate::power::{self, WhenDone};
 use crate::edit_dialog::{self, Dialog, Kind, Reply};
 use crate::properties;
 use crate::settings::{Settings, Theme};
@@ -196,7 +198,24 @@ pub struct App {
     quit_ask: bool,
     /// The user answered Quit: the next close goes through.
     quit_ok: bool,
+    /// Extract jobs waiting for the answer to "files already there".
+    overwrite: Option<overwrite::Ask>,
+    /// What the last drag out was of, for the KDE file manager's request to unpack it (see `take_drops`).
+    drag_plan: Option<DragPlan>,
 }
+
+/// The items of a drag out, as `sloot x --only` takes them.
+struct DragPlan {
+    archive: PathBuf,
+    exe: PathBuf,
+    password: Option<Secret>,
+    paths: Vec<String>,
+    /// The archive folder they were dragged from: they land directly in the folder dropped on.
+    from: String,
+}
+
+/// Folders a KDE file manager has asked to have the dragged items unpacked into (told from another thread).
+static DROPS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, first: Option<PathBuf>) -> App {
@@ -232,6 +251,8 @@ impl App {
             started: false,
             quit_ask: false,
             quit_ok: false,
+            overwrite: None,
+            drag_plan: None,
         };
         if let Some(p) = first {
             app.start_open(&cc.egui_ctx, p, None);
@@ -376,6 +397,9 @@ impl App {
         cli::track(&j);
         self.jobs.push(j);
         cli::pump_queue();
+        // (a job is waiting or running now: a "When done" countdown is called off, and a choice made with no job
+        // waits for this one)
+        power::jobs_changed(true);
         true
     }
 
@@ -385,7 +409,7 @@ impl App {
         // (a finished job listed in the Jobs window holds nothing)
         self.jobs.iter().any(|j| {
             let j = cli::job_lock(j);
-            !matches!(j.tag, JobTag::Create(_)) && !(j.hidden && j.finish().is_some())
+            !matches!(j.tag, JobTag::Create(..)) && !(j.hidden && j.finish().is_some())
         })
     }
 
@@ -410,15 +434,49 @@ impl App {
         let Some(dir) = dlg.pick_folder() else { return };
         self.settings.last_dir = dir.display().to_string();
         self.settings.save();
-        let name = style::file_name(&path);
-        let cmd = if folder {
-            cli::extract_cmd(&path, &dir, secret_str(&pw))
-        } else {
+        let title = format!("Extracting {}", style::file_name(&path));
+        if !folder {
             // a one-file archive does not name its file for the command line: use the archive's name
             let out = dir.join(path.file_stem().map(|s| s.to_os_string()).unwrap_or_else(|| "output".into()));
-            cli::single_extract_cmd(&path, &out)
+            self.start_job(ctx, title, JobTag::Extract(dir), exe, cli::single_extract_cmd(&path, &out), None);
+            return;
+        }
+        // (earlier versions are not unpacked unless picked)
+        let found = match (&self.open, self.current_exe(&exe)) {
+            (Some(Open { state: State::Ready(Loaded::Folder(l)), .. }), true) => overwrite::already_there(&dir, l.entries.iter().filter(|e| !e.version).map(|e| e.path.as_str()), ""),
+            _ => Vec::new(),
         };
-        self.start_job(ctx, format!("Extracting {}", name), JobTag::Extract(dir), exe, cmd, None);
+        let question = (!found.is_empty()).then(|| overwrite::Ask::sentence(&found, &dir));
+        let cmd = cli::extract_cmd(&path, &dir, secret_str(&pw));
+        self.extract_or_ask(ctx, vec![Held { title, tag: JobTag::Extract(dir), exe, cmd, takes_answer: true }], question);
+    }
+
+    /// Is `exe` the sloot this app runs (not a frozen older build kept for older archives, which knows no
+    /// `--overwrite` and overwrites, as it always did)?
+    fn current_exe(&self, exe: &Path) -> bool {
+        self.exe.as_deref() == Some(exe)
+    }
+
+    /// Start extract jobs, or first ask what to do with the files already there (`question` says what is there).
+    fn extract_or_ask(&mut self, ctx: &egui::Context, jobs: Vec<Held>, question: Option<String>) {
+        if self.overwrite.is_some() {
+            self.error = Some("Answer the question about files already there first.".into());
+            return;
+        }
+        match question {
+            Some(text) => self.overwrite = Some(overwrite::Ask { jobs, text }),
+            None => self.start_held(ctx, jobs, None),
+        }
+    }
+
+    fn start_held(&mut self, ctx: &egui::Context, jobs: Vec<Held>, answer: Option<Overwrite>) {
+        for h in jobs {
+            let h = match answer {
+                Some(o) => h.answered(o),
+                None => h,
+            };
+            self.start_job(ctx, h.title, h.tag, h.exe, h.cmd, None);
+        }
     }
 
     /// Several archives dropped: one folder is asked for, and each archive is extracted into a folder of its own name
@@ -437,11 +495,19 @@ impl App {
         let Some(dir) = dlg.pick_folder() else { return };
         self.settings.last_dir = dir.display().to_string();
         self.settings.save();
+        let mut jobs = Vec::new();
+        // the folders named after the archives that are there with files in them (their archives are not read here)
+        let mut found = Vec::new();
         for (a, (out, folder)) in archives.iter().zip(many_targets(&archives, &dir, |p| archive::probe(p).folder)) {
+            if folder && overwrite::has_files(&out) {
+                found.push(style::file_name(&out));
+            }
             let cmd = if folder { cli::extract_cmd(a, &out, None) } else { cli::single_extract_cmd(a, &out) };
             let shown = if folder { out.clone() } else { dir.clone() };
-            self.start_job(ctx, format!("Extracting {}", style::file_name(a)), JobTag::Extract(shown), exe.clone(), cmd, None);
+            jobs.push(Held { title: format!("Extracting {}", style::file_name(a)), tag: JobTag::Extract(shown), exe: exe.clone(), cmd, takes_answer: folder });
         }
+        let question = (!found.is_empty()).then(|| overwrite::Ask::sentence(&found, &dir));
+        self.extract_or_ask(ctx, jobs, question);
     }
 
     /// Right click > Extract: unpack just these entries (and what is below a folder) into a folder to choose.
@@ -466,8 +532,10 @@ impl App {
         // entries picked inside a folder land directly in the chosen folder (with the whole archive path they ended
         // up several folders down and looked missing)
         let from = if !self.view.cwd.is_empty() && paths.iter().all(|p| p.starts_with(&format!("{}/", self.view.cwd))) { self.view.cwd.clone() } else { String::new() };
+        let found = if self.current_exe(&exe) { overwrite::already_there(&dir, paths.iter().map(String::as_str), &from) } else { Vec::new() };
+        let question = (!found.is_empty()).then(|| overwrite::Ask::sentence(&found, &dir));
         let cmd = cli::extract_only_cmd(&path, &dir, secret_str(&pw), &paths, &from);
-        self.start_job(ctx, format!("Extracting {what}"), JobTag::Extract(dir), exe, cmd, None);
+        self.extract_or_ask(ctx, vec![Held { title: format!("Extracting {what}"), tag: JobTag::Extract(dir), exe, cmd, takes_answer: true }], question);
     }
 
     /// Rows dragged out of the list: unpack just them into a temporary folder (`sloot x --only=...`); when that is
@@ -497,13 +565,40 @@ impl App {
         let files: Vec<PathBuf> = paths.iter().map(|p| drag::disk_path(p).split('/').fold(dir.clone(), |d, c| d.join(c))).collect();
         let cmd = cli::extract_only_cmd(&path, &dir, secret_str(&pw), &paths, "");
         let low = self.settings.low_priority;
+        // (KDE file managers ask for the unpacking into the folder they drop on, as they do of Ark: it becomes a job
+        // with a Working window, see `take_drops`)
+        let from = if !self.view.cwd.is_empty() && paths.iter().all(|p| p.starts_with(&format!("{}/", self.view.cwd))) { self.view.cwd.clone() } else { String::new() };
+        self.drag_plan = Some(DragPlan { archive: path.clone(), exe: exe.clone(), password: pw.clone(), paths: paths.clone(), from });
+        let extract: drag::ExtractTo = {
+            let ctx = ctx.clone();
+            std::sync::Arc::new(move |dest| {
+                if let Ok(mut d) = DROPS.lock() {
+                    d.push(dest.to_path_buf());
+                }
+                ctx.request_repaint();
+            })
+        };
         // the drag starts now; the files are unpacked when they are dropped (and not at all for a cancelled drag)
-        let r = drag::drag_files(&files, &mut |tick| cli::run_waiting(&exe, &cmd, low, tick));
+        let r = drag::drag_files(&files, &mut |tick| cli::run_waiting(&exe, &cmd, low, tick), extract);
         drag::clean_later(dir);
         if let Err(e) = r {
             self.error = Some(e);
         }
-        let _ = ctx;
+    }
+
+    /// A KDE file manager asked for the dragged items in a folder: a normal Extract job (its Working window shows the
+    /// progress), after the question about files already there.
+    fn take_drops(&mut self, ctx: &egui::Context) {
+        let dests: Vec<PathBuf> = DROPS.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
+        for dir in dests {
+            let Some(p) = &self.drag_plan else { continue };
+            let what = if p.paths.len() == 1 { p.paths[0].trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string() } else { format!("{} items", p.paths.len()) };
+            let found = if self.current_exe(&p.exe) { overwrite::already_there(&dir, p.paths.iter().map(String::as_str), &p.from) } else { Vec::new() };
+            let question = (!found.is_empty()).then(|| overwrite::Ask::sentence(&found, &dir));
+            let cmd = cli::extract_only_cmd(&p.archive, &dir, secret_str(&p.password), &p.paths, &p.from);
+            let held = Held { title: format!("Extracting {what}"), tag: JobTag::Extract(dir), exe: p.exe.clone(), cmd, takes_answer: true };
+            self.extract_or_ask(ctx, vec![held], question);
+        }
     }
 
     fn test(&mut self, ctx: &egui::Context) {
@@ -663,46 +758,72 @@ impl App {
             self.error = Some(MISSING.into());
             return;
         };
-        let out = n.output_path();
         // two jobs writing the same archive would share one temporary file (`push_job` refuses the second; checked
-        // here too so that nothing is set up for it)
-        if self.jobs.iter().any(|j| {
-            let j = cli::job_lock(j);
-            j.finish().is_none() && writes(&j.tag).is_some_and(|p| same_file(p, &out))
+        // here too, for every archive planned, so that none starts when one cannot)
+        if let Some(t) = n.planned.iter().find(|t| {
+            self.jobs.iter().any(|j| {
+                let j = cli::job_lock(j);
+                j.finish().is_none() && writes(&j.tag).is_some_and(|p| same_file(p, &t.out))
+            })
         }) {
-            self.error = Some(format!("{} is already being written by another job. Try again when it is done.", style::file_name(&out)));
+            self.error = Some(format!("{} is already being written by another job. Try again when it is done.", style::file_name(&t.out)));
             return;
         }
-        if let Some(d) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        if let Some(d) = n.planned.first().and_then(|t| t.out.parent()).filter(|d| !d.as_os_str().is_empty()) {
             let _ = std::fs::create_dir_all(d);
             self.settings.last_dir = d.display().to_string();
         }
         self.settings.set_last(&n.preset());
         self.settings.save();
-        // sloot writes a temporary file that replaces the real one only when it succeeded
-        // (`sloot a` on an existing file would add to it)
-        let mut part = out.clone().into_os_string();
-        part.push(".part");
-        let part = PathBuf::from(part);
-        let _ = std::fs::remove_file(&part);
-        let mut opts = n.opts();
-        let mut temp_comment: Option<PathBuf> = None;
-        if !opts.comment.trim().is_empty() {
-            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let k = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let file = std::env::temp_dir().join(format!("sloot-gui-new-comment-{}-{k}.txt", std::process::id()));
-            if std::fs::write(&file, opts.comment.trim().as_bytes()).is_ok() {
-                opts.comment_file = Some(file.clone());
-                temp_comment = Some(file);
+        let one = n.planned.len() == 1;
+        for t in &n.planned {
+            let mut opts = n.opts_for(t);
+            // A new archive is written under a temporary name that replaces the real one only when it succeeded
+            // (`sloot a` on an archive that is there would add to it). Not when adding to one (sloot changes it
+            // whole or not at all), nor for a split archive (sloot names the parts after it; `plan` made sure none
+            // is there to replace).
+            let direct = t.add || !opts.volume.is_empty();
+            let (target, part) = if direct {
+                (t.out.clone(), None)
+            } else {
+                let mut part = t.out.clone().into_os_string();
+                part.push(".part");
+                let part = PathBuf::from(part);
+                let _ = std::fs::remove_file(&part);
+                (part.clone(), Some((part, t.out.clone())))
+            };
+            let mut temp_comment: Option<PathBuf> = None;
+            if !opts.comment.trim().is_empty() {
+                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let k = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let file = std::env::temp_dir().join(format!("sloot-gui-new-comment-{}-{k}.txt", std::process::id()));
+                if std::fs::write(&file, opts.comment.trim().as_bytes()).is_ok() {
+                    opts.comment_file = Some(file.clone());
+                    temp_comment = Some(file);
+                }
+            }
+            let cmd = cli::create_cmd(&target, &t.inputs, &opts);
+            let verb = match (t.add, opts.update.is_empty()) {
+                (false, _) => "Creating",
+                (true, true) => "Adding to",
+                (true, false) => "Updating",
+            };
+            let title = format!("{verb} {}", style::file_name(&t.out));
+            let mut job = Job::new(ctx, title, JobTag::Create(t.out.clone(), one), exe.clone(), cmd, n.low_priority(), part);
+            if opts.move_files {
+                job.keep_written();
+            }
+            if let Some(cf) = temp_comment {
+                job.add_temp(cf);
+            }
+            if !self.push_job(job) {
+                break;
             }
         }
-        let cmd = cli::create_cmd(&part, &n.inputs, &opts);
-        let title = format!("Creating {}", style::file_name(&out));
-        let mut job = Job::new(ctx, title, JobTag::Create(out.clone()), exe, cmd, n.low_priority(), Some((part, out)));
-        if let Some(cf) = temp_comment {
-            job.add_temp(cf);
+        if n.when_done() != WhenDone::Nothing {
+            power::choose(n.when_done());
+            power::jobs_changed(cli::any_active());
         }
-        self.push_job(job);
     }
 
     // ---------- the frame ----------
@@ -711,7 +832,7 @@ impl App {
 /// The archive a job writes, if it writes one.
 fn writes(tag: &JobTag) -> Option<&Path> {
     match tag {
-        JobTag::Create(p) | JobTag::Edit(p) | JobTag::Repair(p) => Some(p),
+        JobTag::Create(p, _) | JobTag::Edit(p) | JobTag::Repair(p) => Some(p),
         JobTag::Extract(_) | JobTag::Test => None,
     }
 }
@@ -996,12 +1117,15 @@ impl App {
                 };
                 match &o.state {
                     State::Ready(Loaded::Folder(l)) => {
+                        // (a split archive is open at one of its parts: sloot counts them all)
+                        let size = if l.parts.is_some() { l.packed } else { o.file_size };
                         let mut t = format!(
-                            "{} files | {} | archive {} | {:.1}% of the original",
+                            "{} files | {} > {}{} ({:.1}%)",
                             l.files(),
                             style::size(l.raw),
-                            style::size(o.file_size),
-                            if l.raw > 0 { o.file_size as f64 * 100.0 / l.raw as f64 } else { 0.0 }
+                            style::size(size),
+                            l.parts.map(|n| format!(" in {n} parts")).unwrap_or_default(),
+                            if l.raw > 0 { size as f64 * 100.0 / l.raw as f64 } else { 0.0 }
                         );
                         if let Some(p) = profile_label(o.header.profile) {
                             t += &format!(" | {}", p);
@@ -1046,7 +1170,7 @@ impl App {
         });
     }
 
-    fn welcome(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> Act {
+    fn welcome(&mut self, ui: &mut egui::Ui) -> Act {
         let mut act = Act::None;
         ui.add_space(30.0);
         ui.vertical_centered(|ui| {
@@ -1078,7 +1202,6 @@ impl App {
                 }
             }
         });
-        let _ = ctx;
         act
     }
 
@@ -1098,7 +1221,7 @@ impl App {
             }
             ui.separator();
         }
-        let Some(open) = self.open.as_mut() else { return self.welcome(ui, &ctx) };
+        let Some(open) = self.open.as_mut() else { return self.welcome(ui) };
         let mut close = false;
         let mut view_comment = false;
         let mut retry: Option<Secret> = None;
@@ -1253,7 +1376,7 @@ impl App {
             {
                 job.handled = true;
                 let tag = job.tag.clone();
-                let create = matches!(tag, JobTag::Create(_));
+                let create = matches!(tag, JobTag::Create(..));
                 // the state below belongs to the one job on the open archive; a Create job running beside it
                 // must not touch it
                 if !create {
@@ -1265,9 +1388,11 @@ impl App {
                     }
                 }
                 if f.ok
-                    && let JobTag::Create(p) | JobTag::Repair(p) | JobTag::Edit(p) = &tag
+                    && let JobTag::Create(p, true) | JobTag::Repair(p) | JobTag::Edit(p) = &tag
                 {
-                    open_created = Some((p.clone(), create));
+                    // a split archive is opened at its first part
+                    let p = if create && !p.exists() { crate::new_more::first_part(p).unwrap_or_else(|| p.clone()) } else { p.clone() };
+                    open_created = Some((p, create));
                 }
             }
             if close {
@@ -1295,6 +1420,17 @@ impl App {
             let r = d.ui(ctx);
             self.dialog_reply(ctx, r);
         }
+        if let Some(a) = &mut self.overwrite {
+            match a.ui(ctx) {
+                overwrite::Answer::Waiting => {}
+                overwrite::Answer::Cancel => self.overwrite = None,
+                overwrite::Answer::Go(o) => {
+                    let jobs = self.overwrite.take().map(|a| a.jobs).unwrap_or_default();
+                    self.start_held(ctx, jobs, Some(o));
+                }
+            }
+        }
+        self.when_done_ui(ctx);
 
         // properties
         if self.show_props {
@@ -1337,6 +1473,33 @@ impl App {
         if self.show_about {
             self.about_window(ctx);
         }
+    }
+
+    /// The "When done" countdown, while it runs (it runs on without the window: see `power`).
+    fn when_done_ui(&mut self, ctx: &egui::Context) {
+        if let Some(e) = power::take_failure() {
+            self.error = Some(e);
+        }
+        let Some((w, left)) = power::countdown() else { return };
+        let (mut now, mut cancel) = (false, false);
+        egui::Window::new("When done").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label(format!("Every job is done. The computer will {} in {left} seconds.", w.verb()));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button(format!("{} now", w.label())).clicked() {
+                    now = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if cancel {
+            power::choose(WhenDone::Nothing);
+        } else if now {
+            power::hurry();
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
@@ -1485,10 +1648,18 @@ fn file_row(e: &Entry, name: String) -> Row {
     Row { name, path: e.path.clone(), dir: e.is_dir, up: false, size: e.size, packed: e.packed, crc: e.crc, method: e.method.clone(), modified: e.modified.clone(), kind: e.kind() }
 }
 
+/// Does the entry at `path` match the search `filter` (lowercase)? With a wildcard it is a mask as `sloot x
+/// --only` takes it (`*.pdf`: the name; `docs/*.txt`: the whole path), else a part of the path. Letter case never
+/// counts.
+fn search_hits(filter: &str, path: &str) -> bool {
+    let path = path.to_lowercase();
+    if crate::wild::has_wild(filter) { crate::wild::hits(filter, &path) } else { path.contains(filter) }
+}
+
 /// The rows of folder `cwd` (or every entry matching `filter`, with full paths, when a search is typed).
 fn rows_of(entries: &[Entry], cwd: &str, filter: &str) -> Vec<Row> {
     if !filter.is_empty() {
-        return entries.iter().filter(|e| e.path.to_lowercase().contains(filter)).map(|e| file_row(e, e.path.clone())).collect();
+        return entries.iter().filter(|e| search_hits(filter, &e.path)).map(|e| file_row(e, e.path.clone())).collect();
     }
     let prefix = if cwd.is_empty() { String::new() } else { format!("{cwd}/") };
     let mut rows: Vec<Row> = Vec::new();
@@ -1592,7 +1763,7 @@ fn nav_bar(ui: &mut egui::Ui, v: &mut View, archive: &str) {
                 });
             });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add(egui::TextEdit::singleline(&mut v.filter).hint_text("🔍 Search in archive").desired_width(search_w).min_size(egui::vec2(search_w, h)));
+            ui.add(egui::TextEdit::singleline(&mut v.filter).hint_text("🔍 Search in archive (*.pdf)").desired_width(search_w).min_size(egui::vec2(search_w, h)));
         });
         if let Some(p) = go {
             v.cwd = p;
@@ -1664,8 +1835,15 @@ fn table(ui: &mut egui::Ui, v: &mut View, entries: &[Entry], cols: &mut Vec<Col>
         .header(22.0, |mut h| {
             for c in shown.iter().copied() {
                 let (_, r) = h.col(|ui| {
-                    let arrow = if v.sort == c { if v.ascending { " ⏶" } else { " ⏷" } } else { "" };
-                    if ui.add(egui::Button::new(egui::RichText::new(format!("{}{}", c.label(), arrow)).strong()).frame(false)).clicked() {
+                    let clicked = ui.add(egui::Button::new(egui::RichText::new(c.label()).strong()).frame(false)).clicked();
+                    if v.sort == c {
+                        // (drawn, not a text character: the fonts of Linux place that glyph higher than Windows does)
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 5.0), egui::Sense::hover());
+                        let (l, m, t, b) = (r.left(), r.center().x, r.top(), r.bottom());
+                        let pts = if v.ascending { vec![egui::pos2(l, b), egui::pos2(r.right(), b), egui::pos2(m, t)] } else { vec![egui::pos2(l, t), egui::pos2(r.right(), t), egui::pos2(m, b)] };
+                        ui.painter().add(egui::Shape::convex_polygon(pts, ui.visuals().strong_text_color(), egui::Stroke::NONE));
+                    }
+                    if clicked {
                         if v.sort == c {
                             v.ascending = !v.ascending;
                         } else {
@@ -1805,6 +1983,18 @@ impl App {
                     .on_hover_text("How many jobs run side by side; the rest wait their turn. 0 = no limit. Each job already uses every core, so 1 is usually fastest overall and needs the least memory");
                 if at_once == 0 {
                     ui.label(egui::RichText::new("no limit").weak());
+                }
+                ui.add_space(12.0);
+                ui.label("When all are done");
+                let mut w = power::choice();
+                egui::ComboBox::from_id_salt("jobs-done").selected_text(w.label()).width(110.0).show_ui(ui, |ui| {
+                    for x in WhenDone::ALL {
+                        ui.selectable_value(&mut w, x, x.label());
+                    }
+                });
+                if w != power::choice() {
+                    power::choose(w);
+                    power::jobs_changed(cli::any_active());
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Clear finished").clicked() {
@@ -1968,6 +2158,7 @@ impl eframe::App for App {
             self.test(&ctx);
         }
         self.handle_drops(&ctx);
+        self.take_drops(&ctx);
         let act = self.menu(ui);
         self.apply(act, &ctx);
         self.status_bar(ui);
@@ -2031,7 +2222,7 @@ mod tests {
     }
 
     fn e(path: &str, dir: bool, size: u64, packed: Option<u64>) -> Entry {
-        Entry { path: path.into(), is_dir: dir, size, modified: String::new(), packed, crc: None, method: String::new() }
+        Entry { path: path.into(), is_dir: dir, size, modified: String::new(), packed, crc: None, method: String::new(), version: false }
     }
 
     #[test]
@@ -2052,6 +2243,15 @@ mod tests {
         // a search lists matches from the whole archive with full paths
         let found: Vec<String> = rows_of(&list, "", "y.t").into_iter().map(|r| r.name).collect();
         assert_eq!(found, ["a/sub/y.txt"]);
+        // with a wildcard it is a mask: the name, or the whole path when it has a /; case never counts
+        let mut list = list;
+        list.push(e("a/Report.PDF", false, 1, None));
+        let names = |f: &str| rows_of(&list, "", f).into_iter().map(|r| r.name).collect::<Vec<_>>();
+        assert_eq!(names("*.txt"), ["a/x.txt", "a/sub/y.txt", "top.txt"]);
+        assert_eq!(names("a/*.txt"), ["a/x.txt"]);
+        assert_eq!(names("*.pdf"), ["a/Report.PDF"]);
+        assert_eq!(names("?.txt"), ["a/x.txt", "a/sub/y.txt"]);
+        assert!(names("*.tx").is_empty());
     }
 
     #[test]

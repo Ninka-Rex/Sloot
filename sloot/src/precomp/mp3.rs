@@ -436,12 +436,72 @@ fn frames(d: &[u8]) -> Vec<(usize, Hdr)> {
 /// [per frame f >= k: per granule/channel (scalefactors, 2*big_values values, u8 quads, 4*quads values,
 ///  u16 leftover bits + bytes), then u32 bits + bytes up to the next frame's data start].
 /// Values: |v| < 127 -> byte |v|<<1|sign, else 0xFE|sign + u16 BE. Recon: [11]. Returns (bytes used, plain, recon).
-pub fn analyse(d: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
+/// `memo` is the scan's own, used only with the same data.
+pub fn analyse_at(data: &[u8], i: usize, memo: &mut Rejected) -> Option<(usize, Vec<u8>, Vec<u8>)> {
+    if let Ok(a) = memo.at.binary_search(&i) {
+        if a > 0 && memo.fails_from(a) {
+            return None;
+        }
+    }
+    match walk(&data[i..]) {
+        Ok(v) => Some(v),
+        Err(r) => {
+            if let Some(mut r) = r {
+                r.at.iter_mut().for_each(|p| *p += i);
+                *memo = r;
+            }
+            None
+        }
+    }
+}
+
+/// The scan's memory of the last run of frames it turned down. The scan tries again at every later frame header, and
+/// each try decoded every frame after it: one frame that does not decode near the end of a 3 MB file cost 43 s instead
+/// of 1. A frame decodes the same whatever frame the run started at (its side information and the bytes it points
+/// to), so the later tries that reach the frame that failed fail there too; they are answered from here.
+#[derive(Default)]
+pub struct Rejected {
+    /// where each frame of the run starts in the scanned data
+    at: Vec<usize>,
+    /// per frame: its main data's offset from the run's start, and how far back its data begins (`main_data_begin`)
+    off: Vec<usize>,
+    mdb: Vec<usize>,
+    why: Failed,
+}
+
+#[derive(Default, Clone, Copy)]
+enum Failed {
+    /// no frame's data is inside the run: from a later start, with less data before each frame, neither
+    #[default]
+    NoStart,
+    /// this frame's side information did not parse
+    Side(usize),
+    /// this frame did not decode (or its data or the next one's begins before the run)
+    Frame(usize),
+}
+
+impl Rejected {
+    /// A try at frame `a` of the run turns out the same: rejected.
+    fn fails_from(&self, a: usize) -> bool {
+        if self.at.len() - a < MIN_FRAMES {
+            return true;
+        }
+        match self.why {
+            Failed::NoStart => true,
+            Failed::Side(g) => a <= g,
+            // (its first decoded frame: the first whose data is inside the run from `a`)
+            Failed::Frame(f) => (a..self.at.len()).find(|&g| self.off[g] - self.off[a] >= self.mdb[g]).is_none_or(|k| k <= f),
+        }
+    }
+}
+
+fn walk(d: &[u8]) -> Result<(usize, Vec<u8>, Vec<u8>), Option<Rejected>> {
     let fr = frames(d);
     if fr.len() < MIN_FRAMES {
-        return None;
+        return Err(None);
     }
-    let used = fr.last().map(|(p, h)| p + h.len)?;
+    let at = || fr.iter().map(|f| f.0).collect::<Vec<usize>>();
+    let used = fr.last().map(|(p, h)| p + h.len).ok_or(None::<Rejected>)?;
     let mut plain = Vec::with_capacity(used * 5 / 2);
     plain.extend_from_slice(&(fr.len() as u32).to_le_bytes());
     plain.extend_from_slice(&[0; 4]); // k, filled in below
@@ -451,50 +511,61 @@ pub fn analyse(d: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
         let hl = 4 + 2 * h.crc as usize;
         let sl = side_len(h.nch);
         plain.extend_from_slice(&d[p..p + hl + sl]);
-        let side = parse_side(&d[p + hl..p + hl + sl], h.nch)?;
+        let Some(side) = parse_side(&d[p + hl..p + hl + sl], h.nch) else {
+            return Err(Some(Rejected { at: at(), off: Vec::new(), mdb: Vec::new(), why: Failed::Side(info.len()) }));
+        };
         info.push((side, md.len()));
         md.extend_from_slice(&d[p + hl + sl..p + h.len]);
     }
+    let seen = |why: Failed| Rejected { at: at(), off: info.iter().map(|x| x.1).collect(), mdb: info.iter().map(|x| x.0.mdb).collect(), why };
     // first frame whose reservoir data is inside the run
-    let k = info.iter().position(|(s, off)| *off >= s.mdb)?;
+    let Some(k) = info.iter().position(|(s, off)| *off >= s.mdb) else {
+        return Err(Some(seen(Failed::NoStart)));
+    };
     plain[4..8].copy_from_slice(&(k as u32).to_le_bytes());
     let st = |f: usize| -> Option<usize> { info[f].1.checked_sub(info[f].0.mdb) };
-    let s0 = st(k)?;
+    let s0 = st(k).ok_or(None::<Rejected>)?;
     plain.extend_from_slice(&(s0 as u32).to_le_bytes());
     plain.extend_from_slice(&md[..s0]);
     let mut r = BitR { b: &md, p: s0 * 8 };
     for f in k..fr.len() {
-        if r.p != st(f)? * 8 {
-            return None;
-        }
-        let h = fr[f].1;
-        let s = &info[f].0;
-        for gr in 0..2 {
-            for ch in 0..h.nch {
-                dec_granule(&mut r, &s.g[gr][ch], gr, &s.scfsi[ch], h.sri, &mut plain)?;
+        let frame = |plain: &mut Vec<u8>, r: &mut BitR| -> Option<()> {
+            if r.p != st(f)? * 8 {
+                return None;
             }
+            let h = fr[f].1;
+            let s = &info[f].0;
+            for gr in 0..2 {
+                for ch in 0..h.nch {
+                    dec_granule(r, &s.g[gr][ch], gr, &s.scfsi[ch], h.sri, plain)?;
+                }
+            }
+            let next = if f + 1 < fr.len() { st(f + 1)? * 8 } else { md.len() * 8 };
+            if next < r.p {
+                return None;
+            }
+            let mut w = BitW::default();
+            plain.extend_from_slice(&((next - r.p) as u32).to_le_bytes());
+            while r.p < next {
+                w.put(r.bit()?, 1);
+            }
+            plain.extend_from_slice(&w.b);
+            Some(())
+        };
+        if frame(&mut plain, &mut r).is_none() {
+            return Err(Some(seen(Failed::Frame(f))));
         }
-        let next = if f + 1 < fr.len() { st(f + 1)? * 8 } else { md.len() * 8 };
-        if next < r.p {
-            return None;
-        }
-        let mut w = BitW::default();
-        plain.extend_from_slice(&((next - r.p) as u32).to_le_bytes());
-        while r.p < next {
-            w.put(r.bit()?, 1);
-        }
-        plain.extend_from_slice(&w.b);
     }
     let recon = vec![11u8];
-    let back = rebuild(&plain, &recon[1..])?;
-    if back != d[..used] {
-        return None;
+    if rebuild(&plain).is_none_or(|back| back != d[..used]) {
+        return Err(None);
     }
-    Some((used, plain, recon))
+    Ok((used, plain, recon))
 }
 
-/// Rebuild the original frames from plain + recon (recon without the kind byte: [frames var][k var]).
-pub fn rebuild(p: &[u8], _recon: &[u8]) -> Option<Vec<u8>> {
+/// Rebuild the original frames from plain (its first 8 bytes say how many frames and the first decodable one; the
+/// recon is only its kind byte).
+pub fn rebuild(p: &[u8]) -> Option<Vec<u8>> {
     let u32at = |q: usize| -> Option<usize> { Some(u32::from_le_bytes(p.get(q..q + 4)?.try_into().ok()?) as usize) };
     let nf = u32at(0)?;
     let k = u32at(4)?;

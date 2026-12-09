@@ -348,29 +348,102 @@ fn prose(s: &[u8]) -> bool {
     s.len() >= 12 && s.iter().any(|&b| b == b' ' || b == b'\n') && !s.contains(&0)
 }
 
-/// Finds a run of marshalled code objects at the start of `d`: (bytes used, plain = text, recon = [20, ver] + skeleton).
-pub fn analyse(d: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
-    if !plausible(d) {
+/// The scan's memory of the last sequence of top-level marshal code objects turned down for holding too few bytes or
+/// too little prose text: later starts in the same sequence are answered without re-walking the tail.
+#[derive(Default)]
+pub struct Rejected {
+    /// `(offset_in_data, text_len_before)` for each consecutive code object in the sequence.
+    objs: Vec<(usize, usize)>,
+    ver: u8,
+    end: usize,
+    total_text: usize,
+}
+
+impl Rejected {
+    fn fails_from(&self, data: &[u8], i: usize) -> bool {
+        let Ok(k) = self.objs.binary_search_by_key(&i, |x| x.0) else {
+            return false;
+        };
+        if k == 0 {
+            return false;
+        }
+        if self.end - i >= 256 && self.total_text - self.objs[k].1 >= 64 {
+            return false;
+        }
+        // Only valid if no earlier version in `[1, 2, 0]` parses `data[i..]` differently.
+        let earlier = match self.ver {
+            1 => &[][..],
+            2 => &[1u8][..],
+            _ => &[1u8, 2u8][..],
+        };
+        !earlier.iter().any(|&v| parse_one(&data[i..], v).is_some())
+    }
+}
+
+/// Finds a run of marshalled code objects at `data[i..]`, reusing `memo` across calls on the same `data`.
+pub fn analyse_at(data: &[u8], i: usize, memo: &mut Rejected) -> Option<(usize, Vec<u8>, Vec<u8>)> {
+    if memo.fails_from(data, i) {
         return None;
     }
-    let ver = [1u8, 2, 0].into_iter().find(|&v| parse_one(d, v).is_some())?;
+    match walk(&data[i..]) {
+        Ok(v) => Some(v),
+        Err(Some(mut r)) => {
+            r.objs.iter_mut().for_each(|x| x.0 += i);
+            r.end += i;
+            *memo = r;
+            None
+        }
+        Err(None) => None,
+    }
+}
+
+/// Finds a run of marshalled code objects at the start of `d`: (bytes used, plain = text, recon = [20, ver] + skeleton).
+#[cfg(test)]
+pub fn analyse(d: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
+    walk(d).ok()
+}
+
+fn walk(d: &[u8]) -> Result<(usize, Vec<u8>, Vec<u8>), Option<Rejected>> {
+    if !plausible(d) {
+        return Err(None);
+    }
+    let Some(ver) = [1u8, 2, 0].into_iter().find(|&v| parse_one(d, v).is_some()) else {
+        return Err(None);
+    };
+    let mut objs = Vec::new();
     let mut used = 0;
     while used < d.len() && plausible(&d[used..]) {
         match parse_one(&d[used..], ver) {
-            Some(n) => used += n,
+            Some(n) => {
+                objs.push((used, 0));
+                used += n;
+            }
             None => break,
         }
     }
     if used < 256 {
-        return None;
+        return Err((objs.len() > 1).then_some(Rejected { objs, ver, end: used, total_text: 0 }));
     }
     let mut text = Vec::new();
     let mut skel = vec![KIND, ver | MODE << 4];
     let mut w = Walk::new(ver, false);
     let mut i = 0;
+    let mut obj_idx = 0;
     while i < used {
         if w.done {
             w.restart();
+            obj_idx += 1;
+            if obj_idx < objs.len() {
+                objs[obj_idx].1 = text.len();
+            }
+        }
+        if w.st == St::Payload {
+            let n = w.left as usize;
+            skel.extend_from_slice(&d[i..i + n]);
+            i += n;
+            w.left = 1;
+            w.push(0);
+            continue;
         }
         let b = d[i];
         let at_type = w.st == St::Type;
@@ -400,9 +473,9 @@ pub fn analyse(d: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
         skel.push(b);
     }
     if text.len() < 64 {
-        return None;
+        return Err((objs.len() > 1).then_some(Rejected { objs, ver, end: used, total_text: text.len() }));
     }
-    Some((used, text, skel))
+    Ok((used, text, skel))
 }
 
 pub fn rebuild(text: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {

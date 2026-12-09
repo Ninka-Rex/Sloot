@@ -1,5 +1,5 @@
 //! MP3 mode: follow the plain layout byte by byte so the CM model knows which field the next byte belongs to
-//! (layout of precomp::mp3::analyse), and its contexts.
+//! (layout of precomp::mp3::analyse_at), and its contexts.
 
 use crate::precomp::mp3::{header, parse_side, regions, sf_widths, side_len, Gr, Hdr, Side, SFB_L};
 

@@ -210,7 +210,7 @@ impl<'a> StMatchFinder<'a> {
             let mut len0 = 0u32;
             let mut len1 = 0u32;
             let mut cut = self.cut_value;
-            let cm_check = if pos < cbs { 0 } else { pos - cbs };
+            let cm_check = pos.saturating_sub(cbs);
             if cm_check < cur_match {
                 loop {
                     let delta = pos - cur_match;
@@ -278,7 +278,7 @@ impl<'a> StMatchFinder<'a> {
             let mut len0 = 0u32;
             let mut len1 = 0u32;
             let mut cut = self.cut_value;
-            let cm_check = if pos < cbs { 0 } else { pos - cbs };
+            let cm_check = pos.saturating_sub(cbs);
             if cm_check < cur_match {
                 loop {
                     let delta = pos - cur_match;

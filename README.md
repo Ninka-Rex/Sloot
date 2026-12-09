@@ -60,9 +60,9 @@ sloot x backup.sloot restored                    # extract into a folder
 | `fastest` | when time matters most |
 | `fast` | quick packing with text, images and code modelled |
 | `normal` | the same, with JPEG and MP3 recompression |
-| `medium` | light context mixing |
-| `high` | context mixing (the default) |
-| `ultra` | the smallest archives, slowest |
+| `medium` | light context mixing (`cm-light`) |
+| `high` | medium context mixing, `cm-medium` (the default) |
+| `ultra` | full context mixing, `cm-full`: the smallest archives, slowest |
 
 `sloot help` lists the main commands, and `sloot help archive` lists every command and option.
 

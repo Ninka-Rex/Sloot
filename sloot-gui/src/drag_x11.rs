@@ -2,10 +2,12 @@
 //!
 //! The pointer is not grabbed (the window toolkit holds the implicit grab of the button press); the pointer
 //! position and button state are polled instead, the window under the pointer that announces `XdndAware` is the
-//! target, and the files are offered as `text/uri-list` through the `XdndSelection`.
+//! target, and the files are offered as `text/uri-list` through the `XdndSelection`. On KDE the drag carries Ark's
+//! two D-Bus types instead (see `ARK_SERVICE`): the file manager asks for the unpacking after the drop.
 
 use super::Outcome;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
@@ -16,6 +18,44 @@ use x11rb::protocol::xproto::{
 use x11rb::wrapper::ConnectionExt as _;
 
 const VERSION: u32 = 5;
+
+/// KDE file managers (KIO's `DropJob`) do not copy files out of a drag that carries these two types, which Ark puts
+/// in its drags: they call `extractSelectedFilesTo(folder)` over D-Bus on the named service and object, and the
+/// source unpacks there. Nothing exists on disk before the drop, and nothing is unpacked for a drag that is not
+/// dropped. (A drag that offers file paths is looked at by KDE while the pointer is still over it.)
+const ARK_SERVICE: &str = "application/x-kde-ark-dndextract-service";
+const ARK_PATH: &str = "application/x-kde-ark-dndextract-path";
+const DBUS_PATH: &str = "/DndExtract/0";
+
+/// What the D-Bus object does for the drag in progress.
+static EXTRACT: Mutex<Option<super::ExtractTo>> = Mutex::new(None);
+static BUS: OnceLock<Option<(zbus::blocking::Connection, String)>> = OnceLock::new();
+
+struct DndExtract;
+
+#[zbus::interface(name = "org.kde.ark.DndExtract")]
+impl DndExtract {
+    #[zbus(name = "extractSelectedFilesTo")]
+    fn extract_selected_files_to(&self, path: String) {
+        if let Some(job) = EXTRACT.lock().ok().and_then(|g| g.clone()) {
+            job(Path::new(&path));
+        }
+    }
+}
+
+/// The session bus connection that serves `DndExtract` (made once), and its unique name.
+fn bus() -> Option<&'static (zbus::blocking::Connection, String)> {
+    BUS.get_or_init(|| {
+        let c = zbus::blocking::connection::Builder::session().ok()?.serve_at(DBUS_PATH, DndExtract).ok()?.build().ok()?;
+        let name = c.unique_name()?.to_string();
+        Some((c, name))
+    })
+    .as_ref()
+}
+
+fn is_kde() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|p| p.eq_ignore_ascii_case("KDE")))
+}
 
 struct Atoms {
     aware: u32,
@@ -29,6 +69,8 @@ struct Atoms {
     selection: u32,
     copy: u32,
     uri_list: u32,
+    ark_service: u32,
+    ark_path: u32,
     pid: u32,
 }
 
@@ -46,6 +88,8 @@ fn atoms(c: &impl Connection) -> Result<Atoms, String> {
         selection: get("XdndSelection")?,
         copy: get("XdndActionCopy")?,
         uri_list: get("text/uri-list")?,
+        ark_service: get(ARK_SERVICE)?,
+        ark_path: get(ARK_PATH)?,
         pid: get("_NET_WM_PID")?,
     })
 }
@@ -103,7 +147,7 @@ fn send(c: &impl Connection, to: &Target, ty: u32, data: [u32; 5]) -> Result<(),
     c.flush().map_err(|e| e.to_string())
 }
 
-pub fn drag_files(files: &[PathBuf], prepare: super::Prepare) -> Result<Outcome, String> {
+pub fn drag_files(files: &[PathBuf], prepare: super::Prepare, extract_to: super::ExtractTo) -> Result<Outcome, String> {
     let (c, screen) = x11rb::connect(None).map_err(|e| format!("no X11 display for the drag ({e}); use Extract"))?;
     let root = c.setup().roots[screen].root;
     let a = atoms(&c)?;
@@ -111,6 +155,11 @@ pub fn drag_files(files: &[PathBuf], prepare: super::Prepare) -> Result<Outcome,
     let src = c.generate_id().map_err(|e| e.to_string())?;
     c.create_window(0, src, root, -10, -10, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new()).map_err(|e| e.to_string())?;
     c.set_selection_owner(src, a.selection, x11rb::CURRENT_TIME).map_err(|e| e.to_string())?;
+    // on KDE: the way Ark does it, when the session bus is there; otherwise (and elsewhere) file paths
+    let ark = if is_kde() { bus().map(|b| b.1.clone()) } else { None };
+    if ark.is_some() {
+        *EXTRACT.lock().unwrap() = Some(extract_to);
+    }
     let list: String = files.iter().map(|f| super::file_uri(f) + "\r\n").collect();
     c.flush().map_err(|e| e.to_string())?;
 
@@ -133,10 +182,15 @@ pub fn drag_files(files: &[PathBuf], prepare: super::Prepare) -> Result<Outcome,
                 }
                 Event::ClientMessage(m) if m.type_ == a.finished => finished = dropped_at.is_some(),
                 Event::SelectionRequest(r) if r.selection == a.selection => {
-                    let ok = r.target == a.uri_list || r.target == u32::from(AtomEnum::STRING);
+                    let ok = if ark.is_some() { r.target == a.ark_service || r.target == a.ark_path } else { r.target == a.uri_list || r.target == u32::from(AtomEnum::STRING) };
                     let prop = if r.property == x11rb::NONE { r.target } else { r.property };
                     if ok {
-                        let _ = c.change_property8(PropMode::REPLACE, r.requestor, prop, r.target, list.as_bytes());
+                        let data: &[u8] = match &ark {
+                            Some(name) if r.target == a.ark_service => name.as_bytes(),
+                            Some(_) => DBUS_PATH.as_bytes(),
+                            None => list.as_bytes(),
+                        };
+                        let _ = c.change_property8(PropMode::REPLACE, r.requestor, prop, r.target, data);
                     }
                     let n = SelectionNotifyEvent { response_type: SELECTION_NOTIFY_EVENT, sequence: 0, time: r.time, requestor: r.requestor, selection: r.selection, target: r.target, property: if ok { prop } else { x11rb::NONE } };
                     let _ = c.send_event(false, r.requestor, EventMask::NO_EVENT, n);
@@ -166,7 +220,8 @@ pub fn drag_files(files: &[PathBuf], prepare: super::Prepare) -> Result<Outcome,
             waiting_status = None;
             last_pos = (i16::MIN, i16::MIN);
             if let Some(t) = target {
-                send(&c, &t, a.enter, [src, t.version << 24, a.uri_list, 0, 0])?;
+                let types = if ark.is_some() { [a.ark_service, a.ark_path, 0] } else { [a.uri_list, 0, 0] };
+                send(&c, &t, a.enter, [src, t.version << 24, types[0], types[1], types[2]])?;
             }
         }
         if let Some(t) = target
@@ -181,8 +236,11 @@ pub fn drag_files(files: &[PathBuf], prepare: super::Prepare) -> Result<Outcome,
             // button up: drop if the target took the offer (a target that has not answered yet gets a moment)
             match target {
                 Some(t) if accepted => {
-                    // the files are made now, before the target is told to take them
-                    if let Err(e) = prepare(&mut |_| true) {
+                    // the files are made now, before the target is told to take them (on KDE the target asks for them
+                    // itself, into the folder it dropped on)
+                    if ark.is_none()
+                        && let Err(e) = prepare(&mut |_| true)
+                    {
                         send(&c, &t, a.leave, [src, 0, 0, 0, 0])?;
                         break Err(e);
                     }

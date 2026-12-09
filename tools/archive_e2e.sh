@@ -121,7 +121,19 @@ echo keep > "$W/afile"
 "$EXE" x "$W/add.sloot" "$W/afile" 2>"$W/log" && bad "unpacked into a file" || { grep -q "give a folder" "$W/log" && [ "$(cat "$W/afile")" = keep ] && ok "a file as the destination is refused" || bad "file as destination: $(tail -1 "$W/log")"; }
 mkdir -p "$W/self/src" && echo older > "$W/self/src/c.sloot"
 "$EXE" a "$W/self/new.sloot" "$W/self/src" 2>/dev/null && mv "$W/self/new.sloot" "$W/self/src/c.sloot"
-"$EXE" x "$W/self/src/c.sloot" "$W/self" 2>"$W/log" && bad "archive unpacked over itself" || { "$EXE" t "$W/self/src/c.sloot" >/dev/null 2>&1 && grep -q "not written over" "$W/log" && ok "an archive is not written over by its own contents" || bad "archive written over: $(tail -1 "$W/log")"; }
+"$EXE" x --overwrite=always "$W/self/src/c.sloot" "$W/self" 2>"$W/log" && bad "archive unpacked over itself" || { "$EXE" t "$W/self/src/c.sloot" >/dev/null 2>&1 && grep -q "not written over" "$W/log" && ok "an archive is not written over by its own contents" || bad "archive written over: $(tail -1 "$W/log")"; }
+
+echo "files already there"
+"$EXE" x "$W/add.sloot" "$W/twice" 2>/dev/null && ok "first unpack" || bad "first unpack"
+"$EXE" x "$W/add.sloot" "$W/twice" </dev/null 2>"$W/log" && bad "files written over without being told" || { grep -q "overwrite=" "$W/log" && ok "without a terminal to ask, unpacking over files stops" || bad "over files: $(tail -1 "$W/log")"; }
+"$EXE" x --overwrite=skip "$W/add.sloot" "$W/twice" 2>"$W/log" && grep -q "left as they are" "$W/log" && ok "--overwrite=skip" || bad "--overwrite=skip: $(tail -1 "$W/log")"
+"$EXE" x --overwrite=always "$W/add.sloot" "$W/twice" 2>/dev/null && same "$IN" "$W/twice/$name" && ok "--overwrite=always" || bad "--overwrite=always"
+
+echo "split archive"
+"$EXE" a -p fastest --volume=64K "$W/v.sloot" "$IN" 2>/dev/null && [ -f "$W/v.part1.sloot" ] && [ ! -f "$W/v.sloot" ] && ok "split into parts" || bad "split into parts"
+"$EXE" t "$W/v.sloot" 2>/dev/null && ok "test by the archive's name" || bad "test split"
+"$EXE" x "$W/v.part2.sloot" "$W/vx" 2>/dev/null && same "$IN" "$W/vx/$name" && ok "extract from any part" || bad "extract split"
+"$EXE" rm "$W/v.sloot" "$name/tiny.txt" 2>/dev/null && bad "a split archive was changed" || ok "a split archive is not changed"
 
 [ $fail = 0 ] && echo "ALL OK" || echo "SOME FAILED"
 exit $fail

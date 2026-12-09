@@ -10,7 +10,9 @@ use zeroize::Zeroizing;
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "  sloot a [opts] <out.sloot> <path>...   archive files and folders (folder structure kept, duplicates stored
-                                  once); an existing archive is added to (same path = replaced)
+                                  once); an existing archive is added to (same path = replaced). The archive
+                                  name may hold {date}, {time} and {datetime}: the local time now (2026-12-07,
+                                  14-05-09)
   sloot x [opts] <in.sloot> [folder]   unpack (default: current folder)
   sloot l [opts] <in.sloot>       list
   sloot t [opts] <in.sloot>       test: decode everything and check every file's checksum, write nothing
@@ -36,14 +38,47 @@ Options:
   --rr=<percent>                  add a recovery record (e.g. 3 or 0.5); --rr=0 removes it
   --sfx                           with a: make a self-extracting .exe (run it to unpack next to it)
   --purge                         with rm: delete for good (rewrites the archive now; recodes shared blocks)
-  --exclude=<path>                with a: leave out this file or folder of the inputs (a disk path; repeatable)
-  --only=<path>                   with x: only this file or folder (as `sloot l` prints it; repeatable)
+  --exclude=<path or mask>        with a: leave out this file or folder (a disk path), or every name that matches a
+                                  mask (*.tmp; with a / it is matched against the whole path: photos/*/raw); repeatable
+  --exclude-name=<mask>           with a: leave out every name that matches, with or without wildcards (Thumbs.db,
+                                  *.tmp); never a disk path; repeatable
+  --include=<mask>                with a: only files whose name matches (*.pdf); repeatable
+  --newer=<when>, --older=<when>  with a: only files modified at or after / before a local date (2026-12-01,
+                                  2026-12-01T14:30) or an age (90m, 12h, 7d, 2w)
+  --update=add|newer|fresh|sync   with a on an archive: add everything (default); add new files and replace changed
+                                  ones; only replace changed ones; or as newer and also remove from the archive what
+                                  is no longer in the folders given
+  --versions[=N]                  with a: keep a replaced file as an earlier version (name;1, name;2, ...), at most N
+                                  of each (no limit without N); with x: unpack the earlier versions too
+  --links=store|follow|skip       with a: store symbolic links, junctions and hard links as links (default), archive
+                                  what they lead to, or leave them out
+  --links=inside|all|none         with x: make the links that lead inside the folder unpacked into (default), all of
+                                  them, or none
+  --streams                       with a: store NTFS file streams (Windows; the mark on downloaded files is one)
+  --atime                         with a: store last access times
+  --move                          with a: delete the files once they are in the archive and it tests OK (a file that
+                                  changed meanwhile is kept)
+  --volume=<size>                 with a: split the new archive into parts of this size (100M, 4.7G):
+                                  name.part1.sloot, name.part2.sloot, ... (x, l and t take any part)
+  --each                          with a: one archive per input. <out.sloot> is then the folder they go to (named
+                                  <input name>.sloot: report.pdf.sloot) or a name with {name} or {stem} in it
+                                  ({stem}: without the extension)
+  --archive-time=newest           with a: give the archive file the time of its newest file
+  --unreadable=ask|retry|skip|fail   with a: what to do with a file that cannot be read (locked by another
+                                  program, no permission). ask (default) asks at the terminal, and stops where there
+                                  is no one to ask; retry tries again a few times, then asks; skip leaves it out
+                                  and goes on (listed, with the reason); fail stops at the first one
+  --overwrite=ask|always|skip|older|rename   with x: what to do with files already there (default ask; without
+                                  a terminal to ask, unpacking stops if any are there)
+  --no-mark                       with x: do not mark the unpacked files as downloaded when the archive is (Windows)
+  --only=<path or mask>           with x: only this file or folder (as `sloot l` prints it), or what matches a mask
+                                  (*.pdf, docs/*.txt); repeatable
   --from=<folder>                 with x: write paths relative to this archive folder (--only entries inside it)
   --args-temp=<file>              take the arguments in <file> in its place, then delete the file (for programs
                                   that start sloot with more files than a command line holds)
 ";
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Flags {
     encrypt: Option<crypt::Cipher>,
     show_names: bool,
@@ -60,7 +95,40 @@ struct Flags {
     only: Vec<String>,
     exclude: Vec<PathBuf>,
     from: String,
+    /// --exclude with a wildcard
+    masks: Vec<String>,
+    include: Vec<String>,
+    newer: Option<String>,
+    older: Option<String>,
+    update: Update,
+    versions: Option<u32>,
+    links: Option<String>,
+    streams: bool,
+    atime: bool,
+    move_files: bool,
+    volume: Option<u64>,
+    each: bool,
+    newest_time: bool,
+    overwrite: Option<super::read::Overwrite>,
+    unreadable: Option<super::unreadable::Policy>,
+    no_mark: bool,
+    /// the options given, for checking that they go with the command
+    given: Vec<String>,
 }
+
+impl Flags {
+    /// What `a` takes of the files it finds.
+    fn filter(&self) -> Result<super::select::Filter, String> {
+        let now = std::time::SystemTime::now();
+        let when = |s: &Option<String>| s.as_deref().map(|s| super::select::parse_when(s, now)).transpose();
+        let masks = |v: &[String]| v.iter().map(|m| super::select::Mask::new(m)).collect::<Result<Vec<_>, _>>();
+        Ok(super::select::Filter { include: masks(&self.include)?, exclude: masks(&self.masks)?, newer: when(&self.newer)?, older: when(&self.older)? })
+    }
+}
+
+/// Options that go with one command only.
+const ONLY_A: &[&str] = &["--unreadable", "--include", "--newer", "--older", "--update", "--streams", "--atime", "--move", "--volume", "--each", "--archive-time", "--sfx", "--exclude", "--exclude-name"];
+const ONLY_X: &[&str] = &["--overwrite", "--no-mark", "--only", "--from"];
 
 /// Self-extracting archive: `<sloot program> <archive file> <offset of the archive file:u64le> "SLOOTSFX"`.
 const SFX_TAG: &[u8; 8] = b"SLOOTSFX";
@@ -92,10 +160,10 @@ pub fn sfx_main() -> Option<Result<(), String>> {
         return None;
     }
     let dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
-    eprintln!("sloot self-extracting archive: unpacking to {}", dir.display());
+    say!("sloot self-extracting archive: unpacking to {}", dir.display());
     let r = extract(&exe, &dir, &Flags::default(), false);
     if let Err(e) = &r {
-        eprintln!("sloot: {e}");
+        say!("sloot: {e}");
     }
     eprint!("press Enter to close ");
     let mut s = String::new();
@@ -122,6 +190,7 @@ fn parse_flags(args: &[String]) -> Result<(Flags, Vec<String>), String> {
             Some((k, v)) => (k, Some(v)),
             None => (a.as_str(), None),
         };
+        f.given.push(k.to_string());
         match k {
             "--" => only_paths = true,
             "-p" if v.is_none() => want_profile = true,
@@ -132,12 +201,55 @@ fn parse_flags(args: &[String]) -> Result<(Flags, Vec<String>), String> {
             "--password" => f.password = Some(Zeroizing::new(v.ok_or("--password=<pw>")?.to_string())),
             "--new-password" => f.new_password = Some(Zeroizing::new(v.ok_or("--new-password=<pw>")?.to_string())),
             "--comment" => f.comment = Some(v.unwrap_or("").to_string()),
-            "--comment-file" => f.comment = Some(std::fs::read_to_string(v.ok_or("--comment-file=<file>")?).map_err(|e| format!("comment file: {e}"))?),
+            "--comment-file" => {
+                let p = v.ok_or("--comment-file=<file>")?;
+                let b = std::fs::read(p).map_err(|e| format!("--comment-file={p}: {e}"))?;
+                f.comment = Some(String::from_utf8(b).map_err(|_| format!("--comment-file={p}: not text (UTF-8)"))?);
+            }
             "--acl" => f.acl = true,
             "--sfx" => f.sfx = true,
             "--purge" => f.purge = true,
             "-v" | "--details" => f.details = true,
-            "--exclude" => f.exclude.push(PathBuf::from(v.ok_or("--exclude=<file or folder on disk>")?)),
+            "--exclude" => {
+                let v = v.ok_or("--exclude=<file or folder on disk, or a name mask>")?;
+                // (Unix allows * and ? in names: a path that is there is a path)
+                if super::select::has_wild(v) && std::fs::symlink_metadata(v).is_err() {
+                    super::select::Mask::new(v)?;
+                    f.masks.push(v.to_string());
+                } else {
+                    f.exclude.push(PathBuf::from(v));
+                }
+            }
+            "--exclude-name" => {
+                let v = v.ok_or("--exclude-name=<name mask>")?;
+                super::select::Mask::new(v)?;
+                f.masks.push(v.to_string());
+            }
+            "--include" => {
+                let v = v.ok_or("--include=<name mask>")?;
+                super::select::Mask::new(v)?;
+                f.include.push(v.to_string());
+            }
+            "--newer" | "--older" => {
+                let v = v.ok_or(format!("{k}=<date or age>"))?;
+                super::select::parse_when(v, std::time::SystemTime::now())?;
+                *(if k == "--newer" { &mut f.newer } else { &mut f.older }) = Some(v.to_string());
+            }
+            "--update" => f.update = Update::parse(v.unwrap_or("")).ok_or("--update takes add, newer, fresh or sync")?,
+            "--versions" => f.versions = Some(v.map(|n| n.parse::<u32>().map_err(|_| "--versions=<how many to keep>")).transpose()?.unwrap_or(0)),
+            "--links" => f.links = Some(v.ok_or("--links=<what to do with links>")?.to_string()),
+            "--streams" => f.streams = true,
+            "--atime" => f.atime = true,
+            "--move" => f.move_files = true,
+            "--volume" => f.volume = Some(super::volume::parse_size(v.ok_or("--volume=<part size>")?)?),
+            "--each" => f.each = true,
+            "--archive-time" => match v {
+                Some("newest") => f.newest_time = true,
+                _ => return Err("--archive-time takes newest".into()),
+            },
+            "--overwrite" => f.overwrite = Some(super::read::Overwrite::parse(v.unwrap_or("")).ok_or("--overwrite takes ask, always, skip, older or rename")?),
+            "--unreadable" => f.unreadable = Some(super::unreadable::Policy::parse(v.unwrap_or("")).ok_or("--unreadable takes ask, retry, skip or fail")?),
+            "--no-mark" => f.no_mark = true,
             "--only" => f.only.push(v.ok_or("--only=<path in the archive>")?.to_string()),
             "--from" => f.from = v.ok_or("--from=<folder in the archive>")?.to_string(),
             "--rr" => {
@@ -186,7 +298,8 @@ fn password(f: &Flags, confirm: bool) -> Result<Password, String> {
         return Err("the passwords differ".into());
     }
     if p.is_empty() {
-        return Err("empty password".into());
+        // (also what a run without a terminal reads: say how else to give it)
+        return Err("no password given: type one, or give it with --password=<pw> or SLOOT_PASSWORD".into());
     }
     Ok(bytes_of(p))
 }
@@ -198,6 +311,8 @@ struct Loaded {
     end: usize,                      // where it ends (before the recovery record)
     rr: Option<recovery::Info>,      // the recovery record found
     repaired: bool,
+    /// the files read: the archive's, or the parts of a split archive
+    parts: Vec<PathBuf>,
 }
 
 impl Loaded {
@@ -222,6 +337,9 @@ impl Loaded {
         if self.repaired {
             return Err("the archive is damaged: run `sloot repair` first".into());
         }
+        if self.parts.len() > 1 {
+            return Err("a split archive cannot be changed; unpack it and archive again".into());
+        }
         Ok(())
     }
 
@@ -237,7 +355,13 @@ impl Loaded {
 }
 
 fn load(path: &Path) -> Result<Loaded, String> {
-    let mut file = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if path.is_dir() {
+        return Err(format!("{}: this is a folder, not an archive", path.display()));
+    }
+    let (mut file, parts) = match super::volume::parts_of(path)? {
+        Some(parts) => (super::volume::join(&parts)?, parts),
+        None => (std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?, vec![path.to_path_buf()]),
+    };
     if let Some(off) = sfx_body(&file) {
         file = file[off..file.len() - 16].to_vec();
         SFX_LOADED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -248,13 +372,13 @@ fn load(path: &Path) -> Result<Loaded, String> {
         Some(i) => {
             let r = recovery::repair(&mut file, i)?;
             if r.shift != 0 {
-                eprintln!("sloot: {} before the recovery record; the archive was put back in place from it", shifted(r.shift));
+                say!("sloot: {} before the recovery record; the archive was put back in place from it", shifted(r.shift));
             }
             if r.bad_data > 0 {
-                eprintln!("sloot: {} damaged shards rebuilt from the recovery record (in memory; `sloot repair` fixes the file)", r.bad_data);
+                say!("sloot: {} damaged shards rebuilt from the recovery record (in memory; `sloot repair` fixes the file)", r.bad_data);
                 repaired = true;
             } else if r.bad_parity > 0 || r.bad_frame || r.shift != 0 {
-                eprintln!("sloot: the recovery record itself is damaged (`sloot repair` rewrites it)");
+                say!("sloot: the recovery record itself is damaged (`sloot repair` rewrites it)");
                 repaired = true;
             }
             i.plen
@@ -268,7 +392,7 @@ fn load(path: &Path) -> Result<Loaded, String> {
         let _ = crate::knobs::set(profile, knobs);
     }
     let body = end - rest.len();
-    Ok(Loaded { file, body, end, rr, repaired })
+    Ok(Loaded { file, body, end, rr, repaired, parts })
 }
 
 /// The key for an existing archive (None if it is not encrypted).
@@ -320,18 +444,210 @@ fn is_own(disk: &Path, dir: &Path, name: &str) -> bool {
         return false;
     }
     let n = disk.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let (n, name) = if cfg!(windows) { (n.to_lowercase(), name.to_lowercase()) } else { (n, name.to_string()) };
+    let (n, name) = if cfg!(windows) { (super::fsx::fold_case(&n), super::fsx::fold_case(name)) } else { (n, name.to_string()) };
     n == name || (n.starts_with(&name) && n.ends_with(".sloot-tmp"))
+}
+
+/// Which files `a` takes into an archive it adds to.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Update {
+    /// everything found; a file of the same path is replaced
+    #[default]
+    Add,
+    /// files not in the archive, and those changed since (a later modification time)
+    Newer,
+    /// only files already in the archive that changed since: nothing new is added
+    Fresh,
+    /// as `Newer`, and what is no longer there is removed from the archive (below the folders given)
+    Sync,
+}
+
+impl Update {
+    fn parse(s: &str) -> Option<Update> {
+        Some(match s {
+            "add" => Update::Add,
+            "newer" => Update::Newer,
+            "fresh" | "freshen" => Update::Fresh,
+            "sync" => Update::Sync,
+            _ => return None,
+        })
+    }
+}
+
+/// The items to add under `mode`, given the archive's current entries (`old`); with `Sync`, also the archive
+/// paths to remove. A file is changed when its modification time is later than the stored one (to the millisecond:
+/// archives before format 94 kept no finer time). Its streams go with it.
+fn by_update(mode: Update, list: Vec<super::Item>, sizes: Vec<u64>, old: &super::Index) -> (Vec<super::Item>, Vec<u64>, Vec<String>) {
+    use super::ItemKind;
+    let stored: std::collections::HashMap<String, &super::Entry> = old.entries.iter().filter(|e| e.version == 0 && e.stream.is_none()).map(|e| (e.key(), e)).collect();
+    let mut gone = Vec::new();
+    if mode == Update::Sync {
+        // the archive's entries below what was given that the walk did not find
+        let found: std::collections::HashSet<String> = list.iter().map(super::Item::key).collect();
+        let tops: Vec<String> = list.iter().filter(|it| !it.rel.contains('/')).map(|it| super::name_key(&it.rel)).collect();
+        let below = |p: &str| {
+            let k = super::name_key(p);
+            tops.iter().any(|t| k == *t || k.strip_prefix(t.as_str()).is_some_and(|r| r.starts_with('/')))
+        };
+        let mut paths: Vec<&str> = old.entries.iter().filter(|e| e.version == 0 && e.stream.is_none() && below(&e.path) && !found.contains(&e.key())).map(|e| e.path.as_str()).collect();
+        // (a folder that goes takes what is in it: those need not be named again)
+        paths.sort_unstable();
+        for p in paths {
+            if !gone.iter().any(|g: &String| p.strip_prefix(g.as_str()).is_some_and(|r| r.starts_with('/'))) {
+                gone.push(p.to_string());
+            }
+        }
+    }
+    let mut keep = Vec::with_capacity(list.len());
+    let mut take_file = false;
+    for it in &list {
+        let k = match &it.kind {
+            ItemKind::Dir => match stored.get(&it.key()) {
+                // a folder that is new: added with what is in it (an empty one too); one already there: only if
+                // something in it is added
+                None => mode != Update::Fresh,
+                Some(_) => false,
+            },
+            ItemKind::Stream(_) => take_file,
+            ItemKind::File | ItemKind::Link(_) => {
+                take_file = match stored.get(&it.key()) {
+                    None => mode != Update::Fresh,
+                    Some(e) => e.dir || super::fsx::time_parts(it.mtime).0 > e.mtime_ms,
+                };
+                take_file
+            }
+        };
+        keep.push(k);
+    }
+    // folders kept for what is in them
+    let mut full: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (it, &k) in list.iter().zip(&keep) {
+        if k {
+            let mut r = it.rel.as_str();
+            while let Some(i) = r.rfind('/') {
+                r = &r[..i];
+                full.insert(r);
+            }
+        }
+    }
+    let keep: Vec<bool> = list.iter().zip(&keep).map(|(it, &k)| k || it.is_dir() && full.contains(it.rel.as_str())).collect();
+    let (mut l, mut s) = (Vec::new(), Vec::new());
+    for ((it, sz), k) in list.into_iter().zip(sizes).zip(keep) {
+        if k {
+            l.push(it);
+            s.push(sz);
+        }
+    }
+    (l, s, gone)
+}
+
+/// The settings `a` codes `out` with (profile, stored knobs): the archive's own when adding to one (a -p that
+/// differs, or stored knobs in SLOOT_KNOBS, are refused), else the profile asked for (high without -p) and the knobs
+/// of SLOOT_KNOBS. (The runtime knobs of SLOOT_KNOBS apply either way.)
+fn settings_for(out: &Path, f: &Flags) -> Result<(usize, String), String> {
+    if out.is_file() {
+        if let Some(s) = stored_settings(out, f.profile.as_deref())? {
+            return Ok(s);
+        }
+    }
+    Ok((crate::knobs::index(f.profile.as_deref().unwrap_or(crate::knobs::DEFAULT_PROFILE))?, crate::knobs::stored_form(&crate::knobs::env())?))
+}
+
+/// `a`: one archive, or with `--each` one per input. `out` may hold `{date}`, `{time}` and `{datetime}`; with
+/// `--each` also `{name}` (the input's name: `report.pdf.sloot`) and `{stem}` (without its extension), or else it
+/// is the folder the archives go to (named `<input name>.sloot`).
+fn add(out: &str, inputs: &[String], f: &Flags) -> Result<(), String> {
+    super::unreadable::begin();
+    let now = crate::localtime::local_now();
+    let out = crate::localtime::expand_name(out, now);
+    if !f.each {
+        if out.contains("{name}") || out.contains("{stem}") {
+            return Err("{name} and {stem} in the archive name go with --each".into());
+        }
+        let (p, k) = settings_for(Path::new(&out), f)?;
+        crate::knobs::set(p, &k)?;
+        let _lock = lock_for_change(Path::new(&out));
+        return create(Path::new(&out), inputs, f);
+    }
+    if f.sfx {
+        return Err("--each and --sfx do not go together".into());
+    }
+    // the archives' names first: a clash, or archives to add to made with other settings than the rest (a process
+    // codes with one), stop before anything is written
+    let mut jobs: Vec<(PathBuf, &String, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut settings: Option<((usize, String), PathBuf)> = None;
+    for input in inputs {
+        let full = std::fs::canonicalize(input).map_err(|e| format!("{input}: {e}"))?;
+        let name = full.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| format!("{input}: cannot name an archive after this"))?;
+        let stem = match name.rfind('.') {
+            Some(d) if d > 0 => name[..d].to_string(),
+            _ => name.clone(),
+        };
+        let path = if out.contains("{name}") || out.contains("{stem}") {
+            PathBuf::from(out.replace("{name}", &name).replace("{stem}", &stem))
+        } else {
+            Path::new(&out).join(format!("{name}.sloot"))
+        };
+        if !seen.insert(super::name_key(&path.to_string_lossy())) {
+            return Err(format!("two inputs would make the same archive, {}: put {{name}} in the archive name", path.display()));
+        }
+        let s = settings_for(&path, f)?;
+        match &settings {
+            Some((first, at)) if *first != s => {
+                return Err(format!("{} and {} were made with different settings; add to them one at a time", at.display(), path.display()));
+            }
+            Some(_) => {}
+            None => settings = Some((s, path.clone())),
+        }
+        say!("sloot: {} -> {}", super::shown(&full), path.display());
+        jobs.push((path, input, name));
+    }
+    if let Some(((p, k), _)) = &settings {
+        crate::knobs::set(*p, k)?;
+    }
+    // one password for all the new ones (asked once)
+    let mut f = f.clone();
+    if f.encrypt.is_some() && f.password.is_none() && std::env::var("SLOOT_PASSWORD").map_or(true, |p| p.is_empty()) {
+        let mut p = password(&f, true)?;
+        f.password = Some(Zeroizing::new(String::from_utf8(std::mem::take(&mut *p)).map_err(|_| "the password is not valid text")?));
+    }
+    let mut failed = Vec::new();
+    for (path, input, name) in jobs {
+        let r = path.parent().filter(|d| !d.as_os_str().is_empty()).map_or(Ok(()), |d| std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))).and_then(|_| {
+            let _lock = lock_for_change(&path);
+            create(&path, std::slice::from_ref(input), &f)
+        });
+        if let Err(e) = r {
+            say!("sloot: {e}");
+            failed.push(name);
+        }
+    }
+    match failed.len() {
+        0 => Ok(()),
+        n => Err(format!("{n} of {} archives were not made: {}", inputs.len(), failed.join(", "))),
+    }
 }
 
 fn create(out: &Path, inputs: &[String], f: &Flags) -> Result<(), String> {
     let t0 = std::time::Instant::now();
-    let old = if out.exists() { Some(load(out)?) } else { None };
+    if f.volume.is_some() {
+        if f.sfx {
+            return Err("--volume and --sfx do not go together".into());
+        }
+        if out.exists() || super::volume::parts_of(out).is_ok_and(|p| p.is_some()) {
+            return Err(format!("{} exists: a split archive is made new, not added to", out.display()));
+        }
+    }
+    let old = if out.exists() || super::volume::parts_of(out)?.is_some() { Some(load(out)?) } else { None };
     if let Some(l) = &old {
         l.writable()?;
         if f.sfx {
             return Err("--sfx makes a new archive: the output file exists".into());
         }
+    }
+    if old.is_none() && f.update != Update::Add {
+        return Err(format!("{} does not exist; --update works on an archive that does", out.display()));
     }
     // Asking for encryption and not getting it must not pass quietly: before, `-e` on an unencrypted archive only
     // warned and `--password` without `-e` was ignored, and the files went in readable by anyone.
@@ -347,7 +663,7 @@ fn create(out: &Path, inputs: &[String], f: &Flags) -> Result<(), String> {
                 ));
             }
             if f.encrypt.is_some() {
-                eprintln!("sloot: -e applies to new archives only; this one stays encrypted as it is");
+                say!("sloot: -e applies to new archives only; this one stays encrypted as it is");
             }
             key_for(l, f)?
         }
@@ -360,31 +676,83 @@ fn create(out: &Path, inputs: &[String], f: &Flags) -> Result<(), String> {
             None => None,
         },
     };
-    let opt = Options { comment: f.comment.clone(), acl: f.acl, key: key.as_ref() };
     // the old index first: a wrong password or a damaged archive stops here, before any work
-    let old_ix = match &old {
+    let mut old_ix = match &old {
         Some(l) => Some((l.index(key.as_ref())?, super::index_pos(l.arc())?)),
         None => None,
     };
-    let mut list = super::listing_without(&inputs.iter().map(PathBuf::from).collect::<Vec<_>>(), &f.exclude)?;
+    let links = match f.links.as_deref() {
+        None | Some("store") => super::Links::Store,
+        Some("follow") => super::Links::Follow,
+        Some("skip") => super::Links::Skip,
+        Some(x) => return Err(format!("--links={x}: with a it takes store, follow or skip")),
+    };
+    let specials = old_ix.as_ref().is_none_or(|(ix, _)| ix.takes_specials());
+    let opt = Options { comment: f.comment.clone(), acl: f.acl, key: key.as_ref(), atime: f.atime, hard_links: links == super::Links::Store, versions: f.versions, specials, unreadable: f.unreadable.unwrap_or_default() };
+    // the status line starts before the folder walk (a big folder took seconds with nothing shown)
+    let mut rep = progress::start(if old.is_some() { "adding to" } else { "archiving" }, name_of(out));
+    progress::phase("listing files");
+    let find = super::Find { skip: f.exclude.clone(), filter: f.filter()?, links, streams: f.streams };
+    let listed = super::listing_sized(&inputs.iter().map(PathBuf::from).collect::<Vec<_>>(), &find);
+    let (mut list, mut sizes) = match listed {
+        Ok(v) => v,
+        Err(e) => {
+            rep.stop();
+            return Err(e);
+        }
+    };
     let out_dir = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    if let Ok(dir) = std::fs::canonicalize(out_dir) {
+    {
+        let dir = std::fs::canonicalize(out_dir).ok();
         let name = name_of(out);
-        list.retain(|e| {
-            let own = !e.2 && is_own(&e.1, &dir, &name);
-            if own {
-                eprintln!("sloot: leaving out {}: it is the archive being written", e.0);
-            }
-            !own
-        });
+        let keep: Vec<bool> = list
+            .iter()
+            .map(|it| {
+                let own = !it.is_dir() && dir.as_ref().is_some_and(|d| is_own(&it.disk, d, &name) || f.volume.is_some() && is_part_of(&it.disk, d, out));
+                if own && !matches!(it.kind, super::ItemKind::Stream(_)) {
+                    say!("sloot: leaving out {}: it is the archive being written", it.rel);
+                }
+                let special = matches!(it.kind, super::ItemKind::Link(_) | super::ItemKind::Stream(_));
+                !own && (specials || !special)
+            })
+            .collect();
+        if !specials && list.iter().zip(&keep).any(|(it, k)| !k && matches!(it.kind, super::ItemKind::Link(_) | super::ItemKind::Stream(_))) {
+            say!("sloot: links and file streams were left out: {} was made by a sloot before build {} (make a new archive to keep them)", name_of(out), super::SPECIALS_FROM);
+        }
+        if !specials && f.versions.is_some() {
+            say!("sloot: --versions: {} was made by a sloot before build {}, so replaced files are not kept", name_of(out), super::SPECIALS_FROM);
+        }
+        let mut k = keep.iter();
+        list.retain(|_| *k.next().unwrap());
+        let mut k = keep.iter();
+        sizes.retain(|_| *k.next().unwrap());
+    }
+    let mut gone = Vec::new();
+    if f.update != Update::Add {
+        let (ix, _) = old_ix.as_ref().unwrap();
+        (list, sizes, gone) = by_update(f.update, list, sizes, ix);
+        if !gone.is_empty() {
+            let (ix, _) = old_ix.as_mut().unwrap();
+            let n = super::remove(ix, &gone)?;
+            say!("sloot: {n} entries are no longer on disk and are removed from the archive");
+        }
     }
     if list.is_empty() {
-        return Err("nothing to add".into());
+        rep.stop();
+        if f.update == Update::Add {
+            return Err("nothing to add".into());
+        }
+        if gone.is_empty() {
+            say!("nothing to update: {} is up to date", name_of(out));
+            return Ok(());
+        }
+        let (l, (ix, _)) = (old.as_ref().unwrap(), old_ix.as_mut().unwrap());
+        change_index(out, l, ix, key.as_ref(), f)?;
+        return after_archiving(out, &[], key.as_ref(), f);
     }
     let cap0 = batch_cap(U0, true, 0);
-    let first = 0..batch_end(&list, 0, cap0);
-    progress::expect(list.iter().filter(|e| !e.2).filter_map(|e| std::fs::metadata(&e.1).ok()).map(|m| m.len()).sum());
-    let mut rep = progress::start(if old.is_some() { "adding to" } else { "archiving" }, name_of(out));
+    let first = 0..batch_end(&sizes, 0, cap0);
+    progress::expect(sizes.iter().sum());
     let rr = old.as_ref().map_or(f.rr_x10.unwrap_or(0), |l| l.rr_pct(f.rr_x10));
     let r = if first.end >= list.len() {
         let fetch = |p: u64, l: u64| -> Result<Vec<u8>, String> {
@@ -404,7 +772,7 @@ fn create(out: &Path, inputs: &[String], f: &Flags) -> Result<(), String> {
         let (file, part) = temp_for(out)?;
         drop(file);
         let from = old.as_ref().zip(old_ix);
-        let r = batched(&part, &list, first, from, &opt, rr).and_then(|st| {
+        let r = batched(&part, &list, &sizes, first, from, &opt, rr).and_then(|st| {
             let n = std::fs::metadata(&part).map_err(|e| format!("{}: {e}", part.display()))?.len() as usize;
             swap_in(&part, out)?;
             Ok((st, n))
@@ -427,9 +795,19 @@ fn create(out: &Path, inputs: &[String], f: &Flags) -> Result<(), String> {
         sfx.extend_from_slice(&off.to_le_bytes());
         sfx.extend_from_slice(SFX_TAG);
         replace_file(out, &sfx, |_| Ok(()))?;
-        eprintln!("self-extracting: run {} to unpack ({} bytes of program in front)", out.display(), off);
+        say!("self-extracting: run {} to unpack ({} bytes of program in front)", out.display(), off);
+        // (Windows runs a program only by its extension)
+        if cfg!(windows) && !out.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+            say!("sloot: Windows runs it only as a .exe: rename it {}", out.with_extension("exe").file_name().unwrap_or_default().to_string_lossy());
+        }
     }
-    eprintln!(
+    let left = super::unreadable::take_left_out();
+    if !left.is_empty() {
+        let names = left.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+        let more = if left.len() > 3 { format!(" and {} more", left.len() - 3) } else { String::new() };
+        say!("sloot: {} {} left out because {} could not be read: {names}{more}", left.len(), if left.len() == 1 { "file was" } else { "files were" }, if left.len() == 1 { "it" } else { "they" });
+    }
+    say!(
         "{} {} files, {} folders: {} -> {} bytes  ratio {:.3}  {} blocks, {} duplicate bytes skipped{}  {:.1} s",
         if old.is_some() { "added" } else { "archived" },
         st.files,
@@ -442,7 +820,143 @@ fn create(out: &Path, inputs: &[String], f: &Flags) -> Result<(), String> {
         key.as_ref().map(|k| format!(", {}", k.params.cipher.name())).unwrap_or_default(),
         t0.elapsed().as_secs_f64()
     );
+    after_archiving(out, &list, key.as_ref(), f)
+}
+
+/// Is `disk` a part of the split archive `out` will become (`name.partN.ext` next to it)?
+fn is_part_of(disk: &Path, dir: &Path, out: &Path) -> bool {
+    let (Some(n), Some(o)) = (disk.file_name().and_then(|n| n.to_str()), out.file_name().and_then(|n| n.to_str())) else { return false };
+    if disk.parent() != Some(dir) {
+        return false;
+    }
+    let first = super::volume::part_name(Path::new(o), 1, 1);
+    let first = first.to_string_lossy();
+    let (head, tail) = first.split_once(".part1").unwrap_or((&first, ""));
+    let fold = |s: &str| if cfg!(windows) { super::fsx::fold_case(s) } else { s.to_string() };
+    let (n, head, tail) = (fold(n), fold(head), fold(tail));
+    n.strip_prefix(&format!("{head}.part")).and_then(|r| r.strip_suffix(tail.as_str())).is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// What follows a written archive: with `--move` the files archived are deleted (after the archive tested whole),
+/// `--archive-time=newest` gives the archive file the time of its newest file, and `--volume` cuts it into parts.
+fn after_archiving(out: &Path, list: &[super::Item], key: Option<&crypt::Key>, f: &Flags) -> Result<(), String> {
+    let mut newest = None;
+    if f.move_files || f.newest_time {
+        let l = load(out)?;
+        let ix = l.index(key)?;
+        if f.move_files && !list.is_empty() {
+            let mut rep = progress::start("testing", name_of(out));
+            let t = super::test(l.arc(), &ix, key);
+            rep.stop();
+            t.map_err(|e| format!("the archive did not test OK, so no file was deleted: {e}"))?;
+            delete_archived(list, &ix)?;
+        }
+        if f.newest_time {
+            newest = ix.entries.iter().filter(|e| !e.dir).map(|e| (e.mtime_ms, e.mtime_ns)).max().and_then(|(ms, ns)| super::fsx::time_of(ms, ns));
+        }
+    }
+    let set_time = |p: &Path, t: std::time::SystemTime| std::fs::File::options().write(true).open(p).and_then(|h| h.set_modified(t)).map_err(|e| format!("{}: {e}", p.display()));
+    if let (Some(t), None) = (newest, f.volume) {
+        set_time(out, t)?;
+    }
+    if let Some(size) = f.volume {
+        let parts = super::volume::split(out, size)?;
+        if let Some(t) = newest {
+            parts.iter().try_for_each(|p| set_time(p, t))?;
+        }
+        say!("split into {} parts: {} ... {}", parts.len(), name_of(&parts[0]), name_of(&parts[parts.len() - 1]));
+    }
     Ok(())
+}
+
+/// A file's size and CRC-32, read in pieces (the files are checked 8 at a time: reading each whole would need as much
+/// memory as the biggest ones together, and a failed read keeps the file).
+fn size_and_crc(p: &Path) -> std::io::Result<(u64, u32)> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(p)?;
+    let mut h = crc32fast::Hasher::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut len = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            return Ok((len, h.finalize()));
+        }
+        h.update(&buf[..n]);
+        len += n as u64;
+    }
+}
+
+/// `--move`: delete what was archived. A file goes only if it is in the archive and still the same on disk (its
+/// size and checksum match the stored ones: it did not change while it was archived); links go as links (what they
+/// lead to stays, and so do files archived through a followed link, which are not in the folders given, and files
+/// with NTFS streams the archive does not hold); folders go
+/// when they are empty after that. Returns an error naming what was kept.
+fn delete_archived(list: &[super::Item], ix: &super::Index) -> Result<(), String> {
+    use super::ItemKind;
+    let stored: std::collections::HashMap<String, &super::Entry> = ix.entries.iter().filter(|e| e.version == 0 && e.stream.is_none()).map(|e| (e.key(), e)).collect();
+    progress::phase("deleting the archived files");
+    // a file below a link or junction (`--links=follow`) lies elsewhere: the folders of its archive path, on disk
+    let behind_link = |it: &super::Item| {
+        let depth = it.rel.matches('/').count();
+        it.disk.ancestors().skip(1).take(depth).any(|a| std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink()))
+    };
+    let (files, behind): (Vec<&super::Item>, Vec<&super::Item>) = list.iter().filter(|it| matches!(it.kind, ItemKind::File)).partition(|it| !behind_link(it));
+    if !behind.is_empty() {
+        say!("sloot: {} files archived through links are not deleted (they are not in the folders given)", behind.len());
+    }
+    // a file with an NTFS stream the archive does not hold (archived without --streams) would lose it; the download
+    // mark is no data of its own
+    let held: std::collections::HashSet<String> = ix.entries.iter().filter(|e| e.version == 0 && e.stream.is_some()).map(|e| e.key()).collect();
+    let (files, with_streams): (Vec<&super::Item>, Vec<&super::Item>) = files.into_iter().partition(|it| {
+        super::fsx::streams(&it.disk).iter().all(|(name, _)| name.eq_ignore_ascii_case("Zone.Identifier") || held.contains(&super::entry_key(&it.rel, Some(name), 0)))
+    });
+    if !with_streams.is_empty() {
+        let first = with_streams.iter().take(3).map(|it| it.rel.as_str()).collect::<Vec<_>>().join(", ");
+        say!("sloot: {} files are not deleted: they have file streams the archive does not hold (add them with --streams): {first}", with_streams.len());
+    }
+    let same: Vec<bool> = super::par_map(files.len(), 8, |i| {
+        let it = files[i];
+        let Some(e) = stored.get(&it.key()) else { return false };
+        size_and_crc(&it.disk).is_ok_and(|(len, crc)| len == e.size && crc == e.crc)
+    });
+    let mut kept = Vec::new();
+    for (it, same) in files.iter().zip(same) {
+        if !same {
+            kept.push(it.rel.clone());
+            continue;
+        }
+        let r = std::fs::remove_file(&it.disk).or_else(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied && super::sysmeta::make_writable(&it.disk) {
+                std::fs::remove_file(&it.disk)
+            } else {
+                Err(e)
+            }
+        });
+        if let Err(e) = r {
+            say!("sloot: {}: {e}", super::shown(&it.disk));
+            kept.push(it.rel.clone());
+        }
+    }
+    for it in list.iter().filter(|it| matches!(it.kind, ItemKind::Link(_))) {
+        // the link itself: a folder link or junction is removed as a folder, never what is in it
+        let stays = !stored.contains_key(&it.key()) || std::fs::symlink_metadata(&it.disk).map_or(true, |m| !m.file_type().is_symlink());
+        if stays || std::fs::remove_file(&it.disk).or_else(|_| std::fs::remove_dir(&it.disk)).is_err() {
+            kept.push(it.rel.clone());
+        }
+    }
+    // folders, deepest first: those left with nothing in them
+    for it in list.iter().rev().filter(|it| it.is_dir()) {
+        let _ = std::fs::remove_dir(&it.disk);
+    }
+    if kept.is_empty() {
+        return Ok(());
+    }
+    let mut names = kept.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+    if kept.len() > 5 {
+        names += &format!(" and {} more", kept.len() - 5);
+    }
+    Err(format!("the archive is complete, but {} were not deleted (changed since they were read, or could not be removed): {names}", kept.len()))
 }
 
 #[cfg(test)]
@@ -469,7 +983,8 @@ fn batch_cap(f: f64, first: bool, held: u64) -> u64 {
     // own blocks by memory, so it gets half of what is free. Before the first batch nothing is coded yet.
     let light = crate::knobs::cfg().light_coders();
     // (+ 3 copies of a block's data per job: the unwrap and derive passes of a block of `block_mb` MB hold that much)
-    let coders = if light { super::pool::jobs_for(true) as u64 * ((400 << 20) + 3 * ((crate::knobs::cfg().block_mb as u64) << 20)) } else { free / 2 };
+    let coders = if light { super::pool::light_jobs() as u64 * ((400 << 20) + 3 * ((crate::knobs::cfg().block_mb as u64) << 20)) } else { free / 2 };
+    let coders = if crate::knobs::cfg().memory_limit_mb > 0 { coders.min(super::pool::mem_cap() / 2) } else { coders };
     // two limits, the smaller wins: (a) sloot as a whole stays within 60 % of the machine: the coders, the batches
     // held in memory (`held`: unwrapped data still to be coded / written) and the new batch's peak; (b) what is
     // free right now, keeping 10 % of the machine (at least 1 GB) for everything else, minus the coders still to
@@ -479,22 +994,24 @@ fn batch_cap(f: f64, first: bool, held: u64) -> u64 {
     let keep = (total / 10).max(1 << 30);
     // (what this process holds right now counts when it is more: coders of big blocks split into many parallel
     // pieces used ~20 GB, not ~8, on sloot-lab with ablk=256)
-    let a = (total / 10 * 6).saturating_sub((coders + held).max(super::pool::process_memory()));
+    // (and within `memory_limit`, when one is set)
+    let a = (total / 10 * 6).min(super::pool::mem_cap()).saturating_sub((coders + held).max(super::pool::process_memory()));
     let b = free.saturating_sub(keep + if first { coders } else { 0 });
     // (c) the commit still available (exp 217: the system's commit limit, not free RAM, is what stops an allocation;
     // a PC can have 32 GB of RAM free and ~32 GB of commit left), keeping 1/16 of the machine (at least 2 GB) free
     let c = super::pool::commit_free().saturating_sub((total / 16).max(2 << 30) + if first { coders } else { 0 });
     let room = a.min(b).min(c);
-    ((room as f64 / (f.max(1.0) * 1.5)) as u64).clamp(256 << 20, 32 << 30)
+    let min_batch = if crate::knobs::cfg().memory_limit_mb > 0 { (super::pool::mem_cap() / 8).clamp(16 << 20, 256 << 20) } else { 256 << 20 };
+    ((room as f64 / (f.max(1.0) * 1.5)) as u64).clamp(min_batch, 32 << 30)
 }
 
 /// End of the batch that starts at `start` and holds about `cap` bytes of file data (at least one entry).
-fn batch_end(list: &[(String, PathBuf, bool)], start: usize, cap: u64) -> usize {
+/// `sizes`: of each entry, as listed (0 for folders).
+fn batch_end(sizes: &[u64], start: usize, cap: u64) -> usize {
     let mut acc = 0u64;
     let mut i = start;
-    while i < list.len() {
-        let (_, disk, dir) = &list[i];
-        let sz = if *dir { 0 } else { std::fs::metadata(disk).map(|m| m.len()).unwrap_or(0) };
+    while i < sizes.len() {
+        let sz = sizes[i];
         if acc > 0 && acc + sz > cap {
             break;
         }
@@ -510,9 +1027,9 @@ const U0: f64 = 5.0;
 /// Prepare a batch and measure the process's peak memory growth per file byte while it ran (sampled every 200 ms
 /// from the operating system; the allocator's own count of large blocks saw only part of it: heap kept after frees,
 /// small allocations, the coders of the batch before).
-fn prepare_measured(list: &[(String, PathBuf, bool)], prior: Option<&super::Prior>, opt: &Options) -> Result<(super::Prep, f64), String> {
+fn prepare_measured(list: &[super::Item], sizes: &[u64], prior: Option<&super::Prior>, opt: &Options) -> Result<(super::Prep, f64), String> {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-    let bytes: u64 = list.iter().filter(|e| !e.2).filter_map(|e| std::fs::metadata(&e.1).ok()).map(|m| m.len()).sum();
+    let bytes: u64 = sizes.iter().sum();
     let base = super::pool::process_memory();
     let (stop, peak) = (AtomicBool::new(false), AtomicU64::new(base));
     let p = std::thread::scope(|sc| {
@@ -533,6 +1050,11 @@ fn prepare_measured(list: &[(String, PathBuf, bool)], prior: Option<&super::Prio
 
 /// Read `len` bytes at `pos` without moving a shared cursor.
 fn read_at(f: &std::fs::File, pos: u64, len: usize) -> std::io::Result<Vec<u8>> {
+    // (a range past the file's end, from a damaged index, is an error before anything is reserved for it)
+    let size = f.metadata()?.len();
+    if pos.checked_add(len as u64).is_none_or(|e| e > size) {
+        return Err(std::io::Error::other("bad record position in archive"));
+    }
     let mut v = vec![0u8; len];
     let mut done = 0;
     while done < len {
@@ -551,7 +1073,7 @@ fn read_at(f: &std::fs::File, pos: u64, len: usize) -> std::io::Result<Vec<u8>> 
 /// Write the whole new archive file into `out`, batch by batch (see `batch_cap`): the settings header and, when
 /// adding (`old`: the archive, its index, where its index starts), its records as they are; then the records of each
 /// batch, read back from the file for deduplication checks; then the one index and the recovery record.
-fn batched(out: &Path, list: &[(String, PathBuf, bool)], first: std::ops::Range<usize>, old: Option<(&Loaded, (super::Index, usize))>, opt: &Options, rr: u32) -> Result<super::Stats, String> {
+fn batched(out: &Path, list: &[super::Item], sizes: &[u64], first: std::ops::Range<usize>, old: Option<(&Loaded, (super::Index, usize))>, opt: &Options, rr: u32) -> Result<super::Stats, String> {
     use std::io::Write;
     let w = |e: std::io::Error| format!("{}: {e}", out.display());
     let append = |data: &[u8]| -> Result<(), String> {
@@ -591,10 +1113,12 @@ fn batched(out: &Path, list: &[(String, PathBuf, bool)], first: std::ops::Range<
             super::open_record(&raw, &blk.id, key).and_then(|s| super::decode_retry(&s)).ok()
         }
     };
-    // the file bytes after entry `end` (later batches)
-    let rest_bytes = |end: usize| -> u64 {
-        list[end..].iter().filter(|e| !e.2).filter_map(|e| std::fs::metadata(&e.1).ok()).map(|m| m.len()).sum()
-    };
+    // the file bytes after entry `end` (later batches): sums from the end, not a pass over the rest per batch
+    let mut after = vec![0u64; sizes.len() + 1];
+    for i in (0..sizes.len()).rev() {
+        after[i] = after[i + 1] + sizes[i];
+    }
+    let rest_bytes = |end: usize| -> u64 { after[end.min(sizes.len())] };
     struct Flag(std::sync::Mutex<bool>, std::sync::Condvar);
     impl Flag {
         fn set(&self) {
@@ -616,7 +1140,7 @@ fn batched(out: &Path, list: &[(String, PathBuf, bool)], first: std::ops::Range<
     let mut measured = false;
     let mut prep = {
         let prior = ix.as_ref().map(|i| super::Prior::of(i, Box::new(disk(i.blocks.clone()))));
-        let (mut p, f) = prepare_measured(&list[first.clone()], prior.as_ref(), opt)?;
+        let (mut p, f) = prepare_measured(&list[first.clone()], &sizes[first.clone()], prior.as_ref(), opt)?;
         p.next_rest = Some(rest_bytes(first.end));
         if f > 0.0 {
             u = f;
@@ -659,7 +1183,7 @@ fn batched(out: &Path, list: &[(String, PathBuf, bool)], first: std::ops::Range<
             }
             // unwrapped data of the batches not written yet (held until they are)
             let held: u64 = pending.iter().map(|(_, p, _)| p.raws.iter().map(|r| r.0.len() as u64).sum::<u64>()).sum();
-            let next = cur.end..batch_end(list, cur.end, batch_cap(u, false, held));
+            let next = cur.end..batch_end(sizes, cur.end, batch_cap(u, false, held));
             // prepare batch k+1 now, while batch k (and the tail of the one before) is coded: deduplicated against
             // the file and against every batch not written yet (from memory)
             crate::progress::phase(&format!("batch {}", k + 2));
@@ -688,7 +1212,7 @@ fn batched(out: &Path, list: &[(String, PathBuf, bool)], first: std::ops::Range<
                 prior = prior.with(p, Box::new(|_| None));
             }
             prior.block = block;
-            let (mut pn, f) = prepare_measured(&list[next.clone()], Some(&prior), opt)?;
+            let (mut pn, f) = prepare_measured(&list[next.clone()], &sizes[next.clone()], Some(&prior), opt)?;
             pn.next_rest = Some(next_rest);
             if f > 0.0 {
                 u = if measured { u.max(f) } else { f };
@@ -720,16 +1244,52 @@ fn extract(inp: &Path, out: &Path, f: &Flags, test: bool) -> Result<(), String> 
     let t0 = std::time::Instant::now();
     let mut rep = progress::start(if test { "testing" } else { "unpacking" }, name_of(inp));
     progress::phase("reading the file list");
-    let r = l.index(key.as_ref()).and_then(|ix| {
-        progress::phase("");
-        match test {
-            true => super::test(l.arc(), &ix, key.as_ref()),
-            false => {
-                super::set_source(inp);
-                super::extract(l.arc(), &ix, out, key.as_ref(), f.acl, &f.only, &f.from)
-            }
+    let links = match f.links.as_deref() {
+        None | Some("inside") => super::read::LinkPolicy::Inside,
+        Some("all") => super::read::LinkPolicy::All,
+        Some("none") => super::read::LinkPolicy::None,
+        Some(x) => return Err(format!("--links={x}: with x it takes inside, all or none")),
+    };
+    // the archive's own mark of a download, passed on to what is unpacked from it (as Windows does)
+    let zone = if test || f.no_mark { None } else { l.parts.iter().find_map(|p| super::fsx::zone_of(p)) };
+    let mut how = super::read::Unpack { acl: f.acl, only: &f.only, from: &f.from, overwrite: f.overwrite.unwrap_or_default(), links, versions: f.versions.is_some(), zone };
+    let ix = match l.index(key.as_ref()) {
+        Ok(ix) => ix,
+        Err(e) => {
+            rep.stop();
+            return Err(e);
         }
-    });
+    };
+    let from = match super::read::from_folder(&ix, &f.from) {
+        Ok(from) => from,
+        Err(e) => {
+            rep.stop();
+            return Err(e);
+        }
+    };
+    how.from = &from;
+    if !test && how.overwrite == super::read::Overwrite::Ask {
+        let there = match super::read::conflicts(&ix, out, &how) {
+            Ok(c) => c,
+            Err(e) => {
+                rep.stop();
+                return Err(e);
+            }
+        };
+        if !there.is_empty() {
+            rep.stop();
+            how.overwrite = ask_overwrite(&there)?;
+            rep = progress::start("unpacking", name_of(inp));
+        }
+    }
+    progress::phase("");
+    let r = match test {
+        true => super::test(l.arc(), &ix, key.as_ref()),
+        false => {
+            super::set_source(inp);
+            super::extract(l.arc(), &ix, out, key.as_ref(), &how)
+        }
+    };
     rep.stop();
     let (nf, nd, bytes) = r?;
     let extra = super::trailing(l.arc());
@@ -738,19 +1298,54 @@ fn extract(inp: &Path, out: &Path, f: &Flags, test: bool) -> Result<(), String> 
         if test {
             return Err(format!("{what}. The {nf} files themselves are OK"));
         }
-        eprintln!("sloot: {what}");
+        say!("sloot: {what}");
     }
     if test {
-        eprintln!("all OK: {nf} files, {nd} folders, {bytes} bytes  {:.1} s", t0.elapsed().as_secs_f64());
+        say!("all OK: {nf} files, {nd} folders, {bytes} bytes  {:.1} s", t0.elapsed().as_secs_f64());
     } else {
-        eprintln!("unpacked {nf} files, {nd} folders, {bytes} bytes to {}  {:.1} s", out.display(), t0.elapsed().as_secs_f64());
+        say!("unpacked {nf} files, {nd} folders, {bytes} bytes to {}  {:.1} s", out.display(), t0.elapsed().as_secs_f64());
     }
     Ok(())
 }
 
-fn fmt_time(ms: u64) -> String {
+/// Files of the archive are already in the output folder (`there`): ask what to do, once for all of them. Without
+/// a terminal to ask at, stop (a program that starts sloot passes --overwrite).
+fn ask_overwrite(there: &[PathBuf]) -> Result<super::read::Overwrite, String> {
+    use std::io::IsTerminal;
+    use super::read::Overwrite;
+    let first = super::shown(&there[0]);
+    let n = there.len();
+    let what = if n == 1 { format!("{first} is already there") } else { format!("{n} files are already there ({first}, ...)") };
+    if !std::io::stdin().is_terminal() {
+        return Err(format!("{what}: choose what to do with them with --overwrite=always, skip, older or rename"));
+    }
+    say!("sloot: {what}.");
+    loop {
+        eprint!("[o]verwrite, [s]kip, overwrite if [n]ewer, [r]ename the unpacked ones, or [c]ancel? ");
+        let mut s = String::new();
+        if std::io::stdin().read_line(&mut s).map_err(|e| e.to_string())? == 0 {
+            return Err("cancelled: nothing was unpacked".into());
+        }
+        match s.trim().to_ascii_lowercase().as_str() {
+            "o" | "overwrite" => return Ok(Overwrite::Always),
+            "s" | "skip" => return Ok(Overwrite::Skip),
+            "n" | "newer" => return Ok(Overwrite::Older),
+            "r" | "rename" => return Ok(Overwrite::Rename),
+            "c" | "cancel" | "q" => return Err("cancelled: nothing was unpacked".into()),
+            _ => {}
+        }
+    }
+}
+
+/// An entry's time (ms since 1601, `fsx::time_parts`) as the listing shows it; empty for none.
+fn entry_time(ms: u64) -> String {
+    if ms == 0 { String::new() } else { fmt_time(ms as i64 - super::fsx::MS_1601_TO_1970 as i64) }
+}
+
+/// A time (ms since 1970, before it negative) as the listing shows it, UTC.
+fn fmt_time(ms: i64) -> String {
     // civil date from days since 1970 (UTC)
-    let s = (ms / 1000) as i64;
+    let s = ms.div_euclid(1000);
     let (days, sod) = (s.div_euclid(86400), s.rem_euclid(86400));
     let z = days + 719468;
     let era = z.div_euclid(146097);
@@ -775,7 +1370,9 @@ fn coders<'a>(blocks: impl Iterator<Item = &'a str>) -> String {
     all.join("+")
 }
 
+/// `sloot l`. Names are printed through `printable`, the comment keeping its line breaks.
 fn list(inp: &Path, f: &Flags) -> Result<(), String> {
+    use crate::printable;
     let l = load(inp)?;
     let b = l.arc();
     let params = super::crypt_params(b)?;
@@ -792,30 +1389,44 @@ fn list(inp: &Path, f: &Flags) -> Result<(), String> {
         _ => (l.index(key_for(&l, f)?.as_ref())?, true),
     };
     if !ix.comment.is_empty() {
-        println!("comment:\n{}\n", ix.comment);
+        println!("comment:\n{}\n", printable(&ix.comment, &['\n', '\r', '\t']));
     }
     if f.details {
-        // one tab-separated line per entry: kind size packed crc32 method time path (for front ends)
+        // one tab-separated line per entry: kind size packed crc32 method time path (for front ends). Kind: D a
+        // folder, F a file, S a file stream (path:name; it goes with its file), V an earlier version (path;N)
         // bytes referenced per block over all entries: a shared chunk's cost is split among its users
-        let mut refd = vec![0u64; ix.blocks.len()];
+        // An extent weighs the bytes of its file it stands for: a file unwrapped from 1.3 KB (a git object) to 30 KB of
+        // text weighs 1.3 KB, not 30. (Shares by the bytes referenced charged it the block's average rate on all 30 KB:
+        // listed at 6.9 KB, five times its size, while unwrapping saved it two thirds.) A file then shows more than
+        // its size only where its blocks came out bigger than the files in them.
+        let weight = |e: &super::Entry, len: u64| -> f64 {
+            let all: u64 = e.extents.iter().map(|x| x.2).sum();
+            if all == 0 { 0.0 } else { len as f64 * e.size as f64 / all as f64 }
+        };
+        let (mut refd, mut wsum) = (vec![0u64; ix.blocks.len()], vec![0f64; ix.blocks.len()]);
         for e in &ix.entries {
             for &(blk, _, len) in &e.extents {
                 if let Some(r) = refd.get_mut(blk as usize) {
                     *r += len;
+                    wsum[blk as usize] += weight(e, len);
                 }
             }
         }
         for e in &ix.entries {
-            let t = if e.mtime_ms > 0 { fmt_time(e.mtime_ms) } else { String::new() };
+            let t = entry_time(e.mtime_ms);
             if e.dir {
-                println!("D	0	0			{t}	{}", e.path);
+                println!("D	0	0			{t}	{}", printable(&e.path, &[]));
                 continue;
             }
-            // packed size: the entry's share of each block it uses (by bytes referenced), so the shares sum to the archive
+            // packed size: the entry's share of each block it uses (by weight, above), so the shares sum to the archive
+            // (a block only partly in use, after a delete, charges only that part)
             let (mut packed, mut by): (f64, Vec<(u64, u64)>) = (0.0, Vec::new());
             for &(blk, _, len) in &e.extents {
                 if let Some(k) = ix.blocks.get(blk as usize) {
-                    packed += k.len as f64 * len as f64 / refd[blk as usize].max(k.raw).max(1) as f64;
+                    let (r, w) = (refd[blk as usize], wsum[blk as usize]);
+                    if w > 0.0 {
+                        packed += k.len as f64 * weight(e, len) / w * r as f64 / r.max(k.raw).max(1) as f64;
+                    }
                     match by.iter_mut().find(|x| x.0 == blk) {
                         Some(x) => x.1 += len,
                         None => by.push((blk, len)),
@@ -823,19 +1434,29 @@ fn list(inp: &Path, f: &Flags) -> Result<(), String> {
                 }
             }
             by.sort_by(|a, b| b.1.cmp(&a.1));
-            let m = coders(by.iter().map(|&(blk, _)| ix.blocks[blk as usize].method.as_str()));
-            let m = if e.recipe.first() == Some(&3) { "derived".to_string() } else if m.is_empty() { "-".to_string() } else { m };
+            // (the method names are text from the archive too)
+            let m = printable(&coders(by.iter().map(|&(blk, _)| ix.blocks[blk as usize].method.as_str())), &[]).into_owned();
+            let m = match &e.link {
+                Some(l) if l.kind == super::fsx::JUNCTION => "junction".to_string(),
+                Some(l) if l.kind == super::fsx::HARD => "hard link".to_string(),
+                Some(_) => "symlink".to_string(),
+                None if e.recipe.first() == Some(&3) => "derived".to_string(),
+                None if m.is_empty() => "-".to_string(),
+                None => m,
+            };
             // checksums are not in the list that shows without the password
             let crc = if full { format!("{:08X}", e.crc) } else { String::new() };
-            println!("F	{}	{:.0}	{crc}	{m}	{t}	{}", e.size, packed, e.path);
+            println!("{}	{}	{:.0}	{crc}	{m}	{t}	{}", detail_kind(e), e.size, packed, printable(&e.shown(), &[]));
         }
     }
     for e in ix.entries.iter().filter(|_| !f.details) {
-        let t = if e.mtime_ms > 0 { fmt_time(e.mtime_ms) } else { String::new() };
+        let t = entry_time(e.mtime_ms);
         if e.dir {
-            println!("{:>12}  {t:16}  {}/", "", e.path);
+            println!("{:>12}  {t:16}  {}/", "", printable(&e.path, &[]));
+        } else if let Some(l) = &e.link {
+            println!("{:>12}  {t:16}  {} -> {}", e.size, printable(&e.path, &[]), printable(&l.target, &[]));
         } else {
-            println!("{:>12}  {t:16}  {}", e.size, e.path);
+            println!("{:>12}  {t:16}  {}", e.size, printable(&e.shown(), &[]));
         }
     }
     let raw: u64 = ix.entries.iter().map(|e| e.size).sum();
@@ -849,6 +1470,12 @@ fn list(inp: &Path, f: &Flags) -> Result<(), String> {
     } else {
         println!("{} entries, {raw} bytes, {} bytes packed", ix.entries.len(), l.file.len());
     }
+    if ix.created_ms != 0 {
+        println!("archive made {} UTC, last changed {} UTC", fmt_time(ix.created_ms as i64), fmt_time(ix.changed_ms as i64));
+    }
+    if l.parts.len() > 1 {
+        println!("split into {} parts", l.parts.len());
+    }
     if let Some(p) = &params {
         println!("encrypted: {}, Argon2id {} MB x {}, names {}", p.cipher.name(), p.m_kib >> 10, p.t, if p.names_visible { "readable" } else { "encrypted" });
     }
@@ -861,21 +1488,35 @@ fn list(inp: &Path, f: &Flags) -> Result<(), String> {
     Ok(())
 }
 
+/// The first column of an `l -v` line for a file (folders are `D`): `F` a file, `S` a file stream (shown
+/// `path:name`; it goes with its file), `V` an earlier version (shown `path;N`). Front ends tell them apart by
+/// this, not by the name: on Linux `a:b` and `a;1` are ordinary names.
+fn detail_kind(e: &super::Entry) -> char {
+    if e.stream.is_some() {
+        'S'
+    } else if e.version > 0 {
+        'V'
+    } else {
+        'F'
+    }
+}
+
 fn remove(inp: &Path, paths: &[String], f: &Flags) -> Result<(), String> {
     let l = load(inp)?;
     l.writable()?;
     let key = key_for(&l, f)?;
     let mut ix = l.index(key.as_ref())?;
     let n = super::remove(&mut ix, paths)?;
+    ix.changed_ms = super::now_ms();
     if f.purge {
         let mut rep = progress::start("deleting from", name_of(inp));
         let body = super::compact(l.arc(), &ix, key.as_ref());
         rep.stop();
         let size = commit(inp, &[l.head(0), &body?], l.rr_pct(f.rr_x10), key.as_ref(), true)?;
-        eprintln!("deleted {n} entries for good: {} -> {size} bytes", l.file.len());
+        say!("deleted {n} entries for good: {} -> {size} bytes", l.file.len());
     } else {
         change_index(inp, &l, &ix, key.as_ref(), f)?;
-        eprintln!("removed {n} entries (their data stays in the file until `sloot compact`)");
+        say!("removed {n} entries (their data stays in the file until `sloot compact`)");
     }
     Ok(())
 }
@@ -893,6 +1534,7 @@ fn comment(inp: &Path, text: &str, f: &Flags) -> Result<(), String> {
     let key = key_for(&l, f)?;
     let mut ix = l.index(key.as_ref())?;
     ix.comment = text.to_string();
+    ix.changed_ms = super::now_ms();
     change_index(inp, &l, &ix, key.as_ref(), f)
 }
 
@@ -908,7 +1550,8 @@ fn temp_for(path: &Path) -> Result<(std::fs::File, PathBuf), String> {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&t) {
             Ok(f) => return Ok((f, t)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("{}: {e}", t.display())),
+            // (named by the archive: the temporary name means nothing to whoever reads it)
+            Err(e) => return Err(format!("{}: {e}", path.display())),
         }
     }
     Err("cannot find a free temporary file name".into())
@@ -933,7 +1576,7 @@ fn lock_for_change(path: &Path) -> Option<std::fs::File> {
         match f.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
-                eprintln!("sloot: another sloot is changing {}: waiting for it to finish", name_of(path));
+                say!("sloot: another sloot is changing {}: waiting for it to finish", name_of(path));
                 f.lock().ok()?;
             }
             Err(_) => return None,
@@ -952,7 +1595,7 @@ fn lock_path(path: &Path) -> Option<PathBuf> {
         Some(std::fs::canonicalize(dir).ok()?.join(path.file_name()?))
     })?;
     let key = full.to_string_lossy();
-    let key = if cfg!(windows) { key.to_lowercase() } else { key.into_owned() };
+    let key = if cfg!(windows) { super::fsx::fold_case(&key) } else { key.into_owned() };
     let h = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
     let dir = std::env::temp_dir().join("sloot-locks");
     std::fs::create_dir_all(&dir).ok()?;
@@ -1073,9 +1716,9 @@ fn set_rr(inp: &Path, pct: &str, f: &Flags) -> Result<(), String> {
         Ok(())
     })?;
     if pct_x10 == 0 {
-        eprintln!("recovery record {}", if l.rr.is_some() { "removed" } else { "not present (nothing to remove)" });
+        say!("recovery record {}", if l.rr.is_some() { "removed" } else { "not present (nothing to remove)" });
     } else {
-        eprintln!("recovery record {}: {:.1}% ({} -> {} bytes)", if l.rr.is_some() { "replaced" } else { "added" }, pct_x10 as f64 / 10.0, l.file.len(), full.len());
+        say!("recovery record {}: {:.1}% ({} -> {} bytes)", if l.rr.is_some() { "replaced" } else { "added" }, pct_x10 as f64 / 10.0, l.file.len(), full.len());
     }
     Ok(())
 }
@@ -1102,7 +1745,7 @@ fn recrypt(inp: &Path, f: &Flags, encrypt: bool) -> Result<(), String> {
             (Some(_), None) => {
                 let a = typed("new password: ")?;
                 if a.is_empty() {
-                    return Err("empty password".into());
+                    return Err("no new password given: type one, or give it with --new-password=<pw>".into());
                 }
                 if *typed("again:        ")? != *a {
                     return Err("the passwords differ".into());
@@ -1122,7 +1765,7 @@ fn recrypt(inp: &Path, f: &Flags, encrypt: bool) -> Result<(), String> {
     let body = l.index(old.as_ref()).and_then(|ix| super::rewrite(l.arc(), ix, old.as_ref(), new.as_ref()));
     rep.stop();
     let size = commit(inp, &[l.head(0), &body?], l.rr_pct(None), new.as_ref(), true)?;
-    eprintln!(
+    say!(
         "{}: {} -> {} bytes{}  {:.1} s",
         match (&new, &old) {
             (Some(_), Some(_)) => "password changed",
@@ -1146,11 +1789,14 @@ fn compact(inp: &Path, f: &Flags) -> Result<(), String> {
     let body = super::compact(l.arc(), &ix, key.as_ref());
     rep.stop();
     let size = commit(inp, &[l.head(0), &body?], l.rr_pct(f.rr_x10), key.as_ref(), true)?;
-    eprintln!("compacted: {} -> {size} bytes", l.file.len());
+    say!("compacted: {} -> {size} bytes", l.file.len());
     Ok(())
 }
 
 fn repair(inp: &Path) -> Result<(), String> {
+    if super::volume::parts_of(inp)?.is_some() {
+        return Err("a split archive is repaired in memory each time it is read; `repair` works on whole archives".into());
+    }
     let mut file = std::fs::read(inp).map_err(|e| format!("{}: {e}", inp.display()))?;
     if sfx_body(&file).is_some() {
         return Err("self-extracting archives are repaired in memory when unpacked; `repair` works on .sloot files".into());
@@ -1158,7 +1804,7 @@ fn repair(inp: &Path) -> Result<(), String> {
     let mut i = recovery::find(&file).ok_or("no recovery record found (or it is damaged beyond use)")?;
     let r = recovery::repair(&mut file, &mut i)?;
     if r.bad_data == 0 && r.bad_parity == 0 && !r.bad_frame && r.shift == 0 {
-        eprintln!("no damage found");
+        say!("no damage found");
         return Ok(());
     }
     // the protected part is intact now; write it with a fresh record (keeps the old file as .bak)
@@ -1177,7 +1823,7 @@ fn repair(inp: &Path) -> Result<(), String> {
         d => format!("{} found and the rest moved back into place, ", shifted(d)),
     };
     let frame = if r.bad_frame && r.bad_parity == 0 { ", the record's own header and end rewritten" } else { "" };
-    eprintln!("repaired: {moved}{} damaged data shards rebuilt, {} damaged parity shards rewritten{frame} (old file kept as {})", r.bad_data, r.bad_parity, bak.display());
+    say!("repaired: {moved}{} damaged data shards rebuilt, {} damaged parity shards rewritten{frame} (old file kept as {})", r.bad_data, r.bad_parity, bak.display());
     Ok(())
 }
 
@@ -1204,7 +1850,7 @@ fn is_folder_archive(path: &Path) -> bool {
 fn info(inp: &Path, f: &Flags) -> Result<(), String> {
     let l = load(inp)?;
     if let (Some((profile, k)), _) = crate::knobs::strip(&l.file[..l.end])? {
-        eprintln!("settings: {} {k}", crate::knobs::PROFILES[profile]);
+        say!("settings: {} {k}", crate::knobs::PROFILES[profile]);
     }
     let b = l.arc();
     let key = key_for(&l, f)?;
@@ -1228,19 +1874,28 @@ fn info(inp: &Path, f: &Flags) -> Result<(), String> {
 
 /// Put the settings of the archive at `path` in effect, for coding into it. `profile`: the -p given, if any.
 fn settings_of(path: &str, profile: Option<&str>) -> Result<(), String> {
+    match stored_settings(Path::new(path), profile)? {
+        Some((p, k)) => crate::knobs::set(p, &k),
+        None => Ok(()),
+    }
+}
+
+/// The settings files are added to the archive at `path` with: its own (profile, stored knobs), read from its
+/// header. None: the file has no settings header. `profile`: the -p given, if any.
+fn stored_settings(path: &Path, profile: Option<&str>) -> Result<Option<(usize, String)>, String> {
     let mut head = Vec::new();
-    let h = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let h = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let _ = std::io::Read::read_to_end(&mut std::io::Read::take(h, 70_000), &mut head);
-    let Some((stored, knobs)) = crate::knobs::strip(&head)?.0 else { return Ok(()) };
+    let Some((stored, knobs)) = crate::knobs::strip(&head)?.0 else { return Ok(None) };
     let name = crate::knobs::PROFILES[stored];
     if let Some(p) = profile.filter(|p| *p != name) {
-        return Err(format!("{path} was made with profile {name}, not {p}; files are added with the archive's own settings, so leave out -p"));
+        return Err(format!("{} was made with profile {name}, not {p}; files are added with the archive's own settings, so leave out -p", path.display()));
     }
     let env = crate::knobs::stored_form(&crate::knobs::env())?;
     if !env.is_empty() {
-        return Err(format!("SLOOT_KNOBS sets {env}, which {path} stores; files are added with the archive's own settings"));
+        return Err(format!("SLOOT_KNOBS sets {env}, which {} stores; files are added with the archive's own settings", path.display()));
     }
-    crate::knobs::set(stored, knobs)
+    Ok(Some((stored, knobs.to_string())))
 }
 
 /// Run an archive command (`args[0]` is the command). None: not an archive command.
@@ -1255,26 +1910,27 @@ pub fn run(args: &[String]) -> Option<Result<(), String>> {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
-// Coding into an existing archive (adding, or recoding shared blocks; exp 180): blocks do not carry their own
-    // settings (the decoder reads the archive's header), so new files must be coded with the archive's profile and
-    // stored knobs. A -p that differs is refused, and so are stored knobs in SLOOT_KNOBS.
-    let recodes = cmd == "compact" || (cmd == "rm" && f.purge) || cmd == "a";
+    let wrong = |only: &[&str], to: &str| f.given.iter().find(|g| only.contains(&g.as_str())).map(|g| format!("{g} goes with `{to}`, not `{cmd}`"));
+    if let Some(e) = if cmd == "a" { wrong(ONLY_X, "x") } else if cmd == "x" { wrong(ONLY_A, "a") } else { wrong(ONLY_A, "a").or_else(|| wrong(ONLY_X, "x")) } {
+        return Some(Err(e));
+    }
+    if cmd != "a" && cmd != "x" && f.versions.is_some() || cmd != "a" && cmd != "x" && f.links.is_some() {
+        return Some(Err(format!("--versions and --links go with `a` and `x`, not `{cmd}`")));
+    }
+    // Coding into an existing archive (recoding shared blocks; exp 180): blocks do not carry their own settings (the
+    // decoder reads the archive's header), so new data must be coded with the archive's profile and stored knobs.
+    // A -p that differs is refused, and so are stored knobs in SLOOT_KNOBS. (`a` does the same per archive: `add`.)
+    let recodes = cmd == "compact" || (cmd == "rm" && f.purge);
     if recodes && r.first().is_some_and(|o| Path::new(o).is_file()) {
         if let Err(e) = settings_of(&r[0], f.profile.as_deref()) {
             return Some(Err(e));
         }
-    } else if cmd == "a" {
-        // a new archive: the profile (high without -p) and the knobs of SLOOT_KNOBS
-        let profile = f.profile.as_deref().unwrap_or(crate::knobs::DEFAULT_PROFILE);
-        if let Err(e) = crate::knobs::set_named(profile, &crate::knobs::env()) {
-            return Some(Err(e));
-        }
     }
     let p = |i: usize| Path::new(&r[i]);
-    // (held until the command is done)
-    let _lock = if matches!(cmd, "a" | "rm" | "compact" | "comment" | "repair" | "rr" | "encrypt" | "decrypt") && !r.is_empty() { lock_for_change(p(0)) } else { None };
+    // (held until the command is done; `a` takes its own, per archive)
+    let _lock = if matches!(cmd, "rm" | "compact" | "comment" | "repair" | "rr" | "encrypt" | "decrypt") && !r.is_empty() { lock_for_change(p(0)) } else { None };
     let res = match (cmd, r.len()) {
-        ("a", n) if n >= 2 => create(p(0), &r[1..], &f),
+        ("a", n) if n >= 2 => add(&r[0], &r[1..], &f),
         ("x", 1 | 2) => extract(p(0), Path::new(r.get(1).map(|s| s.as_str()).unwrap_or(".")), &f, false),
         ("t", 1) => extract(p(0), Path::new("."), &f, true),
         ("l", 1) => list(p(0), &f),
@@ -1297,14 +1953,11 @@ pub fn run(args: &[String]) -> Option<Result<(), String>> {
 mod tests {
     use super::*;
 
-    /// Tests that set `CHANGING` (one process-wide value) run one at a time.
-    static CHANGING_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// A new self-extracting archive written in batches gets its program (before, the batched write did not update
     /// what `replace_file` expects, and it refused: "changed by another program", leaving a plain archive).
     #[test]
     fn batched_sfx() {
-        let _one = CHANGING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = super::super::GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("sloot-sfx-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("in")).unwrap();
@@ -1325,9 +1978,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A block range past the end of the file is refused before anything is reserved for it.
+    /// Control characters in names cannot reach the terminal or split the listing's lines.
+    #[test]
+    fn names_print_without_control_characters() {
+        assert_eq!(crate::printable("a\nb\x1b[31m\tc\u{9b}", &[]), "a?b?[31m?c?");
+        assert_eq!(crate::printable("plain name.txt", &[]), "plain name.txt");
+        assert_eq!(crate::printable("line one\nline two\x07", &['\n']), "line one\nline two?");
+    }
+
+    #[test]
+    fn reading_past_the_file_is_refused() {
+        let p = std::env::temp_dir().join(format!("sloot-readat-test-{}", std::process::id()));
+        std::fs::write(&p, b"0123456789").unwrap();
+        let f = std::fs::File::open(&p).unwrap();
+        assert_eq!(super::read_at(&f, 2, 3).unwrap(), b"234");
+        assert!(super::read_at(&f, 2, 1 << 40).is_err());
+        assert!(super::read_at(&f, u64::MAX, 2).is_err());
+        drop(f);
+        let _ = std::fs::remove_file(&p);
+    }
+
     #[test]
     fn one_change_at_a_time() {
-        let _one = CHANGING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = super::super::GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("sloot-lock-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1352,10 +2026,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The streamed size and CRC equal the whole-file ones, over several read pieces and for an empty file.
+    #[test]
+    fn size_and_crc_of_a_file() {
+        let f = std::env::temp_dir().join(format!("sloot-crc-test-{}", std::process::id()));
+        for len in [0usize, 1, (1 << 20) - 1, 1 << 20, (3 << 20) + 17] {
+            let d: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect();
+            std::fs::write(&f, &d).unwrap();
+            assert_eq!(size_and_crc(&f).unwrap(), (len as u64, crate::container::crc32(&d)), "{len}");
+        }
+        let _ = std::fs::remove_file(&f);
+        assert!(size_and_crc(&f).is_err());
+    }
+
     #[test]
     fn every_coder_is_named_once() {
-        assert_eq!(coders(["fast-1+lzma", "lzma+fast-1"].into_iter()), "fast-1+lzma");
-        assert_eq!(coders(["lzma", "fast-1+lzma", "stored"].into_iter()), "lzma+fast-1+stored");
+        assert_eq!(coders(["cm-light+lzma", "lzma+cm-light"].into_iter()), "cm-light+lzma");
+        assert_eq!(coders(["lzma", "cm-light+lzma", "stored"].into_iter()), "lzma+cm-light+stored");
         assert_eq!(coders(std::iter::empty()), "");
     }
 
@@ -1379,19 +2066,321 @@ mod tests {
             let d = if n == "z.txt" { b"other data, not repeated".repeat(100) } else { blob.clone() };
             std::fs::write(dir.join("in").join(n), d).unwrap();
         }
-        let list = super::super::listing(&[dir.join("in")]).unwrap();
+        let (list, sizes) = super::super::listing_sized(&[dir.join("in")], &super::super::Find::default()).unwrap();
+        assert_eq!(sizes, [0, blob.len() as u64, blob.len() as u64, 2400, blob.len() as u64], "sizes as listed");
         // one entry per batch: a batch size of 1 byte
         TEST_BATCH.with(|b| b.set(1));
-        let first = 0..batch_end(&list, 0, batch_cap(U0, true, 0));
+        let first = 0..batch_end(&sizes, 0, batch_cap(U0, true, 0));
         assert!(first.end <= 2, "first batch: the folder entry and one file");
         let out = dir.join("t.sloot");
-        let st = batched(&out, &list, first, None, &Options::default(), 0).unwrap();
+        let st = batched(&out, &list, &sizes, first, None, &Options::default(), 0).unwrap();
         assert!(st.dup >= 2 * blob.len() as u64, "duplicate across batches not found: dup {}", st.dup);
         let b = std::fs::read(&out).unwrap();
         let body = &b[crate::knobs::prefix().len()..];
         let ix = super::super::read_index(body, None).unwrap();
         let (nf, _, bytes) = super::super::test(body, &ix, None).unwrap();
         assert_eq!((nf, bytes), (4, 3 * blob.len() as u64 + 2400));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `sloot <args>` as the command line runs it.
+    fn sl(args: &[&str]) -> Result<(), String> {
+        run(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).expect("an archive command")
+    }
+
+    fn s(p: &Path) -> &str {
+        p.to_str().unwrap()
+    }
+
+    fn index_of(arc: &Path) -> super::super::Index {
+        let l = load(arc).unwrap();
+        l.index(None).unwrap()
+    }
+
+    fn shown(arc: &Path) -> Vec<String> {
+        let mut v: Vec<String> = index_of(arc).entries.iter().map(|e| e.shown()).collect();
+        v.sort();
+        v
+    }
+
+    /// A file another program holds open: `--unreadable=fail` stops and writes nothing, `skip` leaves it out of the
+    /// archive and lists it. (Windows only: Unix has no such lock.)
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_file_is_left_out_or_stops() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("sloot-locked-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let inp = dir.join("in");
+        std::fs::create_dir_all(&inp).unwrap();
+        std::fs::write(inp.join("a.txt"), b"fine, fine, fine").unwrap();
+        std::fs::write(inp.join("locked.txt"), b"in use").unwrap();
+        // read access with no sharing: nobody else may open it
+        let hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(inp.join("locked.txt")).unwrap();
+        let arc = dir.join("l.sloot");
+        let e = sl(&["a", "--unreadable=fail", s(&arc), s(&inp)]).unwrap_err();
+        assert!(e.contains("locked.txt"), "{e}");
+        assert!(!arc.exists(), "nothing is written when it stops");
+        sl(&["a", "--unreadable=skip", s(&arc), s(&inp)]).unwrap();
+        assert_eq!(shown(&arc), ["in", "in/a.txt"]);
+        drop(hold);
+        assert_eq!(std::fs::read(inp.join("locked.txt")).unwrap(), b"in use");
+        // the option is for `a`, and takes one of four words
+        assert!(sl(&["a", "--unreadable=maybe", s(&arc), s(&inp)]).unwrap_err().contains("--unreadable takes"));
+        assert!(sl(&["x", "--unreadable=skip", s(&arc), s(&dir.join("out"))]).unwrap_err().contains("goes with `a`"));
+        // and once it can be read, it is archived
+        let arc2 = dir.join("m.sloot");
+        sl(&["a", "--unreadable=fail", s(&arc2), s(&inp)]).unwrap();
+        assert_eq!(shown(&arc2), ["in", "in/a.txt", "in/locked.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The features of format 94 through the command line: links, hard links, streams, exact times, earlier
+    /// versions, update modes, masks, overwrite choices, split archives, one archive per input, names with the date
+    /// and deleting what was archived.
+    #[test]
+    fn archive_features() {
+        use super::super::fsx;
+        let _one = super::super::GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("sloot-features-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let inp = dir.join("in");
+        std::fs::create_dir_all(inp.join("sub")).unwrap();
+        std::fs::write(inp.join("a.txt"), "alpha ".repeat(500)).unwrap();
+        std::fs::write(inp.join("b.pdf"), b"%PDF-1.4 first").unwrap();
+        std::fs::write(inp.join("sub").join("c.tmp"), b"scratch").unwrap();
+        std::fs::write(inp.join("sub").join("d.txt"), b"delta").unwrap();
+        std::fs::hard_link(inp.join("a.txt"), inp.join("h.txt")).unwrap();
+        // a time with sub-millisecond digits (NTFS keeps 100 ns; most Unix file systems 1 ns)
+        let t = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 123_456_700);
+        std::fs::File::options().write(true).open(inp.join("b.pdf")).unwrap().set_modified(t).unwrap();
+        let symlinks = fsx::make_link(&inp.join("s.txt"), fsx::SYMLINK_FILE, "a.txt").is_ok();
+        let junction = cfg!(windows) && {
+            let to = fsx::plain_target(&std::fs::canonicalize(inp.join("sub")).unwrap()).unwrap().replace('\\', "/");
+            fsx::make_link(&inp.join("j"), fsx::JUNCTION, &to).is_ok()
+        };
+        if cfg!(windows) {
+            std::fs::write(fsx::stream_path(&inp.join("a.txt"), "note"), b"a stream").unwrap();
+        }
+        let arc = dir.join("a.sloot");
+
+        // --- everything, then unpacked
+        sl(&["a", "--streams", s(&arc), s(&inp)]).unwrap();
+        let names = shown(&arc);
+        assert!(names.contains(&"in/h.txt".to_string()) && names.contains(&"in/sub/c.tmp".to_string()), "{names:?}");
+        assert_eq!(names.contains(&"in/a.txt:note".to_string()), cfg!(windows), "{names:?}");
+        assert_eq!(names.contains(&"in/s.txt".to_string()), symlinks);
+        let ix = index_of(&arc);
+        assert!(ix.created_ms > 0 && ix.changed_ms >= ix.created_ms);
+        let hard = ix.entries.iter().find(|e| e.path == "in/h.txt").unwrap();
+        assert_eq!(hard.link.as_ref().map(|l| (l.kind, l.target.as_str())), Some((fsx::HARD, "in/a.txt")));
+        if junction {
+            let j = ix.entries.iter().find(|e| e.path == "in/j").unwrap().link.clone().unwrap();
+            assert_eq!((j.kind, j.target.as_str(), j.inside), (fsx::JUNCTION, "in/sub", true));
+        }
+        let x1 = dir.join("x1");
+        sl(&["x", s(&arc), s(&x1)]).unwrap();
+        let xin = x1.join("in");
+        assert_eq!(std::fs::read(xin.join("a.txt")).unwrap(), "alpha ".repeat(500).as_bytes());
+        assert_eq!(std::fs::read(xin.join("h.txt")).unwrap(), "alpha ".repeat(500).as_bytes());
+        // the two names are one file again
+        let id = |p: &Path| fsx::link_id(&std::fs::File::open(p).unwrap());
+        assert!(id(&xin.join("h.txt")).is_some() && id(&xin.join("h.txt")) == id(&xin.join("a.txt")));
+        assert_eq!(std::fs::metadata(xin.join("b.pdf")).unwrap().modified().unwrap(), t, "the time to the 100 ns");
+        if cfg!(windows) {
+            assert_eq!(std::fs::read(fsx::stream_path(&xin.join("a.txt"), "note")).unwrap(), b"a stream");
+        }
+        if symlinks {
+            assert_eq!(std::fs::read_link(xin.join("s.txt")).unwrap(), Path::new("a.txt"));
+            assert_eq!(std::fs::read(xin.join("s.txt")).unwrap(), "alpha ".repeat(500).as_bytes());
+        }
+        if junction {
+            // to the unpacked folder, not the one archived
+            assert_eq!(std::fs::read(xin.join("j").join("d.txt")).unwrap(), b"delta");
+            assert_eq!(std::fs::canonicalize(xin.join("j")).unwrap(), std::fs::canonicalize(xin.join("sub")).unwrap());
+        }
+
+        // --- a link or junction already in the output folder: not written through (it may lead anywhere)
+        let (x9, away) = (dir.join("x9"), dir.join("away"));
+        std::fs::create_dir_all(&x9).unwrap();
+        std::fs::create_dir_all(&away).unwrap();
+        let to = fsx::plain_target(&std::fs::canonicalize(&away).unwrap()).unwrap().replace('\\', "/");
+        fsx::make_link(&x9.join("in"), if cfg!(windows) { fsx::JUNCTION } else { fsx::SYMLINK_DIR }, &to).unwrap();
+        let e = sl(&["x", "--overwrite=always", s(&arc), s(&x9)]).unwrap_err();
+        assert!(e.contains("could not be written"), "{e}");
+        assert_eq!(std::fs::read_dir(&away).unwrap().count(), 0, "written through the link");
+
+        // --- files already there: never written over without being told
+        std::fs::write(xin.join("sub").join("d.txt"), b"mine").unwrap();
+        let ix = index_of(&arc);
+        let file = load(&arc).unwrap();
+        let ask = super::super::read::Unpack::default();
+        assert!(!super::super::read::conflicts(&ix, &x1, &ask).unwrap().is_empty());
+        let e = super::super::extract(file.arc(), &ix, &x1, None, &ask).unwrap_err();
+        assert!(e.contains("already exists"), "{e}");
+        sl(&["x", "--overwrite=skip", s(&arc), s(&x1)]).unwrap();
+        assert_eq!(std::fs::read(xin.join("sub").join("d.txt")).unwrap(), b"mine");
+        // older: the file there is newer than the archived one, so it stays; made older, it is replaced
+        sl(&["x", "--overwrite=older", s(&arc), s(&x1)]).unwrap();
+        assert_eq!(std::fs::read(xin.join("sub").join("d.txt")).unwrap(), b"mine");
+        std::fs::File::options().write(true).open(xin.join("sub").join("d.txt")).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000)).unwrap();
+        sl(&["x", "--overwrite=older", s(&arc), s(&x1)]).unwrap();
+        assert_eq!(std::fs::read(xin.join("sub").join("d.txt")).unwrap(), b"delta");
+        std::fs::write(xin.join("sub").join("d.txt"), b"mine").unwrap();
+        sl(&["x", "--overwrite=rename", "--only=in/sub/d.txt", s(&arc), s(&x1)]).unwrap();
+        assert_eq!(std::fs::read(xin.join("sub").join("d.txt")).unwrap(), b"mine");
+        assert_eq!(std::fs::read(xin.join("sub").join("d (2).txt")).unwrap(), b"delta");
+        sl(&["x", "--overwrite=always", "--only=in/sub/d.txt", s(&arc), s(&x1)]).unwrap();
+        assert_eq!(std::fs::read(xin.join("sub").join("d.txt")).unwrap(), b"delta");
+
+        // --- wildcards when unpacking
+        let x2 = dir.join("x2");
+        sl(&["x", "--only=*.txt", "--links=none", s(&arc), s(&x2)]).unwrap();
+        assert!(x2.join("in").join("sub").join("d.txt").is_file() && !x2.join("in").join("b.pdf").exists() && !x2.join("in").join("sub").join("c.tmp").exists());
+        assert!(sl(&["x", "--only=*.nothing", s(&arc), s(&dir.join("x3"))]).unwrap_err().contains("not in the archive"));
+
+        // --- earlier versions
+        std::fs::write(inp.join("b.pdf"), b"%PDF-1.4 second").unwrap();
+        sl(&["a", "--versions=2", "--streams", s(&arc), s(&inp)]).unwrap();
+        assert!(shown(&arc).contains(&"in/b.pdf;1".to_string()), "{:?}", shown(&arc));
+        for k in 3..6 {
+            std::fs::write(inp.join("b.pdf"), format!("%PDF-1.4 version {k}")).unwrap();
+            sl(&["a", "--versions=2", "--streams", s(&arc), s(&inp)]).unwrap();
+        }
+        let v: Vec<String> = shown(&arc).into_iter().filter(|n| n.starts_with("in/b.pdf")).collect();
+        assert_eq!(v, ["in/b.pdf", "in/b.pdf;3", "in/b.pdf;4"], "the newest two kept");
+        // `l -v` says what each line is (front ends do not guess from the name)
+        let ix = index_of(&arc);
+        let kind = |name: &str| ix.entries.iter().find(|e| e.shown() == name).map(detail_kind);
+        assert_eq!((kind("in/b.pdf"), kind("in/b.pdf;3")), (Some('F'), Some('V')));
+        if cfg!(windows) {
+            let st = ix.entries.iter().find(|e| e.stream.is_some()).expect("a stream was stored");
+            assert_eq!(detail_kind(st), 'S');
+        }
+        // the same file again makes no version
+        sl(&["a", "--versions=2", "--streams", s(&arc), s(&inp)]).unwrap();
+        assert_eq!(shown(&arc).iter().filter(|n| n.starts_with("in/b.pdf")).count(), 3);
+        let x4 = dir.join("x4");
+        sl(&["x", "--versions", "--only=in/b.pdf", s(&arc), s(&x4)]).unwrap();
+        assert_eq!(std::fs::read(x4.join("in").join("b.pdf;4")).unwrap(), b"%PDF-1.4 version 4");
+        assert_eq!(std::fs::read(x4.join("in").join("b.pdf")).unwrap(), b"%PDF-1.4 version 5");
+        let x5 = dir.join("x5");
+        sl(&["x", "--only=in/b.pdf;3", s(&arc), s(&x5)]).unwrap();
+        assert!(x5.join("in").join("b.pdf;3").is_file() && !x5.join("in").join("b.pdf").exists());
+        sl(&["rm", s(&arc), "in/b.pdf;3"]).unwrap();
+        assert_eq!(shown(&arc).iter().filter(|n| n.starts_with("in/b.pdf")).count(), 2);
+
+        // --- update modes
+        std::fs::write(inp.join("new.txt"), b"new").unwrap();
+        sl(&["a", "--update=fresh", "--streams", s(&arc), s(&inp)]).unwrap();
+        assert!(!shown(&arc).contains(&"in/new.txt".to_string()));
+        sl(&["a", "--update=newer", "--streams", s(&arc), s(&inp)]).unwrap();
+        assert!(shown(&arc).contains(&"in/new.txt".to_string()));
+        std::fs::remove_file(inp.join("sub").join("c.tmp")).unwrap();
+        let before = index_of(&arc).entries.len();
+        sl(&["a", "--update=sync", "--streams", s(&arc), s(&inp)]).unwrap();
+        let after = shown(&arc);
+        assert!(!after.contains(&"in/sub/c.tmp".to_string()) && after.contains(&"in/sub/d.txt".to_string()));
+        assert_eq!(after.len(), before - 1);
+        let e = sl(&["a", "--update=newer", s(&dir.join("none.sloot")), s(&inp)]).unwrap_err();
+        assert!(e.contains("does not exist"), "{e}");
+
+        // --- masks and dates
+        std::fs::write(inp.join("sub").join("c.tmp"), b"scratch").unwrap();
+        let m = dir.join("m.sloot");
+        sl(&["a", "--exclude=*.tmp", "--include=*.txt", "--links=skip", s(&m), s(&inp)]).unwrap();
+        // (links left out; the second name of a hard link is then a file of its own)
+        assert_eq!(shown(&m), ["in", "in/a.txt", "in/h.txt", "in/new.txt", "in/sub", "in/sub/d.txt"]);
+        assert!(index_of(&m).entries.iter().all(|e| e.link.is_none()));
+        // a name without a wildcard: never read as a path, left out at any depth
+        let n = dir.join("n.sloot");
+        sl(&["a", "--exclude-name=D.txt", "--exclude-name=*.tmp", "--include=*.txt", "--links=skip", s(&n), s(&inp)]).unwrap();
+        let want: &[&str] = if cfg!(windows) { &["in", "in/a.txt", "in/h.txt", "in/new.txt"] } else { &["in", "in/a.txt", "in/h.txt", "in/new.txt", "in/sub", "in/sub/d.txt"] };
+        assert_eq!(shown(&n), want);
+        assert!(sl(&["a", "--exclude-name=", s(&n), s(&inp)]).is_err());
+        let d = dir.join("d.sloot");
+        assert!(sl(&["a", "--newer=1d", s(&d), s(&inp.join("b.pdf"))]).is_ok());
+        assert_eq!(sl(&["a", "--older=1d", s(&d), s(&inp.join("new.txt"))]).unwrap_err(), "nothing to add");
+
+        // --- split archive
+        let mut x = 0x9e37_79b9u32;
+        let big: Vec<u8> = (0..400_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        std::fs::write(inp.join("noise.bin"), &big).unwrap();
+        let v = dir.join("v.sloot");
+        sl(&["a", "--volume=100K", s(&v), s(&inp.join("noise.bin"))]).unwrap();
+        assert!(!v.exists() && dir.join("v.part1.sloot").exists() && dir.join("v.part4.sloot").exists() && !dir.join("v.part5.sloot").exists());
+        let x6 = dir.join("x6");
+        sl(&["x", s(&dir.join("v.part2.sloot")), s(&x6)]).unwrap();
+        assert_eq!(std::fs::read(x6.join("noise.bin")).unwrap(), big);
+        sl(&["t", s(&v)]).unwrap();
+        assert!(sl(&["rm", s(&v), "noise.bin"]).unwrap_err().contains("split archive"));
+        assert!(sl(&["a", s(&v), s(&inp.join("new.txt"))]).unwrap_err().contains("split archive"));
+
+        // --- one archive per input, names with the date
+        let each = dir.join("each");
+        sl(&["a", "--each", s(&each), s(&inp.join("b.pdf")), s(&inp.join("sub"))]).unwrap();
+        assert!(each.join("b.pdf.sloot").is_file() && each.join("sub.sloot").is_file());
+        sl(&["a", "--each", s(&each.join("{stem} {date}.sloot")), s(&inp.join("b.pdf"))]).unwrap();
+        let (y, mo, da, ..) = crate::localtime::local_now();
+        assert!(each.join(format!("b {y:04}-{mo:02}-{da:02}.sloot")).is_file());
+        for c in ["c1", "c2"] {
+            std::fs::create_dir_all(dir.join(c)).unwrap();
+            std::fs::write(dir.join(c).join("b.pdf"), c).unwrap();
+        }
+        let e = sl(&["a", "--each", s(&each.join("{name}.sloot")), s(&dir.join("c1").join("b.pdf")), s(&dir.join("c2").join("b.pdf"))]).unwrap_err();
+        assert!(e.contains("same archive"), "{e}");
+        assert!(sl(&["a", s(&dir.join("{name}.sloot")), s(&inp.join("b.pdf"))]).unwrap_err().contains("--each"));
+
+        // --- options that go with another command
+        assert!(sl(&["x", "--move", s(&arc)]).unwrap_err().contains("goes with `a`"));
+        assert!(sl(&["a", "--overwrite=skip", s(&arc), s(&inp)]).unwrap_err().contains("goes with `x`"));
+
+        // --- delete after archiving, newest time
+        let mv = dir.join("mv");
+        std::fs::create_dir_all(mv.join("deep")).unwrap();
+        std::fs::write(mv.join("one.txt"), b"one").unwrap();
+        std::fs::write(mv.join("deep").join("two.txt"), b"two").unwrap();
+        std::fs::File::options().write(true).open(mv.join("one.txt")).unwrap().set_modified(t).unwrap();
+        std::fs::File::options().write(true).open(mv.join("deep").join("two.txt")).unwrap().set_modified(t).unwrap();
+        let ma = dir.join("mv.sloot");
+        sl(&["a", "--move", "--archive-time=newest", s(&ma), s(&mv)]).unwrap();
+        assert!(!mv.exists(), "the folder went with its files");
+        assert_eq!(std::fs::metadata(&ma).unwrap().modified().unwrap(), t);
+        sl(&["x", s(&ma), s(&dir.join("x7"))]).unwrap();
+        assert_eq!(std::fs::read(dir.join("x7").join("mv").join("deep").join("two.txt")).unwrap(), b"two");
+        // with --links=follow, a file reached through a junction is archived but not deleted: it lies elsewhere
+        let (mj, far) = (dir.join("mj"), dir.join("far"));
+        std::fs::create_dir_all(&mj).unwrap();
+        std::fs::create_dir_all(&far).unwrap();
+        std::fs::write(mj.join("own.txt"), b"own").unwrap();
+        std::fs::write(far.join("precious.txt"), b"keep").unwrap();
+        let far_abs = std::fs::canonicalize(&far).unwrap().to_string_lossy().trim_start_matches(r"\\?\").replace('\\', "/");
+        if super::super::fsx::make_link(&mj.join("j"), super::super::fsx::JUNCTION, &far_abs).is_ok() {
+            sl(&["a", "--move", "--links=follow", s(&dir.join("mj.sloot")), s(&mj)]).unwrap();
+            assert!(!mj.join("own.txt").exists(), "its own file went");
+            assert_eq!(std::fs::read(far.join("precious.txt")).unwrap(), b"keep");
+        }
+        // a file with a stream that was not archived (no --streams) stays, so the stream is not lost
+        #[cfg(windows)]
+        {
+            let ms = dir.join("ms");
+            std::fs::create_dir_all(&ms).unwrap();
+            std::fs::write(ms.join("f.txt"), b"body").unwrap();
+            std::fs::write(ms.join("f.txt:notes"), b"side").unwrap();
+            std::fs::write(ms.join("g.txt"), b"plain").unwrap();
+            sl(&["a", "--move", s(&dir.join("ms.sloot")), s(&ms)]).unwrap();
+            assert!(!ms.join("g.txt").exists());
+            assert_eq!(std::fs::read(ms.join("f.txt:notes")).unwrap(), b"side");
+        }
+
+        *CHANGING.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

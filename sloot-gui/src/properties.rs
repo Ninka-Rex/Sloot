@@ -340,6 +340,13 @@ fn profile_parts(h: &Header) -> (Row, Option<String>) {
 fn folder_summary(i: &Info<'_>, l: &Listing, coded: Option<Row>) -> Summary {
     let packed = l.packed.max(i.file_size);
     let mut contents = vec![item("Files", count(l.files())), item("Folders", count(l.folders()))];
+    let versions = l.versions();
+    if versions > 0 {
+        contents.push(item("Earlier versions", count(versions)));
+    }
+    if l.streams > 0 {
+        contents.push(item("File streams", count(l.streams)));
+    }
     if let Some(s) = l.stored {
         contents.push(item("After dedup", style::size(s)));
     }
@@ -355,8 +362,17 @@ fn folder_summary(i: &Info<'_>, l: &Listing, coded: Option<Row>) -> Summary {
         Some(r) => format!("folder, build {r}"),
         None => "folder".to_string(),
     })];
+    if let Some(n) = l.parts {
+        archive.push(item("Parts", count(n as usize)));
+    }
     if let Some(b) = l.blocks {
         archive.push(item("Blocks", count(b as usize)));
+    }
+    if let Some((made, changed)) = &l.made {
+        archive.push(item("Made", format!("{made} UTC")));
+        if changed != made {
+            archive.push(item("Changed", format!("{changed} UTC")));
+        }
     }
     archive.push(profile);
     archive.push(item("Recovery", l.recovery.as_deref().map(|e| e.trim_start_matches("recovery record: ")).unwrap_or("none")));
@@ -494,9 +510,6 @@ fn advanced(ui: &mut Ui, archive_knobs: Option<String>, settings: &mut Settings)
     });
     changed
 }
-
-/// One tight row: the name on the left, the value on the right.
-
 
 /// Cut a long text to `max` characters with "..." at the end.
 fn shorten(s: &str, max: usize) -> String {

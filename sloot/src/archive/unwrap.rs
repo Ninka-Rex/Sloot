@@ -100,21 +100,134 @@ pub(super) fn zip_fields(f: &mut [u8], segs: &[(usize, usize, u32, usize)], flag
 
 /// Split a file into units (see the module text). Returns the recipe and the units in recipe order. Derivable
 /// fields are blanked first (derive/): recipe `[2] recon_len:var recon` in front of the recipe of the blanked file.
+#[cfg(test)]
 pub(super) fn explode(data: &[u8], ext: &str, zip: bool) -> (Vec<u8>, Vec<Unit>) {
+    let (recipe, units, _) = explode_b(data, ext, zip);
+    (recipe, units)
+}
+
+/// Most bytes of derived fields kept for the quick check (`implode_check_b`); a file with more is rebuilt whole.
+const BLANK_MAX: usize = 256 << 20;
+
+/// Where a file with derived fields differs from its blanked copy (same length and layout, see `derive`): runs of
+/// (offset, the blanked copy's bytes), in order. Kept for the quick check in place of a whole copy of the file
+/// (exp 255: a 3 GB disc image would have needed a 3 GB copy, so files over 256 MB were rebuilt whole).
+pub(super) struct Blank(Vec<(usize, Vec<u8>)>);
+
+impl Blank {
+    /// The runs where `blank` differs from `data` (runs closer than 16 bytes are joined), or None past `BLANK_MAX`.
+    fn diff(data: &[u8], blank: &[u8]) -> Option<Blank> {
+        if data.len() != blank.len() {
+            return None;
+        }
+        let mut runs: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut kept = 0usize;
+        let mut i = 0;
+        const STEP: usize = 64;
+        while i < data.len() {
+            let e = (i + STEP).min(data.len());
+            if data[i..e] == blank[i..e] {
+                i = e;
+                continue;
+            }
+            for k in i..e {
+                if data[k] != blank[k] {
+                    match runs.last_mut() {
+                        Some((o, v)) if k - (*o + v.len()) < 16 => {
+                            let from = *o + v.len();
+                            v.extend_from_slice(&blank[from..=k]);
+                            kept += k + 1 - from;
+                        }
+                        _ => {
+                            runs.push((k, vec![blank[k]]));
+                            kept += 1;
+                        }
+                    }
+                }
+            }
+            if kept > BLANK_MAX {
+                return None;
+            }
+            i = e;
+        }
+        Some(Blank(runs))
+    }
+}
+
+/// What the check expects a file (or its blanked copy) to hold, for `implode_inner`.
+#[derive(Clone, Copy)]
+pub(super) enum Expect<'a> {
+    Bytes(&'a [u8]),
+    /// the file's bytes with the runs of its blanked copy over them
+    Patched(&'a [u8], &'a Blank),
+}
+
+impl<'a> Expect<'a> {
+    /// Bytes `lo..hi`, or None past the end.
+    fn get(&self, lo: usize, hi: usize) -> Option<std::borrow::Cow<'a, [u8]>> {
+        use std::borrow::Cow;
+        match *self {
+            Expect::Bytes(b) => b.get(lo..hi).map(Cow::Borrowed),
+            Expect::Patched(b, runs) => {
+                let s = b.get(lo..hi)?;
+                // the first run that ends after `lo`
+                let first = runs.0.partition_point(|(o, v)| o + v.len() <= lo);
+                let mut out: Option<Vec<u8>> = None;
+                for (o, v) in &runs.0[first..] {
+                    if *o >= hi {
+                        break;
+                    }
+                    let w = out.get_or_insert_with(|| s.to_vec());
+                    let (a, z) = ((*o).max(lo), (o + v.len()).min(hi));
+                    w[a - lo..z - lo].copy_from_slice(&v[a - o..z - o]);
+                }
+                Some(out.map_or(Cow::Borrowed(s), Cow::Owned))
+            }
+        }
+    }
+
+    /// Is `d` exactly these bytes?
+    fn equals(&self, d: &[u8]) -> bool {
+        match *self {
+            Expect::Bytes(b) => b == d,
+            Expect::Patched(b, runs) => {
+                if b.len() != d.len() {
+                    return false;
+                }
+                let mut at = 0;
+                for (o, v) in &runs.0 {
+                    if b[at..*o] != d[at..*o] || v[..] != d[*o..o + v.len()] {
+                        return false;
+                    }
+                    at = o + v.len();
+                }
+                b[at..] == d[at..]
+            }
+        }
+    }
+}
+
+/// `explode`, and where the file's derived fields were blanked when there were any (for `implode_check_b`).
+pub(super) fn explode_b(data: &[u8], ext: &str, zip: bool) -> (Vec<u8>, Vec<Unit>, Option<Blank>) {
     if crate::knobs::cfg().unpack {
         if let Some((plain, recon)) = crate::derive::analyse(data) {
             let (inner, mut units) = explode_inner(&plain, ext, zip);
             for u in units.iter_mut().filter(|u| u.depth == 0) {
                 u.depth |= crate::container::DERIVED; // a whole file: not through the derivers again
             }
+            // (kept for the check only when it has streams to look up: the fields only, not a copy of the file,
+            // which for a 3 GB disc image already peaking at 13.5 GB under high was not acceptable)
+            let blank = if inner.is_empty() { None } else { Blank::diff(data, &plain) };
+            drop(plain);
             let mut recipe = vec![2u8];
             put_var(&mut recipe, recon.len() as u64);
             recipe.extend_from_slice(&recon);
             recipe.extend_from_slice(&inner);
-            return (recipe, units);
+            return (recipe, units, blank);
         }
     }
-    explode_inner(data, ext, zip)
+    let (recipe, units) = explode_inner(data, ext, zip);
+    (recipe, units, None)
 }
 
 pub(super) fn explode_inner(data: &[u8], ext: &str, zip: bool) -> (Vec<u8>, Vec<Unit>) {
@@ -251,11 +364,37 @@ pub(super) fn implode_parts(parts: &[&[u8]], recipe: &[u8]) -> Result<Vec<u8>, S
 
 /// Is `implode_parts(parts, recipe)` the file `expect`? Embedded streams rebuilt and checked while packing are
 /// compared by their hash with `expect` at their place instead of being rebuilt again (exp 228).
+#[cfg(test)]
 pub(super) fn implode_check(parts: &[&[u8]], recipe: &[u8], expect: &[u8]) -> bool {
+    implode_check_b(parts, recipe, expect, None)
+}
+
+/// `implode_check`; `blank`: the file with its derivable fields blanked (`explode_b`). With it, a file with derived
+/// fields (every PNG: its chunk CRCs) gets the same shortcut (exp 247: before, its streams were all deflated again,
+/// 3.7 s for one 19 MB PNG, on one core at the end of the unwrapping). Without it, or when that does not match, the
+/// whole file is rebuilt.
+pub(super) fn implode_check_b(parts: &[&[u8]], recipe: &[u8], expect: &[u8], blank: Option<&Blank>) -> bool {
     if recipe.first() == Some(&2) {
+        if let Some(b) = blank {
+            if check_derived(parts, recipe, expect, b) == Ok(true) {
+                return true;
+            }
+        }
         return implode_parts(parts, recipe).map(|d| d == expect).unwrap_or(false);
     }
-    implode_inner(parts, recipe, Some(expect)).map(|d| d == expect).unwrap_or(false)
+    implode_inner(parts, recipe, Some(Expect::Bytes(expect))).map(|d| d == expect).unwrap_or(false)
+}
+
+/// The quick check of a file with derived fields (recipe kind 2): the blanked file is rebuilt with the shortcut for
+/// streams rebuilt before, read against `expect` with the blanked fields `b` over it, then the fields are derived.
+fn check_derived(parts: &[&[u8]], recipe: &[u8], expect: &[u8], b: &Blank) -> Result<bool, String> {
+    let mut r = Rd::new(recipe.get(1..).ok_or("empty recipe")?);
+    let n = r.var()? as usize;
+    let recon = r.bytes(n)?;
+    let rest = &recipe[recipe.len() - r.rest()..];
+    let b = Expect::Patched(expect, b);
+    let inner = implode_inner(parts, rest, Some(b))?;
+    Ok(b.equals(&inner) && crate::derive::rebuild(&inner, recon)? == expect)
 }
 
 /// Reads consecutive pieces out of a list of buffers.
@@ -304,7 +443,7 @@ pub(super) fn cross_recipe(kind: u8, src: &str) -> Vec<u8> {
 
 /// Every file whose recipe points at another entry still has it (`replaced`: paths given new content).
 pub(super) fn check_sources(entries: &[Entry], replaced: Option<(&std::collections::HashSet<String>, usize)>) -> Result<(), String> {
-    let have: std::collections::HashSet<&str> = entries.iter().filter(|e| !e.dir).map(|e| e.path.as_str()).collect();
+    let have: std::collections::HashSet<&str> = entries.iter().filter(|e| e.is_file()).map(|e| e.path.as_str()).collect();
     for (k, e) in entries.iter().enumerate() {
         if let Some((_, src)) = cross_of(&e.recipe) {
             if !have.contains(src) {
@@ -323,10 +462,11 @@ pub(super) fn check_sources(entries: &[Entry], replaced: Option<(&std::collectio
 /// Files of the set that are computed from another one (git `.idx` / `.rev` next to their `.pack`): recipe or None.
 pub(super) fn cross_derive(entries: &[Entry], data: &[Vec<u8>], twin: &[Option<usize>]) -> Vec<Option<Vec<u8>>> {
     let mut out: Vec<Option<Vec<u8>>> = vec![None; entries.len()];
-    let pos: HashMap<&str, usize> = entries.iter().enumerate().filter(|(_, e)| !e.dir).map(|(k, e)| (e.path.as_str(), k)).collect();
+    // (streams and links share their file's path: only files are sources or computed)
+    let pos: HashMap<&str, usize> = entries.iter().enumerate().filter(|(_, e)| e.is_file()).map(|(k, e)| (e.path.as_str(), k)).collect();
     let mut groups: HashMap<usize, Vec<(usize, u8)>> = HashMap::new();
     for (i, e) in entries.iter().enumerate() {
-        if e.dir || twin[i].is_some() || data[i].is_empty() {
+        if !e.is_file() || e.link.is_some() || twin[i].is_some() || data[i].is_empty() {
             continue;
         }
         if let Some((kind, src)) = crate::derive::git::source_of(&e.path) {
@@ -353,7 +493,7 @@ pub(super) fn cross_derive(entries: &[Entry], data: &[Vec<u8>], twin: &[Option<u
 }
 
 /// `expect`: the file this should give (the check while packing), for `implode_check`.
-pub(super) fn implode_inner(parts: &[&[u8]], recipe: &[u8], expect: Option<&[u8]>) -> Result<Vec<u8>, String> {
+pub(super) fn implode_inner(parts: &[&[u8]], recipe: &[u8], expect: Option<Expect>) -> Result<Vec<u8>, String> {
     if recipe.is_empty() {
         return Ok(parts.concat());
     }
@@ -419,8 +559,8 @@ pub(super) fn implode_inner(parts: &[&[u8]], recipe: &[u8], expect: Option<&[u8]
         out.extend_from_slice(&main[m..m + gap]);
         let z = match (b, expect) {
             // the bytes the file has here, when they are what this stream rebuilt before; else rebuilt now
-            (Some((h, l)), Some(e)) => match e.get(out.len()..out.len() + l) {
-                Some(s) if crate::precomp::rebuilt_hash(s) == h => Ok(s.to_vec()),
+            (Some((h, l)), Some(e)) => match e.get(out.len(), out.len() + l) {
+                Some(s) if crate::precomp::rebuilt_hash(&s) == h => Ok(s.into_owned()),
                 _ => crate::precomp::rebuild(plain, recon),
             },
             _ => z,
@@ -441,4 +581,98 @@ pub(super) fn implode_inner(parts: &[&[u8]], recipe: &[u8], expect: Option<&[u8]
     out.extend_from_slice(&main[mp..]);
     zip_fields(&mut out, &zs, &mut zflags, true);
     Ok(out)
+}
+
+#[cfg(test)]
+mod blank_tests {
+    use super::*;
+
+    /// The file plus the runs where its blanked copy differs reads exactly as the blanked copy, at any range (exp 255).
+    #[test]
+    fn blank_runs_read_as_the_copy() {
+        let mut s = 7u64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let data: Vec<u8> = (0..200_000).map(|_| rnd() as u8 | 1).collect();
+        let mut blank = data.clone();
+        // fields: zeroed or changed, single bytes, near each other, at both ends
+        for f in [0usize, 1, 63, 64, 65, 100, 110, 4096, 150_000, 199_999] {
+            blank[f] = 0;
+        }
+        for _ in 0..300 {
+            let at = rnd() as usize % (data.len() - 8);
+            for k in 0..(rnd() as usize % 8 + 1) {
+                blank[at + k] = blank[at + k].wrapping_add(1);
+            }
+        }
+        let b = Blank::diff(&data, &blank).unwrap();
+        let e = Expect::Patched(&data, &b);
+        assert!(e.equals(&blank));
+        assert!(!e.equals(&data));
+        for _ in 0..20_000 {
+            let lo = rnd() as usize % data.len();
+            let hi = lo + rnd() as usize % 600;
+            assert_eq!(e.get(lo, hi).as_deref(), blank.get(lo..hi), "{lo}..{hi}");
+        }
+        assert!(Blank::diff(&data, &data).unwrap().0.is_empty());
+    }
+
+    /// A file with derived fields and zlib streams passes the quick check itself (not only the whole rebuild after
+    /// it), and a changed byte anywhere still fails it (exp 255).
+    #[test]
+    fn derived_file_passes_the_quick_check() {
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::Write;
+        crate::precomp::remember_rebuilds();
+        let mut d = b"%PDF-1.4
+".to_vec();
+        let mut offs = Vec::new();
+        for k in 1..=3u32 {
+            offs.push(d.len());
+            let text: Vec<u8> = (0..3000u32).flat_map(|i| format!("{k} line {i}, {} ", i * 7 % 13).into_bytes()).collect();
+            let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+            z.write_all(&text).unwrap();
+            let z = z.finish().unwrap();
+            d.extend_from_slice(format!("{k} 0 obj
+<< /Length {} /Filter /FlateDecode >>
+stream
+", z.len()).as_bytes());
+            d.extend_from_slice(&z);
+            d.extend_from_slice(b"
+endstream
+endobj
+");
+        }
+        let x = d.len();
+        d.extend_from_slice(b"xref
+0 4
+0000000000 65535 f 
+");
+        for o in &offs {
+            d.extend_from_slice(format!("{o:010} 00000 n 
+").as_bytes());
+        }
+        d.extend_from_slice(format!("trailer
+<< /Size 4 >>
+startxref
+{x}
+%%EOF
+").as_bytes());
+        let (recipe, units, blank) = explode_b(&d, "pdf", true);
+        assert_eq!(recipe.first(), Some(&2), "derived fields found");
+        let blank = blank.expect("streams to look up");
+        assert!(!blank.0.is_empty());
+        let parts: Vec<&[u8]> = units.iter().map(|u| &u.data[..]).collect();
+        assert_eq!(check_derived(&parts, &recipe, &d, &blank), Ok(true));
+        assert!(implode_check_b(&parts, &recipe, &d, Some(&blank)));
+        for k in [3, offs[1] + 100, x + 30, d.len() - 3] {
+            let mut bad = d.clone();
+            bad[k] ^= 1;
+            assert!(!implode_check_b(&parts, &recipe, &bad, Some(&blank)), "a change at {k} is seen");
+        }
+    }
 }

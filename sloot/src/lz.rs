@@ -445,6 +445,16 @@ pub struct Far {
 }
 
 const FAR_STEP: usize = 8;
+
+/// log2 of the far-match table's entries for `len` bytes: two a step, at most 2^28.
+fn far_bits(len: usize) -> u32 {
+    ((len / FAR_STEP * 2).max(1 << 12).next_power_of_two().trailing_zeros()).min(28)
+}
+
+/// Memory of the far-match table for `len` bytes (4 bytes an entry; at most 1 GB).
+pub(crate) fn far_mem(len: usize) -> u64 {
+    4u64 << far_bits(len)
+}
 const FAR_MIN: usize = 12; // shortest match worth a far distance
 
 impl Far {
@@ -454,7 +464,7 @@ impl Far {
     }
     pub fn build(d: &[u8], threads: usize) -> Far {
         use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-        let bits = ((d.len() / FAR_STEP * 2).max(1 << 12).next_power_of_two().trailing_zeros()).min(28);
+        let bits = far_bits(d.len());
         let f = Far { t: (0..1usize << bits).map(|_| AtomicU32::new(u32::MAX)).collect(), bits, step: 0 };
         let slots = d.len().saturating_sub(7).div_ceil(FAR_STEP);
         let per = slots.div_ceil(threads.max(1)).max(1);

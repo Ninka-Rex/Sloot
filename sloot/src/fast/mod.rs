@@ -30,7 +30,7 @@ use contexts::*;
 use fork::*;
 use mixer::*;
 pub use fork::{stag_compress, stag_decompress, stag_mem, stag_mem_params, stag_members, STAG_SHAPE};
-pub use helper::{ens_tbits, without_helper};
+pub use helper::{ens_tbits, in_piece, without_helper};
 use helper::*;
 
 use crate::cm::coder::{Decoder, Encoder};
@@ -88,7 +88,7 @@ const TXN: usize = 3;
 /// The match model's key length.
 const MINLEN: usize = 6;
 /// A stream of at least this many bytes may get the ensemble helper.
-const ENS_MIN: usize = 8 << 20;
+pub(crate) const ENS_MIN: usize = 8 << 20;
 /// Merge rounds of a copy-on-write fork.
 const MERGE_ROUNDS: usize = 255;
 /// `ext` bit: the expected next byte of a wiki link label (`LinkRule`).
@@ -243,11 +243,23 @@ pub(crate) fn tbits_for(lvl: u8, len: usize) -> u8 {
 /// outside the memory pool) and not other kinds (not measured). `tbits_for` stays as it is: the main model sizes a
 /// fast sub-model with it and stores nothing.
 pub(crate) fn tbits_stream(lvl: u8, len: usize, img: Option<(usize, usize)>) -> u8 {
+    tbits_stream_for(crate::knobs::cfg(), lvl, len, img)
+}
+
+pub(crate) fn tbits_stream_for(s: &crate::knobs::Settings, lvl: u8, len: usize, img: Option<(usize, usize)>) -> u8 {
+    // A `tables` setting above the default (2 GB) is used as it is: the table is that size (16 bytes a bucket, so
+    // 4 GB = 2^28 buckets, 8 GB = 2^29), whatever the stream. Pieces of a long stream (`without_helper`) too: the
+    // memory pool holds them back when the machine has less.
+    if s.tables_mb > 2048 {
+        return s.fast_table_bits() as u8;
+    }
     let kind_ok = matches!(img, None | Some((_, 0x43 | 0x4E | 0x57)));
     if !kind_ok || NO_ENS.with(|f| f.get()) {
         return tbits_for(lvl, len);
     }
     let (want, cap) = if lvl == 1 { (len * 2, 24) } else { (len << 3, 26) };
+    // (and no more than the `tables` setting allows: the default, 2 GB = 2^27 buckets, is above both caps)
+    let cap = cap.min(s.fast_table_bits());
     want.max(1 << 12).next_power_of_two().trailing_zeros().clamp(12, cap) as u8
 }
 
@@ -301,7 +313,7 @@ fn dec_k<const V: bool>(m: &mut Model, d: &mut Decoder, out: &mut Vec<u8>, n: us
 v3fn!(fn dec_loop(m: &mut Model, d: &mut Decoder, out: &mut Vec<u8>, n: usize) => dec_k);
 
 /// Models coding at once (exp 217): every block of a folder archive may cut its stream into pieces coded on
-/// `jobs_for(true)` threads, and many blocks run side by side, so 8 blocks made 64 models (a table of up to 256 MB
+/// `light_jobs()` threads, and many blocks run side by side, so 8 blocks made 64 models (a table of up to 256 MB
 /// each, plus buffers) while the memory plan counted 8: sloot-lab with `ablk=256` reached 28 GB in 26 s (and,
 /// with the bitcode bug, 180 GB). A coder takes a slot for the length of its model, never while it waits for
 /// others, so the count of live models stays at the core count and nothing can deadlock. The output is unchanged.
@@ -310,19 +322,39 @@ v3fn!(fn dec_loop(m: &mut Model, d: &mut Decoder, out: &mut Vec<u8>, n: usize) =
 /// (`archive::light_budget`, less what the memory pool holds) waits for another to finish; one alone always runs.
 static SLOTS: (std::sync::Mutex<(usize, u64)>, std::sync::Condvar) = (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
 
+/// What the fast engine's live models hold (for the memory pool, which counts them too). Kept apart from `SLOTS`
+/// and read without its lock: the pool asks with its own lock held, and `coder_slot` asks the pool with this one
+/// held, so taking both would let each wait for the other for ever.
+static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Models alive now (as `SLOTS` counts them, read without its lock: `helper::helper_slot`).
+static CODERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Models of `SLOTS` coding right now. (A staggered fork's members are not counted: with threads=2, High on 48 MB
+/// of text was 76 s with a helper thread beside each member and 82 s with them in line, same bytes.)
+pub(super) fn coders() -> usize {
+    CODERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn held() -> u64 {
+    HELD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// One live model's share of `SLOTS`: its bytes.
 struct CoderSlot(u64);
 
 fn coder_slot(mem: u64) -> CoderSlot {
-    let cap = crate::archive::jobs_for(true).max(1);
-    let budget = crate::archive::light_budget();
+    let cap = crate::archive::light_jobs().max(1);
     let mut g = SLOTS.0.lock().unwrap();
-    // (waits only while another coder is alive: that one never waits, so it ends and wakes this one)
-    while g.0 >= cap || (g.0 > 0 && g.1 + mem > budget.saturating_sub(crate::archive::pool_used())) {
-        g = SLOTS.1.wait(g).unwrap();
+    // (waits only while another coder is alive: that one never waits, so it ends and wakes this one; the budget is
+    // read afresh every half second, as memory other programs free or take changes it)
+    while g.0 >= cap || (g.0 > 0 && g.1 + mem > crate::archive::light_budget().saturating_sub(crate::archive::pool_used())) {
+        g = SLOTS.1.wait_timeout(g, std::time::Duration::from_millis(500)).unwrap().0;
     }
     g.0 += 1;
     g.1 += mem;
+    HELD.store(g.1, std::sync::atomic::Ordering::Relaxed);
+    CODERS.store(g.0, std::sync::atomic::Ordering::Relaxed);
     CoderSlot(mem)
 }
 
@@ -331,6 +363,8 @@ impl Drop for CoderSlot {
         let mut g = SLOTS.0.lock().unwrap();
         g.0 -= 1;
         g.1 -= self.0;
+        HELD.store(g.1, std::sync::atomic::Ordering::Relaxed);
+        CODERS.store(g.0, std::sync::atomic::Ordering::Relaxed);
         drop(g);
         // (all: waiting coders differ in size)
         SLOTS.1.notify_all();
@@ -340,7 +374,12 @@ impl Drop for CoderSlot {
 /// Rough memory of one model of level `lvl` with 2^`tb` buckets on `len` bytes: bucket table, match table, history,
 /// maps and mixers, and the ensemble helper's table where one runs.
 pub fn model_mem(lvl: u8, tb: u8, len: usize) -> u64 {
-    let ens = if lvl == 2 && crate::knobs::cfg().word_helper && len >= ENS_MIN { (16u64 << tb.min(27)) + (64 << 20) } else { 0 };
+    model_mem_for(crate::knobs::cfg(), lvl, tb, len)
+}
+
+pub(crate) fn model_mem_for(s: &crate::knobs::Settings, lvl: u8, tb: u8, len: usize) -> u64 {
+    // (the helper: its table, its match table (at most 64 MB) and its own copy of the stream, `word::WordModel::new`)
+    let ens = if lvl == 2 && s.word_helper && len >= ENS_MIN { (16u64 << tb.min(27)) + (64 << 20) + len as u64 } else { 0 };
     (16u64 << tb) + (4u64 << (tb as u64).saturating_sub(1).clamp(16, 24)) + len as u64 + (256 << 20) + ens
 }
 
@@ -376,7 +415,7 @@ pub fn compress(data: &[u8], lvl: u8, img: Option<(usize, usize)>) -> (Vec<u8>, 
 }
 
 pub fn decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<u8>, String> {
-    if params.len() != PARAMS || params[0] != FAST_REV || !(1..=2).contains(&params[1]) || !(12..=28).contains(&params[2]) || params[11] > 1 {
+    if params.len() != PARAMS || params[0] != FAST_REV || !(1..=2).contains(&params[1]) || !(12..=29).contains(&params[2]) || params[11] > 1 {
         return Err("unknown fast-engine parameters".into());
     }
     let ch = params[3] as usize;
@@ -410,6 +449,43 @@ pub fn decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<u8>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A damaged fork member that claims far more than its data can hold is an error, not an allocation of that size.
+    #[test]
+    fn a_fork_member_too_long_for_its_data_is_refused() {
+        let len = u32::MAX as usize;
+        // one member, level 2, 20-bit tables, generic, no cruise; its length; then its coded length (1) and 1 byte
+        let mut params = vec![FAST_REV, 2, 20, 0, 0, 0, 0, 1];
+        params.extend_from_slice(&(len as u32).to_le_bytes());
+        let e = stag_decompress(&params, &[1, 0], len).unwrap_err();
+        assert!(e.contains("corrupt"), "{e}");
+    }
+
+    /// Fast models starting while the memory pool takes and gives (as the BWT or PPMd pieces do beside them) never
+    /// wait for each other for ever: each side reads the other's count without holding its own lock and the other's.
+    #[test]
+    fn slots_and_the_pool_do_not_wait_on_each_other() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for t in 0..8 {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                for _ in 0..2000 {
+                    if t % 2 == 0 {
+                        // one model stays alive, so the next one asks the pool what it holds
+                        let a = coder_slot(1 << 20);
+                        let b = coder_slot(1 << 20);
+                        drop((a, b));
+                    } else {
+                        crate::archive::par_map_mem(&[1 << 20, 1 << 20], |k| k);
+                    }
+                }
+                tx.send(()).unwrap();
+            });
+        }
+        for _ in 0..8 {
+            rx.recv_timeout(std::time::Duration::from_secs(60)).expect("slots and pool waited on each other");
+        }
+    }
     #[test]
     fn staggered_fork_round_trip() {
         let mut d = Vec::new();

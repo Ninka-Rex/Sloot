@@ -112,8 +112,17 @@ pub(super) fn decode_defl(s: &Stream) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// A fast-engine stream by what it holds (`params[3]`) and its level (`params[1]`), named like the main model's
-/// streams: "cm-x86-fast-2". The engine codes text and source code alike, so both are "text".
+/// Names of the three context-mixing engines, lightest first. Used in `sloot info` and the Method column:
+/// `cm-<weight>-<what it holds>`, for example "cm-medium-x86" or "cm-full-text".
+///  - light:  the fast engine at level 1 (Medium profile, and typed data under the LZ profiles)
+///  - medium: the fast engine at level 2 (High profile)
+///  - full:   the full predictor in `model/` (Ultra profile)
+const LIGHT: &str = "cm-light";
+const MEDIUM: &str = "cm-medium";
+const FULL: &str = "cm-full";
+
+/// A fast-engine stream by what it holds (`params[3]`) and its level (`params[1]`): "cm-light-text",
+/// "cm-medium-x86". The engine codes text and source code alike, so both are "text".
 fn fast_name(params: &[u8]) -> String {
     let kind = match params.get(3) {
         Some(1..=4) => "-image",
@@ -128,7 +137,12 @@ fn fast_name(params: &[u8]) -> String {
         Some(0x57) => "-worddict",
         _ => "",
     };
-    format!("cm{kind}-fast-{}", params.get(1).copied().unwrap_or(0))
+    let weight = match params.get(1) {
+        Some(1) => LIGHT,
+        Some(2) => MEDIUM,
+        _ => "cm-fast", // not a level this build writes
+    };
+    format!("{weight}{kind}")
 }
 
 /// Leaf streams of a stream tree: (role, method name, raw bytes, payload bytes). For analysis (`sloot info`).
@@ -152,22 +166,22 @@ pub fn leaves(s: &Stream, role: &str, out: &mut Vec<(String, String, u64, usize)
         M_CM | M_GANG => {
             // the model the params pick
             let model: String = match s.params.len() {
-                8.. => "cm-image".into(),
+                8.. => format!("{FULL}-image"),
                 4 => match s.params[3] {
-                    0xD0 => "cm-jpeg".into(),
-                    0xA3 => "cm-mp3".into(),
-                    0xE2 => "cm-arm64".into(),
-                    0xF0 => "cm-font".into(),
-                    0xB0 => "cm-text".into(),
-                    0xB5 => "cm-code".into(),
-                    0xB7 => "cm-dotnet".into(),
-                    0xB8 => "cm-worddict".into(),
-                    0xBA => "cm-pyc".into(),
-                    0xE0 | 0xE1 => "cm-x86".into(),
-                    _ => "cm".into(),
+                    0xD0 => format!("{FULL}-jpeg"),
+                    0xA3 => format!("{FULL}-mp3"),
+                    0xE2 => format!("{FULL}-arm64"),
+                    0xF0 => format!("{FULL}-font"),
+                    0xB0 => format!("{FULL}-text"),
+                    0xB5 => format!("{FULL}-code"),
+                    0xB7 => format!("{FULL}-dotnet"),
+                    0xB8 => format!("{FULL}-worddict"),
+                    0xBA => format!("{FULL}-pyc"),
+                    0xE0 | 0xE1 => format!("{FULL}-x86"),
+                    _ => FULL.into(),
                 },
-                6 => "cm-audio".into(),
-                _ => "cm".into(),
+                6 => format!("{FULL}-audio"),
+                _ => FULL.into(),
             };
             out.push((role.into(), model, s.raw_len, s.payload.len()))
         }
@@ -209,12 +223,30 @@ pub fn leaves(s: &Stream, role: &str, out: &mut Vec<(String, String, u64, usize)
     Ok(())
 }
 
+/// `decode_stream`, again up to twice on a checksum mismatch: decoding is deterministic, so on a valid archive that
+/// can only be a transient compute fault (said on stderr).
+pub fn decode_retry(s: &Stream) -> Result<Vec<u8>, String> {
+    let mut d = decode_stream(s);
+    for _ in 0..2 {
+        match &d {
+            Err(e) if e.contains("checksum mismatch") => {
+                eprintln!("sloot: {e}; retrying decode");
+                d = decode_stream(s);
+            }
+            _ => break,
+        }
+    }
+    d
+}
+
 pub fn decode_stream(s: &Stream) -> Result<Vec<u8>, String> {
     let _nest = Nest::enter()?;
     // An arithmetic coder with 12 to 16 bit probabilities gives at most about 45,000 bytes for each byte it writes. A
     // header that claims 4 million times its data is damaged or crafted, and without this the decoder would run on
-    // past the end of the data (a coder reads zeros there) until the memory ran out.
-    if matches!(s.method, M_CM | M_GANG | M_FAST) && s.raw_len > (s.payload.len() as u64 + 64) << 22 {
+    // past the end of the data (a coder reads zeros there) until the memory ran out. The big-text fork uses the same
+    // coder, and the BWT codes at least one decision a byte with one, so the bound holds for them too; before, their
+    // decoders reserved what the header claimed (`Vec::with_capacity`, `vec![0; n]`) and a damaged size aborted.
+    if matches!(s.method, M_CM | M_GANG | M_FAST | M_FSTAG | M_BWT) && s.raw_len > (s.payload.len() as u64 + 64) << 22 {
         return Err("damaged stream: its size does not fit its data".into());
     }
     let out = match s.method {
@@ -275,10 +307,18 @@ pub fn decode_stream(s: &Stream) -> Result<Vec<u8>, String> {
             if parts.iter().try_fold(0u64, |a, p| a.checked_add(p.raw_len)) != Some(s.raw_len) {
                 return Err("piece sizes do not add up".into());
             }
-            // pieces of the main model need its memory each: as many at once as fit
-            let weights: Vec<u64> = parts.iter().map(|p| if matches!(p.method, M_CM | M_DEFL | M_ROWS) { crate::archive::block_mem(p.raw_len) } else { 0 }).collect();
+            // pieces of the main model need its memory each, and PPMd pieces theirs (as when packing): as many at once
+            // as fit (fast-engine pieces count their own, `fast::coder_slot`)
+            let weights: Vec<u64> = parts
+                .iter()
+                .map(|p| match p.method {
+                    M_CM | M_DEFL | M_ROWS => crate::archive::block_mem(p.raw_len),
+                    M_PPM => ((crate::ppm::mem_mb(p.raw_len as usize) as u64) << 20) + p.raw_len * 2,
+                    _ => 0,
+                })
+                .collect();
             let d = depth();
-            let done = crate::archive::par_map_mem(&weights, crate::archive::mem_budget(), |k| at_depth(d, || decode_stream(&parts[k])));
+            let done = crate::archive::par_map_mem(&weights, |k| at_depth(d, || decode_stream(&parts[k])));
             let mut out = Vec::with_capacity(crate::container::cap(s.raw_len));
             for d in done {
                 out.extend_from_slice(&d?);
@@ -368,7 +408,7 @@ mod hostile_tests {
 
     #[test]
     fn a_size_that_does_not_fit_the_data_is_refused() {
-        for m in [M_CM, M_GANG, M_FAST] {
+        for m in [M_CM, M_GANG, M_FAST, M_FSTAG, M_BWT] {
             let s = Stream { method: m, params: vec![], raw_len: 1 << 40, crc: 0, payload: vec![0; 8] };
             let e = decode_stream(&s).unwrap_err();
             assert!(e.contains("does not fit"), "{m}: {e}");

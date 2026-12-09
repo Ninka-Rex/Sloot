@@ -3,20 +3,7 @@
 use super::*;
 use std::borrow::Cow;
 
-pub(super) fn decode_retry(s: &Stream) -> Result<Vec<u8>, String> {
-    // decoding is deterministic: a checksum mismatch on a valid archive is a transient compute fault, so retry
-    let mut d = decode_stream(s);
-    for _ in 0..2 {
-        match &d {
-            Err(e) if e.contains("checksum mismatch") => {
-                eprintln!("sloot: {e}; retrying decode");
-                d = decode_stream(s);
-            }
-            _ => break,
-        }
-    }
-    d
-}
+pub(super) use crate::container::decode_retry;
 
 /// The bytes of a block's record.
 pub(super) fn record_bytes<'a>(b: &'a [u8], blk: &Block) -> Result<&'a [u8], String> {
@@ -74,7 +61,12 @@ fn footer_end(b: &[u8]) -> Result<usize, String> {
             return Ok(end);
         }
         let p = end.checked_sub(1).and_then(|e| b[..e].windows(4).rposition(|w| w == END || w == END_SEALED));
-        end = p.ok_or("the end of the archive is missing or damaged")? + 4;
+        end = p.ok_or(match () {
+            _ if b.is_empty() => "the file is empty",
+            // (no footer anywhere, and it does not start as an archive does either)
+            _ if !b.starts_with(MAGIC) => "not a sloot archive",
+            _ => "the end of the archive is missing or damaged",
+        })? + 4;
     }
 }
 
@@ -193,7 +185,7 @@ fn disk_paths(paths: &[(&str, bool)], windows: bool) -> Vec<String> {
     for (p, (_, dir)) in fitted.iter().zip(paths) {
         let mut at = if *dir { p.len() } else { p.rfind('/').unwrap_or(0) };
         while at > 0 {
-            taken.insert(p[..at].to_lowercase());
+            taken.insert(fsx::fold_case(&p[..at]));
             at = p[..at].rfind('/').unwrap_or(0);
         }
     }
@@ -208,7 +200,7 @@ fn disk_paths(paths: &[(&str, bool)], windows: bool) -> Vec<String> {
             let dot = p[name_at..].rfind('.').filter(|&k| k > 0).map_or(p.len(), |k| name_at + k);
             let mut q = p.clone();
             let mut n = 1;
-            while !taken.insert(q.to_lowercase()) {
+            while !taken.insert(fsx::fold_case(&q)) {
                 n += 1;
                 q = format!("{} ({n}){}", &p[..dot], &p[dot..]);
             }
@@ -217,18 +209,71 @@ fn disk_paths(paths: &[(&str, bool)], windows: bool) -> Vec<String> {
         .collect()
 }
 
-/// Unpack every entry below `out`. Returns (files, folders, bytes).
-/// Unpack into `out`. `only` (archive paths as `sloot l` prints them; empty = everything): just those files and
-/// folders (a folder with everything under it), and only the blocks they need are decoded.
-/// `from`: an archive folder the written paths are relative to (empty: whole paths), so entries picked inside a
-/// folder land directly in `out`.
-pub fn extract(b: &[u8], ix: &Index, out: &Path, key: Option<&Key>, acl: bool, only: &[String], from: &str) -> Result<(usize, usize, u64), String> {
-    unpack(b, ix, Some(out), key, acl, only, from, batch_budget())
+/// What to do with a file that is already where an unpacked one goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Overwrite {
+    /// ask (the command line asks once, before anything is written; without a terminal it stops)
+    #[default]
+    Ask,
+    Always,
+    Skip,
+    /// only when the file there is older than the one in the archive
+    Older,
+    /// keep both: the unpacked one gets ` (2)`, ` (3)` before its extension
+    Rename,
+}
+
+impl Overwrite {
+    pub fn parse(s: &str) -> Option<Overwrite> {
+        Some(match s {
+            "ask" => Overwrite::Ask,
+            "always" | "yes" => Overwrite::Always,
+            "skip" | "never" | "no" => Overwrite::Skip,
+            "older" => Overwrite::Older,
+            "rename" => Overwrite::Rename,
+            _ => return None,
+        })
+    }
+}
+
+/// Which stored symbolic links and junctions are made.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum LinkPolicy {
+    /// those that lead to somewhere inside the folder unpacked into (an archive could otherwise make a link to any
+    /// file on the computer); the others are named and left out
+    #[default]
+    Inside,
+    All,
+    None,
+}
+
+/// How to unpack.
+#[derive(Default)]
+pub struct Unpack<'a> {
+    /// set the stored NTFS permissions
+    pub acl: bool,
+    /// archive paths or masks (`select::Pick`); empty: everything
+    pub only: &'a [String],
+    /// an archive folder the written paths are relative to (empty: whole paths), so entries picked inside a folder
+    /// land directly in the output folder
+    pub from: &'a str,
+    pub overwrite: Overwrite,
+    pub links: LinkPolicy,
+    /// earlier versions too, as `name;N` (one asked for by that name is unpacked anyway)
+    pub versions: bool,
+    /// the "downloaded from the internet" mark (a Zone.Identifier stream) put on every file written: the
+    /// archive's own, as Windows passes it on
+    pub zone: Option<Vec<u8>>,
+}
+
+/// Unpack into `out`. Returns (files, folders, bytes).
+pub fn extract(b: &[u8], ix: &Index, out: &Path, key: Option<&Key>, how: &Unpack) -> Result<(usize, usize, u64), String> {
+    unpack(b, ix, Some(out), key, how, batch_budget())
 }
 
 /// Decode every entry and check its checksum without writing anything. Returns (files, folders, bytes).
 pub fn test(b: &[u8], ix: &Index, key: Option<&Key>) -> Result<(usize, usize, u64), String> {
-    unpack(b, ix, None, key, false, &[], "", batch_budget())
+    unpack(b, ix, None, key, &Unpack { versions: true, ..Default::default() }, batch_budget())
 }
 
 /// About how many bytes of decoded blocks and rebuilt files one round of unpacking adds. Large enough that several
@@ -237,35 +282,23 @@ fn batch_budget() -> u64 {
     (mem_half() / 4).max(1 << 30)
 }
 
-/// Files are rebuilt in rounds: the blocks the next files need are decoded, those files are written, and a block is
-/// dropped once no later file uses it. So memory follows `budget` (plus what duplicates keep alive), not the size of
-/// the archive. A damaged block costs only the files that need it: the others are still written, and the run ends
-/// with an error that names the files that could not be rebuilt.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn unpack(b: &[u8], ix: &Index, out: Option<&Path>, key: Option<&Key>, acl: bool, only: &[String], from: &str, budget: u64) -> Result<(usize, usize, u64), String> {
-    let from = from.trim_matches('/');
-    // the entries asked for (`only`), and the ones that must be rebuilt for them (sources of computed files)
-    let sel: Vec<&str> = only.iter().map(|o| o.trim_end_matches('/')).filter(|o| !o.is_empty()).collect();
-    // (paths compared as `rm` compares them: without case on Windows)
-    let keys: Vec<String> = sel.iter().map(|o| super::name_key(o)).collect();
-    let ekeys: Vec<String> = if keys.is_empty() { Vec::new() } else { ix.entries.iter().map(|e| super::name_key(&e.path)).collect() };
-    let under = |p: &str, o: &str| p == o || p.strip_prefix(o).is_some_and(|r| r.starts_with('/'));
-    let wanted: Vec<bool> = (0..ix.entries.len()).map(|k| keys.is_empty() || keys.iter().any(|o| under(&ekeys[k], o))).collect();
-    if let Some(k) = keys.iter().position(|o| !ekeys.iter().any(|p| under(p, o))) {
-        let o = sel[k];
-        return Err(format!("{o}: not in the archive"));
-    }
-    let mut need = wanted.clone();
-    if !sel.is_empty() {
-        let at: HashMap<&str, usize> = ix.entries.iter().enumerate().map(|(k, e)| (e.path.as_str(), k)).collect();
-        for (k, e) in ix.entries.iter().enumerate() {
-            if let (true, Some((_, src))) = (wanted[k], cross_of(&e.recipe)) {
-                if let Some(&j) = at.get(src) {
-                    need[j] = true;
-                }
-            }
-        }
-    }
+/// What an unpack writes where.
+struct Plan {
+    /// entries asked for (streams: those of the files asked for)
+    wanted: Vec<bool>,
+    /// entries decoded: the wanted ones and the sources of computed files among them
+    need: Vec<bool>,
+    /// file computed from entry k: (entry, kind)
+    derived: HashMap<usize, Vec<(usize, u8)>>,
+    /// the current file each stream belongs to
+    owner: Vec<Option<usize>>,
+    /// where each entry goes below the output folder, `/`-separated (None: not written there; streams follow their
+    /// file)
+    rel: Vec<Option<String>>,
+}
+
+fn plan(ix: &Index, how: &Unpack) -> Result<Plan, String> {
+    let n = ix.entries.len();
     for e in &ix.entries {
         if !safe(&e.path) {
             return Err(format!("unsafe path in archive: {:?}", e.path));
@@ -277,51 +310,281 @@ pub(super) fn unpack(b: &[u8], ix: &Index, out: Option<&Path>, key: Option<&Key>
             }
         }
     }
+    let shown: Vec<String> = ix.entries.iter().map(Entry::shown).collect();
+    let keys: std::collections::HashSet<String> = ix.entries.iter().map(|e| name_key(&e.path)).chain(shown.iter().map(|s| name_key(s))).collect();
+    let picks: Vec<select::Pick> =
+        how.only.iter().map(|o| select::Pick::new(o).literal_if(|p| keys.contains(&name_key(p)))).filter(|p| !p.is_empty()).collect();
+    // (paths compared as `rm` compares them: without case on Windows)
+    let files: HashMap<String, usize> = ix.entries.iter().enumerate().filter(|(_, e)| e.is_file()).map(|(k, e)| (name_key(&e.path), k)).collect();
+    let owner: Vec<Option<usize>> = ix.entries.iter().map(|e| e.stream.as_ref().and_then(|_| files.get(&name_key(&e.path)).copied())).collect();
+    let hit = |k: usize| picks.is_empty() || picks.iter().any(|p| p.takes(&ix.entries[k].path) || p.takes(&shown[k]));
+    let mut wanted: Vec<bool> = (0..n)
+        .map(|k| {
+            let e = &ix.entries[k];
+            match e.version {
+                0 => hit(k),
+                // an earlier version: with --versions, or asked for by its own name
+                _ => how.versions && hit(k) || picks.iter().any(|p| p.is_exactly(&shown[k])),
+            }
+        })
+        .collect();
+    if let Some(p) = picks.iter().find(|p| !(0..n).any(|k| p.takes(&ix.entries[k].path) || p.takes(&shown[k]))) {
+        return Err(format!("{}: not in the archive", p.shown()));
+    }
+    // a stream goes with its file: asked for, it brings the file; the file brings all its streams
+    for k in 0..n {
+        if let (true, Some(o)) = (wanted[k], owner[k]) {
+            wanted[o] = true;
+        }
+    }
+    for k in 0..n {
+        if ix.entries[k].stream.is_some() {
+            wanted[k] = owner[k].is_some_and(|o| wanted[o]);
+        }
+    }
     // files computed from another entry (git pack indexes) are made when that one has been rebuilt
-    let pos: HashMap<&str, usize> = ix.entries.iter().enumerate().filter(|(_, e)| !e.dir).map(|(k, e)| (e.path.as_str(), k)).collect();
+    let pos: HashMap<&str, usize> = ix.entries.iter().enumerate().filter(|(_, e)| e.is_file()).map(|(k, e)| (e.path.as_str(), k)).collect();
+    let mut need = wanted.clone();
     let mut derived: HashMap<usize, Vec<(usize, u8)>> = HashMap::new();
     for (k, e) in ix.entries.iter().enumerate() {
         if let (true, Some((kind, src))) = (wanted[k], cross_of(&e.recipe)) {
             let j = *pos.get(src).ok_or_else(|| format!("{}: its source {src} is not in the archive", e.path))?;
+            need[j] = true;
             derived.entry(j).or_default().push((k, kind));
         }
     }
     // the path of every wanted entry below the output folder (`from`: relative to that archive folder)
-    let mut picked: Vec<usize> = Vec::new();
-    let mut rels: Vec<(&str, bool)> = Vec::new();
+    let from = how.from.trim_matches('/');
+    let mut rel: Vec<Option<String>> = vec![None; n];
     for (k, e) in ix.entries.iter().enumerate() {
-        if !wanted[k] {
+        if !wanted[k] || e.stream.is_some() {
             continue;
         }
         // the `from` folder itself is the output folder (`--only=docs --from=docs`; external review, exp 180)
-        if !from.is_empty() && e.dir && e.path.trim_end_matches('/') == from {
+        if !from.is_empty() && e.dir && e.path == from {
             continue;
         }
-        let rel = match e.path.strip_prefix(from).and_then(|r| r.strip_prefix('/')) {
+        let r = match e.path.strip_prefix(from).and_then(|r| r.strip_prefix('/')) {
             Some(r) if !from.is_empty() => r,
-            _ if !from.is_empty() => return Err(format!("{}: not inside {from}", e.path)),
+            _ if !from.is_empty() => return Err(format!("{}: not inside {from}; with --from, pick what is in it (--only=)", e.path)),
             _ => e.path.as_str(),
         };
-        picked.push(k);
-        rels.push((rel, e.dir));
+        rel[k] = Some(if e.version > 0 { format!("{r};{}", e.version) } else { r.to_string() });
     }
+    Ok(Plan { wanted, need, derived, owner, rel })
+}
+
+/// The archive folder `--from` names, as the archive spells it: written as `--only` takes paths (`./`, `\` on
+/// Windows) and, on Windows, without regard to case. "" for none.
+pub fn from_folder(ix: &Index, given: &str) -> Result<String, String> {
+    let want = select::arc_path(given);
+    if want.is_empty() {
+        return Ok(want);
+    }
+    let depth = want.split('/').count();
+    // the folders at that depth: above an entry, or a folder entry
+    let folders = ix.entries.iter().filter_map(|e| {
+        let n = e.path.split('/').count();
+        (n > depth || n == depth && e.dir).then(|| e.path.split('/').take(depth).collect::<Vec<_>>().join("/"))
+    });
+    let mut near = None;
+    for f in folders {
+        if f == want {
+            return Ok(f);
+        }
+        if near.is_none() && name_key(&f) == name_key(&want) {
+            near = Some(f);
+        }
+    }
+    near.ok_or_else(|| {
+        if ix.entries.iter().any(|e| name_key(&e.path) == name_key(&want)) {
+            format!("--from={given}: this is a file; give a folder of the archive")
+        } else {
+            format!("--from={given}: no such folder in the archive")
+        }
+    })
+}
+
+/// Files of the archive that would be written over in `out` (shown as their disk paths), for asking first.
+pub fn conflicts(ix: &Index, out: &Path, how: &Unpack) -> Result<Vec<PathBuf>, String> {
+    let p = plan(ix, how)?;
+    let picked: Vec<usize> = (0..ix.entries.len()).filter(|&k| p.rel[k].is_some()).collect();
+    let rels: Vec<(&str, bool)> = picked.iter().map(|&k| (p.rel[k].as_deref().unwrap(), ix.entries[k].dir)).collect();
+    let on_disk = disk_paths(&rels, cfg!(windows));
+    Ok(picked
+        .iter()
+        .zip(&on_disk)
+        .filter(|(&k, _)| !ix.entries[k].dir)
+        .map(|(_, r)| r.split('/').fold(out.to_path_buf(), |p, c| p.join(c)))
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| !m.is_dir()))
+        .collect())
+}
+
+/// `p` with ` (2)`, ` (3)`, ... before its extension: the first name nothing on disk or in `taken` has.
+fn free_name(p: &Path, taken: &mut std::collections::HashSet<String>) -> PathBuf {
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dot = name.rfind('.').filter(|&k| k > 0).unwrap_or(name.len());
+    (2..)
+        .map(|k| p.with_file_name(format!("{} ({k}){}", &name[..dot], &name[dot..])))
+        .find(|q| std::fs::symlink_metadata(q).is_err() && taken.insert(fsx::fold_case(&q.to_string_lossy())))
+        .unwrap()
+}
+
+/// Is a file in the way at `p` to be replaced (`Some(p)`), written beside it (another path) or left (None)?
+fn resolve(p: PathBuf, e: &Entry, mode: Overwrite, taken: &mut std::collections::HashSet<String>) -> Result<Option<PathBuf>, String> {
+    let Ok(md) = std::fs::symlink_metadata(&p) else { return Ok(Some(p)) };
+    if md.is_dir() {
+        return Ok(Some(p)); // (the write names the folder in the way)
+    }
+    match mode {
+        Overwrite::Always => Ok(Some(p)),
+        Overwrite::Skip => Ok(None),
+        Overwrite::Older => {
+            let there = md.modified().ok();
+            let ours = fsx::time_of(e.mtime_ms, e.mtime_ns);
+            Ok(match (there, ours) {
+                (Some(t), Some(o)) if t >= o => None,
+                _ => Some(p),
+            })
+        }
+        Overwrite::Rename => Ok(Some(free_name(&p, taken))),
+        Overwrite::Ask => Err(format!("{} already exists: choose what to do with files that are there (--overwrite=always, skip, older or rename)", super::shown(&p))),
+    }
+}
+
+/// The first folder on the way from the output folder `base` to `p` (and `p` itself when `whole`) that is a link or a
+/// junction already on disk: writing through it could reach anywhere, so the entry is left out. `real`: folders
+/// found to be real folders already (a folder stays one: a link is never made over a folder).
+fn link_on_way(base: &Path, p: &Path, whole: bool, real: &mut std::collections::HashSet<PathBuf>) -> Option<PathBuf> {
+    let rel = p.strip_prefix(base).ok()?;
+    let n = rel.components().count();
+    let mut at = base.to_path_buf();
+    for c in rel.components().take(if whole { n } else { n.saturating_sub(1) }) {
+        at.push(c);
+        if real.contains(&at) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&at) {
+            // (not there: it is made in this run, and nothing below it is there either)
+            Err(_) => return None,
+            // (a junction is a link here too)
+            Ok(m) if m.file_type().is_symlink() => return Some(at),
+            Ok(_) => {
+                real.insert(at.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Why an entry at `p` was left out: `link` is in its way.
+fn through_link(p: &Path, link: &Path) -> String {
+    format!("{}: not written, because {} is a link or junction that was already there, and writing through it could reach outside the folder unpacked into", super::shown(p), super::shown(link))
+}
+
+/// Take away a file or link at `p` before a link is made there (a folder stays: making the link then fails).
+fn clear_for_link(p: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(p) {
+        Err(_) => Ok(()),
+        Ok(m) if m.file_type().is_symlink() => std::fs::remove_file(p).or_else(|_| std::fs::remove_dir(p)),
+        Ok(m) if m.is_file() => {
+            sysmeta::make_writable(p);
+            std::fs::remove_file(p)
+        }
+        Ok(_) => Ok(()),
+    }
+}
+
+/// Where a stored link leads on this system, written as the link holds it (`/` between names; `fsx::make_link`
+/// turns them into `\` on Windows). `at`: the link's path below the output folder, `/`-separated; `root`: the
+/// output folder's full path. Err: why it is not made.
+fn link_target(l: &fsx::Link, at: &str, root: &Path, from: &str, policy: LinkPolicy) -> Result<String, String> {
+    let depth = at.matches('/').count(); // folders between the output folder and the link
+    if l.inside {
+        // an archive path: the unpacked copy
+        if !safe(&l.target) {
+            return Err(format!("its target {:?} is not a valid path in the archive", l.target));
+        }
+        let from = from.trim_matches('/');
+        let t = match l.target.strip_prefix(from).and_then(|r| r.strip_prefix('/')) {
+            Some(r) if !from.is_empty() => r,
+            _ if !from.is_empty() => return Err(format!("it leads to {}, which is outside {from}", l.target)),
+            _ => l.target.as_str(),
+        };
+        let t: Vec<String> = t.split('/').map(|c| disk_name(c, cfg!(windows))).collect();
+        if l.kind == fsx::JUNCTION {
+            // a junction holds a full path
+            let full = t.iter().fold(root.to_path_buf(), |p, c| p.join(c));
+            return fsx::plain_target(&full).map(|s| s.replace('\\', "/")).ok_or_else(|| "its target is not valid text".into());
+        }
+        // relative from the link's folder, so the folder can be moved
+        let here: Vec<&str> = at.split('/').take(depth).collect();
+        let same = here.iter().zip(&t).take_while(|(a, b)| super::name_key(a) == super::name_key(b)).count();
+        let mut r: Vec<&str> = std::iter::repeat_n("..", here.len() - same).collect();
+        r.extend(t[same..].iter().map(String::as_str));
+        return Ok(if r.is_empty() { ".".to_string() } else { r.join("/") });
+    }
+    let t = l.target.as_str();
+    let absolute = t.starts_with('/') || t.starts_with('\\') || t.as_bytes().get(1) == Some(&b':');
+    let escapes = absolute || {
+        // a relative target: does it climb above the output folder? `..` may only lead it: after a name it climbs
+        // from wherever that name leads, and the name may be another link (`up` to `..`, then `up/../../x` is
+        // outside, though counting names says it is not). The link's own folders are real ones (`link_on_way`).
+        let mut d = depth as i64;
+        let (mut named, mut out) = (false, false);
+        for c in t.split(['/', '\\']) {
+            match c {
+                "" | "." => {}
+                ".." => {
+                    d -= 1;
+                    out |= d < 0 || named;
+                }
+                // (only dots and spaces: Windows may read it as `..`)
+                _ if c.trim_end_matches(['.', ' ']).is_empty() => out = true,
+                _ => named = true,
+            }
+        }
+        out
+    };
+    if escapes && policy != LinkPolicy::All {
+        return Err(format!("it leads outside the folder unpacked into, or may ({t}); --links=all makes it"));
+    }
+    if l.kind == fsx::JUNCTION && !absolute {
+        return Err(format!("a junction needs a full path, not {t}"));
+    }
+    Ok(t.to_string())
+}
+
+/// Files are rebuilt in rounds: the blocks the next files need are decoded, those files are written, and a block is
+/// dropped once no later file uses it. So memory follows `budget` (plus what duplicates keep alive), not the size of
+/// the archive. A damaged block costs only the files that need it: the others are still written, and the run ends
+/// with an error that names the files that could not be rebuilt.
+/// File streams are written in a second round, after every file (a file written over would lose them), and links
+/// last, so no file is ever written through a link this run made.
+pub(super) fn unpack(b: &[u8], ix: &Index, out: Option<&Path>, key: Option<&Key>, how: &Unpack, budget: u64) -> Result<(usize, usize, u64), String> {
+    let Plan { wanted, need, derived, owner, rel } = plan(ix, how)?;
+    let picked: Vec<usize> = (0..ix.entries.len()).filter(|&k| rel[k].is_some()).collect();
+    let rels: Vec<(&str, bool)> = picked.iter().map(|&k| (rel[k].as_deref().unwrap(), ix.entries[k].dir)).collect();
     let on_disk = disk_paths(&rels, cfg!(windows));
     if out.is_some() {
         let changed: Vec<(&str, &String)> = rels.iter().zip(&on_disk).filter(|(a, b)| a.0 != b.as_str() && !a.1).map(|(a, b)| (a.0, b)).collect();
         for (was, now) in changed.iter().take(20) {
-            eprintln!("sloot: {was} is written as {now}: this system cannot hold that name, or another file has it");
+            say!("sloot: {was} is written as {now}: this system cannot hold that name, or another file has it");
         }
         if changed.len() > 20 {
-            eprintln!("sloot: and {} more names were changed in the same way", changed.len() - 20);
+            say!("sloot: and {} more names were changed in the same way", changed.len() - 20);
         }
     }
     let (mut nf, mut nd, mut bytes) = (0, 0, 0u64);
     // where each picked entry goes; folders are made first
     let mut dest: Vec<Option<PathBuf>> = vec![None; ix.entries.len()];
+    // links: (entry, path, path below the output folder)
+    let mut links: Vec<(usize, PathBuf, &str)> = Vec::new();
     let mut dirs = Vec::new();
     if let Some(out) = out {
-        if out.is_file() {
-            return Err(format!("{}: this is a file; give a folder to unpack into", super::shown(out)));
+        // (the folder itself, or one it would be made in)
+        if let Some(f) = out.ancestors().find(|a| a.is_file()) {
+            return Err(format!("{}: this is a file; give a folder to unpack into", super::shown(f)));
         }
         std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", super::shown(out)))?;
     }
@@ -337,9 +600,24 @@ pub(super) fn unpack(b: &[u8], ix: &Index, out: Option<&Path>, key: Option<&Key>
     };
     // what could not be written: named at the end; the rest is still written
     let mut unwritten: Vec<String> = Vec::new();
-    for (&k, rel) in picked.iter().zip(&on_disk) {
+    let mut skipped = 0usize;
+    // (`Rename` must not pick a name another entry of this run is written to)
+    let base = out.unwrap_or(Path::new("."));
+    let mut taken: std::collections::HashSet<String> = on_disk.iter().map(|at| fsx::fold_case(&at.split('/').fold(base.to_path_buf(), |p, c| p.join(c)).to_string_lossy())).collect();
+    // folders found to be real ones, not links (`link_on_way`)
+    let mut real = std::collections::HashSet::new();
+    for (&k, at) in picked.iter().zip(&on_disk) {
         let e = &ix.entries[k];
-        let p = rel.split('/').fold(out.unwrap_or(Path::new(".")).to_path_buf(), |p, c| p.join(c));
+        let p = at.split('/').fold(out.unwrap_or(Path::new(".")).to_path_buf(), |p, c| p.join(c));
+        // a link or junction already in the output folder is not written through: it may lead anywhere. (A file or
+        // link at the entry's own path is replaced, not written through; a folder's own path must be a folder.)
+        if out.is_some() {
+            if let Some(l) = link_on_way(base, &p, e.dir, &mut real) {
+                say!("sloot: {}", through_link(&p, &l));
+                unwritten.push(if e.dir { format!("{}/", e.path) } else { e.shown() });
+                continue;
+            }
+        }
         if e.dir {
             if out.is_some() {
                 // a folder that cannot be made (a file of that name is in the way) is named and left out, with the
@@ -349,22 +627,58 @@ pub(super) fn unpack(b: &[u8], ix: &Index, out: Option<&Path>, key: Option<&Key>
                     if stop {
                         return Err(msg);
                     }
-                    eprintln!("sloot: {msg}");
+                    say!("sloot: {msg}");
                     unwritten.push(format!("{}/", e.path));
                     continue;
                 }
                 dirs.push((p, e));
             }
             nd += 1;
-        } else {
-            dest[k] = Some(p);
+            continue;
+        }
+        let p = if out.is_some() { resolve(p, e, how.overwrite, &mut taken)? } else { Some(p) };
+        match p {
+            None => skipped += 1,
+            Some(p) if e.is_symlink() => links.push((k, p, at.as_str())),
+            Some(p) => dest[k] = Some(p),
         }
     }
+    // the file each name of a hard link may be linked to: the entry of its target path, when it holds the same data
+    let firsts: HashMap<&str, usize> = ix.entries.iter().enumerate().filter(|(_, t)| t.is_file() && t.link.is_none()).map(|(j, t)| (t.path.as_str(), j)).collect();
+    let target_of = |e: &Entry| -> Option<usize> {
+        let l = e.link.as_ref().filter(|l| l.kind == fsx::HARD)?;
+        let j = *firsts.get(l.target.as_str())?;
+        (ix.entries[j].size == e.size && ix.entries[j].crc == e.crc).then_some(j)
+    };
+    let mut written: Vec<bool> = vec![false; ix.entries.len()];
+    let mut streams_left = 0usize;
     // a file that cannot be written (open in another program, not allowed) is named and left out; a full disk stops
     // the run (true), the next files would fail the same way
     let mut write = |k: usize, d: &[u8]| -> Result<(), (String, bool)> {
-        let (e, Some(p)) = (&ix.entries[k], &dest[k]) else { return Ok(()) }; // a source that was not asked for
+        let e = &ix.entries[k];
         let fail = write_error;
+        if let Some(name) = &e.stream {
+            // a stream: into its file, if that was written in this run (a test checks it and writes nothing)
+            let Some(o) = owner[k].filter(|&o| written[o]) else { return Ok(()) };
+            let (oe, Some(op)) = (&ix.entries[o], &dest[o]) else { return Ok(()) };
+            if out.is_none() {
+                bytes += e.size;
+                return Ok(());
+            }
+            if !cfg!(windows) {
+                streams_left += 1;
+                return Ok(());
+            }
+            // (its file's read-only flag would stop the write; the file's times and attributes are set again after)
+            sysmeta::make_writable(op);
+            let sp = fsx::stream_path(op, name);
+            std::fs::write(&sp, d).map_err(|er| fail(&sp, er))?;
+            fsx::set_times(op, fsx::time_of(oe.mtime_ms, oe.mtime_ns), fsx::time_of(oe.ctime_ms, oe.ctime_ns), fsx::time_of(oe.atime_ms, oe.atime_ns), false);
+            finish_meta(ix, op, oe, how.acl);
+            bytes += e.size;
+            return Ok(());
+        }
+        let Some(p) = &dest[k] else { return Ok(()) }; // a source that was not asked for, or one left as it is
         if out.is_some() {
             if let Some(parent) = p.parent() {
                 std::fs::create_dir_all(parent).map_err(|er| fail(parent, er))?;
@@ -372,31 +686,41 @@ pub(super) fn unpack(b: &[u8], ix: &Index, out: Option<&Path>, key: Option<&Key>
             if is_source(p) {
                 return Err((format!("{}: this is the archive being unpacked, so it was not written over", super::shown(p)), false));
             }
-            write_over(p, d).map_err(|er| fail(p, er))?;
-            sysmeta::set_times(p, e.mtime_ms, e.ctime_ms, false);
-            finish_meta(ix, p, e, acl);
+            // a second name of a file written in this run: linked to it (the data is written if that fails)
+            let linked = match target_of(e).filter(|&j| written[j]).and_then(|j| dest[j].as_ref()) {
+                Some(t) => clear_for_link(p).and_then(|_| std::fs::hard_link(t, p)).is_ok(),
+                None => false,
+            };
+            if !linked {
+                write_over(p, d).map_err(|er| fail(p, er))?;
+                if let Some(z) = &how.zone {
+                    let _ = std::fs::write(fsx::stream_path(p, "Zone.Identifier"), z);
+                }
+                fsx::set_times(p, fsx::time_of(e.mtime_ms, e.mtime_ns), fsx::time_of(e.ctime_ms, e.ctime_ns), fsx::time_of(e.atime_ms, e.atime_ns), false);
+                finish_meta(ix, p, e, how.acl);
+            }
         }
+        written[k] = true;
         nf += 1;
         bytes += e.size;
         Ok(())
     };
 
-    // the files with data, in the order of the last block each one needs
-    let mut order: Vec<usize> = (0..ix.entries.len()).filter(|&k| need[k] && !ix.entries[k].dir && cross_of(&ix.entries[k].recipe).is_none()).collect();
-    order.sort_by_key(|&k| ix.entries[k].extents.iter().map(|x| x.0).max().unwrap_or(0));
     let blocks_of = |k: usize| {
         let mut v: Vec<usize> = ix.entries[k].extents.iter().map(|x| x.0 as usize).collect();
         v.sort_unstable();
         v.dedup();
         v
     };
-    let mut users = vec![0usize; ix.blocks.len()]; // files that still need each block
-    for &k in &order {
-        blocks_of(k).iter().for_each(|&blk| users[blk] += 1);
-    }
-    let total = users.iter().filter(|&&u| u > 0).count();
+    let has_data = |k: usize| need[k] && !ix.entries[k].dir && !ix.entries[k].is_symlink() && cross_of(&ix.entries[k].recipe).is_none();
     crate::progress::expect(ix.entries.iter().zip(&need).filter(|x| *x.1).map(|x| x.0.size).sum());
-    crate::progress::expect_part(ix.blocks.iter().zip(&users).filter(|x| *x.1 > 0).map(|x| x.0.raw).sum());
+    let all_users = {
+        let mut u = vec![0usize; ix.blocks.len()];
+        (0..ix.entries.len()).filter(|&k| has_data(k)).for_each(|k| blocks_of(k).iter().for_each(|&blk| u[blk] += 1));
+        u
+    };
+    crate::progress::expect_part(ix.blocks.iter().zip(&all_users).filter(|x| *x.1 > 0).map(|x| x.0.raw).sum());
+    let total = all_users.iter().filter(|&&u| u > 0).count();
     let done = AtomicUsize::new(0);
     let decode = |k: usize| -> Result<Vec<u8>, String> {
         let raw = ix.blocks[k].raw;
@@ -410,129 +734,193 @@ pub(super) fn unpack(b: &[u8], ix: &Index, out: Option<&Path>, key: Option<&Key>
         if d.len() as u64 != raw {
             return Err("block size mismatch".to_string());
         }
-        crate::progress::phase(&format!("block {} of {}", done.fetch_add(1, Relaxed) + 1, total));
+        crate::progress::phase(&format!("block {} of {}", (done.fetch_add(1, Relaxed) + 1).min(total), total));
         Ok(d)
     };
-    let mut held: Vec<Option<Vec<u8>>> = (0..ix.blocks.len()).map(|_| None).collect();
     // blocks that failed to decode (their error), and the files lost with them
     let mut broken: Vec<Option<String>> = vec![None; ix.blocks.len()];
     let mut lost: Vec<String> = Vec::new();
-    let mut queued = vec![false; ix.blocks.len()];
-    let mut at = 0;
-    while at < order.len() {
-        let (mut new, mut size, mut end) = (Vec::new(), 0u64, at);
-        while end < order.len() && (end == at || size < budget) {
-            let e = &ix.entries[order[end]];
-            for blk in blocks_of(order[end]) {
-                if !std::mem::replace(&mut queued[blk], true) {
-                    new.push(blk);
-                    size = size.saturating_add(ix.blocks[blk].raw);
-                }
-            }
-            if !e.recipe.is_empty() || e.extents.len() > 1 {
-                size = size.saturating_add(e.size); // rebuilt into a buffer of its own
-            }
-            end += 1;
+    // files first, then the streams of the files written (a stream shares a block with a file now and then: that
+    // block is decoded again)
+    for streams in [false, true] {
+        // the entries with data, in the order of the last block each one needs
+        let mut order: Vec<usize> = (0..ix.entries.len()).filter(|&k| has_data(k) && ix.entries[k].stream.is_some() == streams).collect();
+        order.sort_by_key(|&k| ix.entries[k].extents.iter().map(|x| x.0).max().unwrap_or(0));
+        let mut users = vec![0usize; ix.blocks.len()]; // entries that still need each block
+        for &k in &order {
+            blocks_of(k).iter().for_each(|&blk| users[blk] += 1);
         }
-        let lens: Vec<u64> = new.iter().map(|&k| ix.blocks[k].raw).collect();
-        for (&k, d) in new.iter().zip(par_blocks(ix.light, &lens, &|| {}, |i| decode(new[i]))) {
-            match d {
-                Ok(d) => held[k] = Some(d),
-                Err(e) => {
-                    eprintln!("sloot: {e}");
-                    broken[k] = Some(e);
-                }
-            }
-        }
-        let batch = &order[at..end];
-        // rebuilt in parallel (re-deflating zip / PNG members is the slow part); one worker per physical core
-        // whatever the engine (exp 180: an ultra archive's main-model block count, 3, was used here)
-        let files: Vec<Result<Cow<[u8]>, String>> = par_map(batch.len(), jobs_for(true), |i| {
-            let e = &ix.entries[batch[i]];
-            if e.extents.iter().any(|x| broken[x.0 as usize].is_some()) {
-                return Err(format!("{}: its data is in a damaged block", e.path));
-            }
-            let slice = |&(blk, off, len): &(u64, u64, u64)| match &held[blk as usize] {
-                Some(d) => &d[off as usize..(off + len) as usize],
-                None => unreachable!("a file's blocks are held while it is rebuilt"),
-            };
-            // one extent (a big file usually is): used straight from the block
-            let joined: Cow<[u8]> = match e.extents.as_slice() {
-                [x] => Cow::Borrowed(slice(x)),
-                all => {
-                    let mut d = Vec::with_capacity(crate::container::cap(e.size));
-                    all.iter().for_each(|x| d.extend_from_slice(slice(x)));
-                    Cow::Owned(d)
-                }
-            };
-            let d = if e.recipe.is_empty() { joined } else { Cow::Owned(implode(&joined, &e.recipe).map_err(|er| format!("{}: {er}", e.path))?) };
-            if d.len() as u64 != e.size || crc32(&d) != e.crc {
-                return Err(format!("{}: checksum mismatch", e.path));
-            }
-            Ok(d)
-        });
-        for (&k, d) in batch.iter().zip(files) {
-            let d = match d {
-                Ok(d) => d,
-                // the file is left out (nothing is written under its name); the rest go on
-                Err(e) => {
-                    if !e.ends_with("in a damaged block") {
-                        eprintln!("sloot: {e}");
+        let mut held: Vec<Option<Vec<u8>>> = (0..ix.blocks.len()).map(|_| None).collect();
+        let mut queued = vec![false; ix.blocks.len()];
+        let mut at = 0;
+        while at < order.len() {
+            let (mut new, mut size, mut end) = (Vec::new(), 0u64, at);
+            while end < order.len() && (end == at || size < budget) {
+                let e = &ix.entries[order[end]];
+                for blk in blocks_of(order[end]) {
+                    if !std::mem::replace(&mut queued[blk], true) && broken[blk].is_none() {
+                        new.push(blk);
+                        size = size.saturating_add(ix.blocks[blk].raw);
                     }
-                    lost.push(ix.entries[k].path.clone());
-                    if let Some(members) = derived.get(&k) {
-                        lost.extend(members.iter().map(|&(m, _)| ix.entries[m].path.clone()));
-                    }
-                    continue;
                 }
-            };
-            match write(k, &d) {
-                Ok(()) => {}
-                Err((er, true)) => return Err(er),
-                Err((er, false)) => {
-                    eprintln!("sloot: {er}");
-                    unwritten.push(ix.entries[k].path.clone());
+                if !e.recipe.is_empty() || e.extents.len() > 1 {
+                    size = size.saturating_add(e.size); // rebuilt into a buffer of its own
+                }
+                end += 1;
+            }
+            let lens: Vec<u64> = new.iter().map(|&k| ix.blocks[k].raw).collect();
+            for (&k, d) in new.iter().zip(par_blocks(ix.light, &lens, &|| {}, |i| decode(new[i]))) {
+                match d {
+                    Ok(d) => held[k] = Some(d),
+                    Err(e) => {
+                        say!("sloot: {e}");
+                        broken[k] = Some(e);
+                    }
                 }
             }
-            let Some(members) = derived.get(&k) else { continue };
-            let pk = crate::derive::git::index_pack(&d);
-            for &(m, kind) in members {
-                let e = &ix.entries[m];
-                match pk.as_ref().and_then(|pk| crate::derive::git::build(kind, pk)) {
-                    Some(v) if v.len() as u64 == e.size && crc32(&v) == e.crc => match write(m, &v) {
-                        Ok(()) => {}
-                        Err((er, true)) => return Err(er),
-                        Err((er, false)) => {
-                            eprintln!("sloot: {er}");
-                            unwritten.push(e.path.clone());
+            let batch = &order[at..end];
+            // rebuilt in parallel (re-deflating zip / PNG members is the slow part); one worker per physical core
+            // whatever the engine (exp 180: an ultra archive's main-model block count, 3, was used here)
+            let files: Vec<Result<Cow<[u8]>, String>> = par_map(batch.len(), light_jobs(), |i| {
+                let e = &ix.entries[batch[i]];
+                if e.extents.iter().any(|x| broken[x.0 as usize].is_some()) {
+                    return Err(format!("{}: its data is in a damaged block", e.shown()));
+                }
+                let slice = |&(blk, off, len): &(u64, u64, u64)| match &held[blk as usize] {
+                    Some(d) => &d[off as usize..(off + len) as usize],
+                    None => unreachable!("a file's blocks are held while it is rebuilt"),
+                };
+                // one extent (a big file usually is): used straight from the block
+                let joined: Cow<[u8]> = match e.extents.as_slice() {
+                    [x] => Cow::Borrowed(slice(x)),
+                    all => {
+                        let mut d = Vec::with_capacity(crate::container::cap(e.size));
+                        all.iter().for_each(|x| d.extend_from_slice(slice(x)));
+                        Cow::Owned(d)
+                    }
+                };
+                let d = if e.recipe.is_empty() { joined } else { Cow::Owned(implode(&joined, &e.recipe).map_err(|er| format!("{}: {er}", e.shown()))?) };
+                if d.len() as u64 != e.size || crc32(&d) != e.crc {
+                    return Err(format!("{}: checksum mismatch", e.shown()));
+                }
+                Ok(d)
+            });
+            for (&k, d) in batch.iter().zip(files) {
+                let d = match d {
+                    Ok(d) => d,
+                    // the file is left out (nothing is written under its name); the rest go on
+                    Err(e) => {
+                        if !e.ends_with("in a damaged block") {
+                            say!("sloot: {e}");
                         }
-                    },
-                    _ => {
-                        eprintln!("sloot: {}: rebuild from {} failed", e.path, ix.entries[k].path);
-                        lost.push(e.path.clone());
+                        if wanted[k] {
+                            lost.push(ix.entries[k].shown());
+                        }
+                        if let Some(members) = derived.get(&k) {
+                            lost.extend(members.iter().map(|&(m, _)| ix.entries[m].shown()));
+                        }
+                        continue;
+                    }
+                };
+                match write(k, &d) {
+                    Ok(()) => {}
+                    Err((er, true)) => return Err(er),
+                    Err((er, false)) => {
+                        say!("sloot: {er}");
+                        unwritten.push(ix.entries[k].shown());
+                    }
+                }
+                let Some(members) = derived.get(&k) else { continue };
+                let pk = crate::derive::git::index_pack(&d);
+                for &(m, kind) in members {
+                    let e = &ix.entries[m];
+                    match pk.as_ref().and_then(|pk| crate::derive::git::build(kind, pk)) {
+                        Some(v) if v.len() as u64 == e.size && crc32(&v) == e.crc => match write(m, &v) {
+                            Ok(()) => {}
+                            Err((er, true)) => return Err(er),
+                            Err((er, false)) => {
+                                say!("sloot: {er}");
+                                unwritten.push(e.path.clone());
+                            }
+                        },
+                        _ => {
+                            say!("sloot: {}: rebuild from {} failed", e.path, ix.entries[k].path);
+                            lost.push(e.path.clone());
+                        }
                     }
                 }
             }
+            for &k in batch {
+                for blk in blocks_of(k) {
+                    users[blk] -= 1;
+                    if users[blk] == 0 {
+                        held[blk] = None;
+                    }
+                }
+            }
+            at = end;
         }
-        for &k in batch {
-            for blk in blocks_of(k) {
-                users[blk] -= 1;
-                if users[blk] == 0 {
-                    held[blk] = None;
+    }
+    if streams_left > 0 {
+        say!("sloot: {streams_left} NTFS file streams were not written: only Windows has them");
+    }
+    // links last: no file of this run is written through one
+    let (mut made_links, mut left_links) = (0usize, 0usize);
+    if let Some(root) = out.filter(|_| !links.is_empty()) {
+        let full = std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", super::shown(root)))?;
+        let mut privilege = false;
+        for (k, p, at) in &links {
+            let e = &ix.entries[*k];
+            let l = e.link.as_ref().unwrap();
+            if how.links == LinkPolicy::None {
+                left_links += 1;
+                continue;
+            }
+            // (again: a link made before this one may be on its way now)
+            if let Some(w) = link_on_way(root, p, false, &mut real) {
+                say!("sloot: link {} not made: {}", e.path, through_link(p, &w));
+                left_links += 1;
+                continue;
+            }
+            let made = link_target(l, at, &full, how.from, how.links).and_then(|t| {
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent).map_err(|er| er.to_string())?;
+                }
+                clear_for_link(p).and_then(|_| fsx::make_link(p, l.kind, &t)).map_err(|er| {
+                    // ERROR_PRIVILEGE_NOT_HELD
+                    if cfg!(windows) && er.raw_os_error() == Some(1314) {
+                        privilege = true;
+                    }
+                    er.to_string()
+                })
+            });
+            match made {
+                Ok(()) => made_links += 1,
+                Err(why) => {
+                    say!("sloot: link {} not made: {why}", e.path);
+                    left_links += 1;
                 }
             }
         }
-        at = end;
+        if privilege {
+            say!("sloot: Windows makes symbolic links only for administrators, or with Developer Mode turned on (Settings, System, For developers)");
+        }
+    }
+    if out.is_some() && left_links > 0 {
+        say!("sloot: {left_links} of {} links were not made", made_links + left_links);
+    }
+    if skipped > 0 {
+        say!("sloot: {skipped} files were already there and were left as they are");
     }
     // folders last (deepest first): writing their contents changed their times
     for (p, e) in dirs.iter().rev() {
-        sysmeta::set_times(p, e.mtime_ms, e.ctime_ms, true);
-        finish_meta(ix, p, e, acl);
+        fsx::set_times(p, fsx::time_of(e.mtime_ms, e.mtime_ns), fsx::time_of(e.ctime_ms, e.ctime_ns), fsx::time_of(e.atime_ms, e.atime_ns), true);
+        finish_meta(ix, p, e, how.acl);
     }
     if !lost.is_empty() || !unwritten.is_empty() {
         return Err(lost_message(&lost, &unwritten, nf, out.is_some()));
     }
-    Ok((nf, nd, bytes))
+    Ok((nf + made_links, nd, bytes))
 }
 
 /// The archive being unpacked (`set_source`): a file in it with the archive's own name, unpacked next to it, used to
@@ -550,7 +938,7 @@ fn is_source(p: &Path) -> bool {
     let g = SOURCE.lock().unwrap();
     let Some(src) = g.as_ref() else { return false };
     let same_name = match (p.file_name(), src.file_name()) {
-        (Some(a), Some(b)) => a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase(),
+        (Some(a), Some(b)) => fsx::fold_case(&a.to_string_lossy()) == fsx::fold_case(&b.to_string_lossy()),
         _ => false,
     };
     same_name && std::fs::canonicalize(p).is_ok_and(|c| &c == src)
@@ -633,7 +1021,7 @@ fn write_over(p: &Path, d: &[u8]) -> std::io::Result<()> {
 
 pub(super) fn finish_meta(ix: &Index, p: &Path, e: &Entry, acl: bool) {
     if acl && e.sd > 0 && !sysmeta::set_security(p, &ix.sds[e.sd as usize - 1]) {
-        eprintln!("sloot: could not set the permissions of {}", p.display());
+        say!("sloot: could not set the permissions of {}", p.display());
     }
     if ix.host == HOST {
         sysmeta::set_attrs(p, e.attrs);
@@ -661,6 +1049,7 @@ mod tests {
     /// A file in an archive with the archive's own name, unpacked next to it, does not replace the archive.
     #[test]
     fn the_archive_is_not_written_over() {
+        let _one = GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("sloot-source-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
@@ -736,5 +1125,51 @@ mod tests {
         let p = [("d", true), ("d/Makefile", false), ("d/makefile", false), ("d/a:b.txt", false), ("d/a_b.txt", false), ("D/MAKEFILE", false), ("x", true), ("X", false)];
         assert_eq!(disk_paths(&p, true), ["d", "d/Makefile", "d/makefile (2)", "d/a_b.txt", "d/a_b (2).txt", "D/MAKEFILE (3)", "x", "X (2)"]);
         assert_eq!(disk_paths(&p, false), p.map(|x| x.0));
+        // one name on NTFS, though `str::to_lowercase` makes the last capital sigma a final sigma
+        let g = [("\u{39f}\u{394}\u{39f}\u{3a3}", false), ("\u{3bf}\u{3b4}\u{3bf}\u{3c3}", false), ("\u{c9}", false), ("\u{e9}", false)];
+        assert_eq!(disk_paths(&g, true), [g[0].0.to_string(), format!("{} (2)", g[1].0), g[2].0.to_string(), format!("{} (2)", g[3].0)]);
+    }
+
+    /// A link that is not an archive path: only a target that plainly stays below the output folder is made.
+    #[test]
+    fn link_targets_that_may_leave_are_refused() {
+        let root = Path::new("/out");
+        let go = |at: &str, t: &str| {
+            let l = fsx::Link { kind: fsx::SYMLINK_DIR, target: t.to_string(), inside: false };
+            link_target(&l, at, root, "", LinkPolicy::Inside)
+        };
+        for (at, t) in [("a/x", "../b"), ("a/b/x", "../../c/d"), ("x", "b/c"), ("a/x", "./b"), ("a/up", "..")] {
+            assert_eq!(go(at, t).as_deref(), Ok(t), "{at} to {t}");
+        }
+        // `up/../..`: `up` may be a link to `..` (made by the same archive), so it is outside, though counting the
+        // names says it is not; and names Windows may read as `..`
+        for (at, t) in [("a/escape", "up/../../etc/passwd"), ("x", "../y"), ("a/x", "b/../c"), ("a/b/x", "../c/../d"), ("a/x", "..."), ("a/x", ".. /y"), ("x", "/etc"), ("x", "C:/x"), ("a/x", "b\\..\\..\\c")] {
+            assert!(go(at, t).is_err(), "{at} to {t} was made");
+        }
+        let l = fsx::Link { kind: fsx::SYMLINK_DIR, target: "up/../../etc".to_string(), inside: false };
+        assert!(link_target(&l, "a/escape", root, "", LinkPolicy::All).is_ok(), "--links=all makes it");
+    }
+
+    /// A link or junction already in the output folder is never written through.
+    #[test]
+    fn a_link_on_the_way_is_found() {
+        let d = std::env::temp_dir().join(format!("sloot-onway-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (out, away) = (d.join("out"), d.join("away"));
+        std::fs::create_dir_all(out.join("real")).unwrap();
+        std::fs::create_dir_all(&away).unwrap();
+        let to = fsx::plain_target(&std::fs::canonicalize(&away).unwrap()).unwrap().replace('\\', "/");
+        fsx::make_link(&out.join("lnk"), if cfg!(windows) { fsx::JUNCTION } else { fsx::SYMLINK_DIR }, &to).unwrap();
+        let mut real = std::collections::HashSet::new();
+        assert_eq!(link_on_way(&out, &out.join("lnk").join("f.txt"), false, &mut real), Some(out.join("lnk")));
+        assert_eq!(link_on_way(&out, &out.join("lnk").join("a").join("f.txt"), false, &mut real), Some(out.join("lnk")));
+        // a folder entry at the link itself; a file or link there is replaced instead
+        assert_eq!(link_on_way(&out, &out.join("lnk"), true, &mut real), Some(out.join("lnk")));
+        assert_eq!(link_on_way(&out, &out.join("lnk"), false, &mut real), None);
+        assert_eq!(link_on_way(&out, &out.join("real").join("f.txt"), false, &mut real), None);
+        assert_eq!(link_on_way(&out, &out.join("new").join("deeper").join("f.txt"), false, &mut real), None);
+        assert!(real.contains(&out.join("real")));
+        std::fs::remove_dir(out.join("lnk")).or_else(|_| std::fs::remove_file(out.join("lnk"))).unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

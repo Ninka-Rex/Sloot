@@ -51,7 +51,7 @@ pub const M_FSTAG: u64 = 16;
 /// Params / payload: see `pix.rs`.
 pub const M_PIX: u64 = 17;
 mod decode;
-pub use decode::{decode_stream, leaves};
+pub use decode::{decode_retry, decode_stream, leaves};
 
 /// Flag in a depth argument: the data went through the derivers already (the archive does that per file).
 pub(crate) const DERIVED: u32 = 0x100;
@@ -190,7 +190,7 @@ pub(crate) fn lz_probe(data: &[u8]) -> [f64; 4] {
 }
 
 /// Smallest piece of a stream cut for the main model's threads.
-const MP_MIN: usize = 8192 << 10;
+pub(crate) const MP_MIN: usize = 8192 << 10;
 
 /// Main model, `split`: a long stream is cut into one piece per allowed thread (not below `MP_MIN`), each
 /// with its own model, as many at once as fit in memory. The model is serial by nature (every bit's prediction
@@ -238,7 +238,9 @@ fn main_pieces(data: &[u8], depth: u32, text: bool, hint: Option<(u32, u8)>) -> 
     if hint.is_some() && !code {
         return None;
     }
-    let piece = (data.len() / threads).max(MP_MIN);
+    // (no shorter than a core's share of the blocks coded beside it either, `archive::batch_share`: several big
+    // files keep the cores busy with fewer, longer pieces)
+    let piece = (data.len() / threads).max(MP_MIN).max(crate::archive::batch_share() as usize);
     if data.len() <= piece + piece / 2 {
         return None;
     }
@@ -256,7 +258,7 @@ fn main_pieces(data: &[u8], depth: u32, text: bool, hint: Option<(u32, u8)>) -> 
     cuts.push(data.len());
     let parts: Vec<&[u8]> = cuts.windows(2).map(|w| &data[w[0]..w[1]]).filter(|p| !p.is_empty()).collect();
     let weights: Vec<u64> = parts.iter().map(|p| crate::archive::block_mem(p.len() as u64)).collect();
-    let coded = crate::archive::par_map_mem(&weights, crate::archive::mem_budget(), |k| encode_stream_h(parts[k], if text { depth } else { MAX_DEPTH }, hint));
+    let coded = crate::archive::par_map_mem(&weights, |k| encode_stream_h(parts[k], if text { depth } else { MAX_DEPTH }, hint));
     let mut payload = Vec::new();
     put_var(&mut payload, coded.len() as u64);
     for s in &coded {
@@ -334,6 +336,10 @@ fn rows_rebuild(s: &Stream) -> Result<Vec<u8>, String> {
         } else {
             if out.len() < st {
                 return Err("rows: repeat before the first row".into());
+            }
+            // (no more rows than the layout has, before they are copied: a damaged count must not fill the memory)
+            if len.checked_mul(st).and_then(|b| b.checked_add(out.len())).is_none_or(|e| e > rows * st) {
+                return Err("rows: more rows than the layout has".into());
             }
             let last = out[out.len() - st..].to_vec();
             for _ in 0..len {
@@ -431,7 +437,7 @@ fn split_holes(data: &[u8], crc: u32, hint: Option<(u32, u8)>) -> Option<Stream>
         // once, on one thread each, an SQLite database full of compressed blobs ran 11 models under one block's
         // reservation (Ultra, `memory=8000`: 20 GB held, 7.8 GB reserved). The other segments go to the fast engine.
         let weights: Vec<u64> = segs.iter().map(|&(a, b, how)| if how == 0 { crate::archive::block_mem((b - a) as u64) } else { 0 }).collect();
-        crate::archive::par_map_mem(&weights, crate::archive::mem_budget(), one)
+        crate::archive::par_map_mem(&weights, one)
     };
     let mut payload = Vec::new();
     put_var(&mut payload, coded.len() as u64);
@@ -466,7 +472,7 @@ fn main_packed(data: &[u8], crc: u32) -> Option<Stream> {
     }
     let piece = 16usize << 20;
     let parts: Vec<&[u8]> = data.chunks(piece).collect();
-    let coded = crate::archive::par_map(parts.len(), crate::archive::jobs_for(true), |i| {
+    let coded = crate::archive::par_map(parts.len(), crate::archive::light_jobs(), |i| {
         let (params, payload) = crate::fast::compress(parts[i], 2, None);
         if payload.len() < parts[i].len() {
             Stream { method: M_FAST, params, raw_len: parts[i].len() as u64, crc: crc32(parts[i]), payload }
@@ -499,6 +505,32 @@ fn img_stride(hint: Option<(u32, u8)>) -> usize {
 }
 
 pub(crate) fn encode_stream_h(data: &[u8], depth: u32, hint: Option<(u32, u8)>) -> Stream {
+    let s = encode_stream_any(data, depth, hint);
+    // Every coder below keeps its result only if the payload is smaller than the data, but its parameters are written
+    // too: a 144-byte file took 156 bytes with the fast engine where storing it took 154. The whole stream as written
+    // is weighed here, for every coder and every nested part.
+    if s.method != M_STORED && written_len(&s) >= written_len_stored(data.len()) {
+        return Stream { method: M_STORED, params: vec![], raw_len: data.len() as u64, crc: s.crc, payload: data.to_vec() };
+    }
+    s
+}
+
+/// Bytes `ser_stream` writes for `s`.
+fn written_len(s: &Stream) -> usize {
+    var_len(s.method) + var_len(s.params.len() as u64) + s.params.len() + var_len(s.raw_len) + 4 + var_len(s.payload.len() as u64) + s.payload.len()
+}
+
+/// Bytes `ser_stream` writes for `len` bytes stored.
+fn written_len_stored(len: usize) -> usize {
+    var_len(M_STORED) + var_len(0) + var_len(len as u64) + 4 + var_len(len as u64) + len
+}
+
+/// Bytes of `put_var(v)`: seven bits a byte.
+fn var_len(v: u64) -> usize {
+    (64 - (v | 1).leading_zeros() as usize).div_ceil(7)
+}
+
+fn encode_stream_any(data: &[u8], depth: u32, hint: Option<(u32, u8)>) -> Stream {
     let derived = depth & DERIVED != 0;
     let depth = depth & !DERIVED;
     // derivable fields (checksums, offset tables, ...) are blanked first; everything below sees the blanked copy
@@ -594,11 +626,13 @@ pub(crate) fn encode_stream_h(data: &[u8], depth: u32, hint: Option<(u32, u8)>) 
     }
 let s = crate::knobs::cfg();
     let fast = s.fast;
-    // the LZ profiles: untyped data and, with `x86`, machine code go to the LZ engine
+    // the LZ profiles: untyped data and, with `x86`, machine code go to the LZ engine; under fastest every typed
+    // stream but JPEG and MP3 values, which go to the fast engine's models for them as in the other LZ profiles (only
+    // there when the knob `jpeg` or `mp3` is set: LZMA2 packed a 3.1 MB MP3's values into 3.3 MB, bigger than the file)
     let lz = s.lz.map_or(0, |l| l.level);
     let brotli = s.lz.and_then(|l| l.brotli);
     let lz_here = s.lz.is_some_and(|l| {
-        !data.is_empty() && (hint.is_none() || matches!(hint, Some((_, 0xE0..=0xE2))) && l.x86 || l.brotli.is_some())
+        !data.is_empty() && (hint.is_none() || matches!(hint, Some((_, 0xE0..=0xE2))) && l.x86 || l.brotli.is_some() && !matches!(hint, Some((_, 0xA3 | 0xD0))))
     });
     let mut piece = FAST_PIECE;
     // already-compressed data: two 64 KB samples that do not shrink mean the stream is stored (not with brotli: it is quick on packed data and its four samples could all land in packed files of a mixed block, storing
@@ -689,7 +723,7 @@ let s = crate::knobs::cfg();
             // From `BWT_MIN` to `BWT_ALONE` both are run and the smaller kept (1-8 MB
             // corpus files: BWT -40..+9% against PPMd order 8: kernel sources and some prose prefer PPMd); above,
             // BWT alone (the block's reach decides).
-            let bw_on = data.len() >= BWT_MIN;
+            let bw_on = data.len() >= BWT_MIN && s.bwt_block_mb >= 16;
             if bw_on {
                 let (params, payload) = crate::bwt::compress(data);
                 let bw = Stream { method: M_BWT, params, raw_len: data.len() as u64, crc, payload };
@@ -721,7 +755,7 @@ let s = crate::knobs::cfg();
             // each piece holds its model memory (up to 256 MB): scheduled by memory like the main model's pieces
             let weights: Vec<u64> = parts.iter().map(|p| ((crate::ppm::mem_mb(p.len()) as u64) << 20) + p.len() as u64 * 2).collect();
             let order = crate::ppm::ORDER_SPLIT;
-            let coded = crate::archive::par_map_mem(&weights, crate::archive::mem_budget(), |k| {
+            let coded = crate::archive::par_map_mem(&weights, |k| {
                 let (params, payload) = crate::ppm::compress(parts[k], order);
                 stream(params, payload, parts[k], M_PPM)
             });
@@ -756,7 +790,7 @@ let s = crate::knobs::cfg();
             return one(data);
         }
         let parts: Vec<&[u8]> = data.chunks(pp).collect();
-        let coded = crate::archive::par_map(parts.len(), crate::archive::jobs_for(true), |k| one(parts[k]));
+        let coded = crate::archive::par_map(parts.len(), crate::archive::light_jobs(), |k| one(parts[k]));
         let mut payload = Vec::new();
         put_var(&mut payload, coded.len() as u64);
         for s in &coded {
@@ -817,7 +851,7 @@ let s = crate::knobs::cfg();
             return one(data);
         }
         let parts: Vec<&[u8]> = data.chunks(pp).collect();
-        let coded = crate::archive::par_map(parts.len(), crate::archive::jobs_for(true), |k| one(parts[k]));
+        let coded = crate::archive::par_map(parts.len(), crate::archive::light_jobs(), |k| one(parts[k]));
         let mut payload = Vec::new();
         put_var(&mut payload, coded.len() as u64);
         for s in &coded {
@@ -829,7 +863,7 @@ let s = crate::knobs::cfg();
     // 16 s); what the pieces lose in reach the shared index gives back
     let far_on = lz_here && s.lz.is_some_and(|l| l.long_range) && data.len() > 6 << 20 && data.len() < u32::MAX as usize;
     if far_on {
-        let threads = crate::archive::jobs_for(true);
+        let threads = crate::archive::light_jobs();
         let piece = (data.len() / threads).clamp(2 << 20, piece.max(2 << 20));
         let mut payload = Vec::new();
         let coded = crate::lz::compress_far(data, lz, piece, threads);
@@ -870,7 +904,7 @@ let s = crate::knobs::cfg();
             }
             let ss: Vec<&[u8]> = (0..4).map(|k| &data[(data.len() - SAMPLE) * (2 * k + 1) / 8..][..SAMPLE]).collect();
             let (b, c) = crate::progress::quiet(|| {
-                let v = crate::archive::par_map(8, crate::archive::jobs_for(true), |k| {
+                let v = crate::archive::par_map(8, crate::archive::light_jobs(), |k| {
                     let s = ss[k / 2];
                     if k % 2 == 0 { crate::bwt::compress(s).1.len() } else { encode_stream_h(s, MAX_DEPTH, None).payload.len() }
                 });
@@ -882,7 +916,18 @@ let s = crate::knobs::cfg();
             let (params, payload) = crate::bwt::compress(data);
             return Stream { method: M_BWT, params, raw_len: data.len() as u64, crc, payload };
         }
-        // long untyped streams: pieces of `FAST_PIECE` coded in parallel, each with its own model
+        // long untyped streams: pieces coded in parallel, each with its own model: no shorter than a core's share of
+        // the stream, or of the blocks coded beside it if that is more (`archive::batch_share`), and at least
+        // `FAST_PIECE` (the block chosen is what a model should see; cutting it finer than the cores need only cost
+        // context: a 1 GB block went in 64 pieces of 16 MB on 12 cores, and on one thread too). Each piece keeps its
+        // length, so unpacking is the same.
+        // (a piece is not cut again: it is coded as it is, `fast::in_piece`)
+        if !lz_here {
+            piece = piece.max(data.len().div_ceil(crate::archive::light_jobs().max(1))).max(crate::archive::batch_share() as usize);
+            if crate::fast::in_piece() {
+                piece = piece.max(data.len());
+            }
+        }
         // x86 / x64 code (exp 050): pieces too, each with the code model (one 200 MB program ran on one core: 105 s
         // each way under medium; +1.3% on that program for 4.4x; one thread keeps code whole)
         let code = !lz_here && matches!(hint, Some((_, 0xE0..=0xE2))) && crate::knobs::threads() > 1;
@@ -915,7 +960,7 @@ let s = crate::knobs::cfg();
         }
         if (hint.is_none() || lz_here || code || aud) && data.len() > piece + piece / 2 {
             let parts: Vec<&[u8]> = data.chunks(piece).collect();
-            let coded = crate::archive::par_map(parts.len(), crate::archive::jobs_for(true), |k| crate::fast::without_helper(|| encode_stream_h(parts[k], MAX_DEPTH, h2)));
+            let coded = crate::archive::par_map(parts.len(), crate::archive::light_jobs(), |k| crate::fast::without_helper(|| encode_stream_h(parts[k], MAX_DEPTH, h2)));
             let mut payload = Vec::new();
             put_var(&mut payload, coded.len() as u64);
             for s in &coded {
@@ -1027,7 +1072,8 @@ let s = crate::knobs::cfg();
             let per = 256 << 10; // smallest piece of a member
             // pieces: hyperthreads and efficiency cores add nothing to this memory-bound work (12700K: 8 pieces 47 s,
             // 12 pieces 45 s, 20 pieces 55 s on 10 MB) and every piece costs ratio (8: +1.1%, 12: +1.5%, 20: +1.7% with a larger head): `pieces`, 6
-            let n = crate::knobs::cfg().pieces.min(data.len() / per).max(1);
+            // (no more members than threads: on fewer threads they only cost ratio)
+            let n = crate::knobs::cfg().pieces.min(crate::knobs::threads()).min(data.len() / per).max(1);
             // memory (exp 055): every member has its own model next to the shared slot table (Max on 23 MB with
             // 8 members: 12.9 GB); as many as fit in half of the machine (fixed per machine, not "free now"), the
             // gang's own memory counted at most half of it (exp 170); exact sizes since exp 184 (`gang_members`)
@@ -1392,6 +1438,44 @@ fn lzma_beats_fast(d: &[u8], preset: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stream_is_never_written_bigger_than_stored() {
+        for v in [0u64, 1, 127, 128, 16383, 16384, 1 << 35, u64::MAX] {
+            let mut o = Vec::new();
+            super::put_var(&mut o, v);
+            assert_eq!(super::var_len(v), o.len(), "{v}");
+        }
+        // short streams, where the parameters of a coder are as big as what it saves
+        let mut x = 0x9E37_79B9u32;
+        for n in [1usize, 16, 144, 600] {
+            let d: Vec<u8> = (0..n).map(|i| if i % 3 == 0 { (i / 3) as u8 } else { x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (x >> 24) as u8 }).collect();
+            let s = super::encode_stream(&d);
+            let mut w = Vec::new();
+            super::ser_stream(&mut w, &s);
+            assert_eq!(w.len(), super::written_len(&s));
+            assert!(w.len() <= super::written_len_stored(n), "{n} bytes written as {}", w.len());
+            assert_eq!(super::decode_stream(&s).unwrap(), d);
+        }
+    }
+
+    /// A damaged repeat count in a row stream is an error before the rows are copied, not a copy until the memory
+    /// runs out.
+    #[test]
+    fn a_repeat_beyond_the_layout_is_refused() {
+        use super::{crc32, put_var, rows_rebuild, ser_stream, Stream, M_ROWS, M_STORED};
+        let inner = Stream { method: M_STORED, params: vec![], raw_len: 1, crc: crc32(b"x"), payload: b"x".to_vec() };
+        let mut p = Vec::new();
+        // rows of 1 byte, 4 rows, 2 runs: 1 kept row, then a repeat far beyond the 3 left
+        for v in [1, 4, 2, 1, 1 << 40] {
+            put_var(&mut p, v);
+        }
+        ser_stream(&mut p, &inner);
+        let s = Stream { method: M_ROWS, params: vec![], raw_len: 4, crc: 0, payload: p };
+        let t = std::time::Instant::now();
+        assert!(rows_rebuild(&s).unwrap_err().contains("more rows"));
+        assert!(t.elapsed().as_secs() < 5);
+    }
+
     #[test]
     fn drawn_images_are_told_from_photos() {
         let flat: Vec<u8> = (0..30000u32).flat_map(|i| { let c = (i / 100) as u8; [c, c, c] }).collect();

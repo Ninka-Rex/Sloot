@@ -169,6 +169,10 @@ pub fn compress(src: &[u8], small: bool) -> Vec<u8> {
 
 /// Decode one block into exactly `raw` bytes.
 pub fn decompress(s: &[u8], raw: usize) -> Option<Vec<u8>> {
+    // (LZ4 expands at most ~255 times: a larger size is damaged, and is not reserved)
+    if raw > s.len().saturating_mul(256).saturating_add(64) {
+        return None;
+    }
     let mut o: Vec<u8> = Vec::with_capacity(raw);
     let mut i = 0;
     loop {
@@ -222,6 +226,13 @@ pub fn decompress(s: &[u8], raw: usize) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stated size beyond what the block can expand to is refused before anything is reserved.
+    #[test]
+    fn a_size_beyond_the_block_is_refused() {
+        assert!(decompress(&[0x10, b'a'], 1 << 30).is_none());
+        assert_eq!(decompress(&[0x10, b'a'], 1).as_deref(), Some(&b"a"[..]));
+    }
 
     #[test]
     fn round_trip() {
