@@ -471,10 +471,12 @@ mod tests {
             std::thread::spawn(move || {
                 for _ in 0..2000 {
                     if t % 2 == 0 {
-                        // one model stays alive, so the next one asks the pool what it holds
+                        // a model is alive while the pool is asked, and the pool reads what the models hold (one slot at a
+                        // time: a thread that asked for a second while holding the first would wait for itself when
+                        // the slots are fewer than the threads, as on a two-core machine, and keep the others' too)
                         let a = coder_slot(1 << 20);
-                        let b = coder_slot(1 << 20);
-                        drop((a, b));
+                        crate::archive::par_map_mem(&[1 << 20], |k| k);
+                        drop(a);
                     } else {
                         crate::archive::par_map_mem(&[1 << 20, 1 << 20], |k| k);
                     }
