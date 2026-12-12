@@ -34,7 +34,7 @@ const MIN_LIST_W: f32 = 340.0;
 /// The width of Save and Delete.
 const PRESET_BUTTON: f32 = 58.0;
 /// Its height. The list of files is as high as the page; the settings beside it scroll if needed.
-const WINDOW_H: f32 = 500.0;
+const WINDOW_H: f32 = 512.0;
 /// The list is never lower than this (a window made small scrolls instead).
 const MIN_LIST_H: f32 = 200.0;
 
