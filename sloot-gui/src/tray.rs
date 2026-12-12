@@ -25,6 +25,8 @@ use windows::core::{BOOL, PCWSTR, w};
 
 /// Minimize goes to the tray (the setting, off unless the user turns it on); read by the subclass procedure.
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Show the "still running" notification on first minimize to tray (on by default).
+static NOTIFY_ENABLED: AtomicBool = AtomicBool::new(true);
 /// The "still running" notification was shown this session.
 static NOTIFIED: AtomicBool = AtomicBool::new(false);
 static MAIN: AtomicIsize = AtomicIsize::new(0);
@@ -129,7 +131,7 @@ fn to_tray() -> bool {
         }
         *hidden = list;
         tip_updates();
-        if !NOTIFIED.swap(true, Ordering::Relaxed) {
+        if NOTIFY_ENABLED.load(Ordering::Relaxed) && !NOTIFIED.swap(true, Ordering::Relaxed) {
             let mut d = icon_data();
             d.uFlags = NIF_INFO;
             d.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
@@ -139,6 +141,10 @@ fn to_tray() -> bool {
         }
     }
     true
+}
+
+pub fn set_notify(on: bool) {
+    NOTIFY_ENABLED.store(on, Ordering::Relaxed);
 }
 
 /// While the icon is there, its tooltip shows the jobs' progress, refreshed every two seconds (from a thread of its

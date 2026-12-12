@@ -4,9 +4,9 @@ use super::*;
 
 impl Predictor {
     /// Hashes of context i for the byte about to be coded; prefetches its slot and its run / history entries.
-    /// Reads the predictor only (`f20`: the caller's cache of the wiki markup state).
+    /// Reads the predictor only (`f16`, `f20`: the caller's caches of last punctuation and wiki markup state).
     #[allow(clippy::too_many_lines)]
-    pub(super) fn ctx_hash(&self, i: usize, ic: &[(u32, u32); NCMAX], f20: &mut Option<u32>) -> (u32, u32) {
+    pub(super) fn ctx_hash(&self, i: usize, ic: &[(u32, u32); NCMAX], f16: &mut Option<u32>, f20: &mut Option<u32>) -> (u32, u32) {
         let (c4, c8) = (self.c4, self.c8);
         let k = self.ctxs[i];
         let (a, b) = if self.img.is_some() || self.jp.is_some() || self.m3.is_some() { ic[k] } else { match k {
@@ -84,7 +84,7 @@ impl Predictor {
                     if m >> 20 & 1 != 0 && f20.is_none() {
                         *f20 = Some(self.wiki_state());
                     }
-                    self.fctx(m, k as u32, *f20)
+                    self.fctx(m, k as u32, *f16, *f20)
                 }
                 184..=186 => self.num.as_ref().unwrap().ctx(k - 184, c4),
                 // lead bytes (word classes of the dictionary) of the previous words
@@ -270,8 +270,7 @@ impl Predictor {
         let x = if self.big { hash3(b ^ 0x5851_F42D, a, k as u32 + 0x4D) } else { 0 };
         self.ht.prefetch(h, x);
         let ri = (h as usize ^ (x as usize) << 20) & self.rmask;
-        prefetch(self.runs[ri..].as_ptr() as *const u8);
-        prefetch(self.hist[ri..].as_ptr() as *const u8);
+        prefetch(self.rh[ri..].as_ptr() as *const u8);
         (h, x)
     }
 
@@ -281,6 +280,7 @@ impl Predictor {
         let mut nh = [0u32; NCMAX];
         let mut nx = [0u32; NCMAX];
         let mut ic = [(0u32, 0u32); NCMAX];
+        let mut f16: Option<u32> = None; // last punctuation within 64 bytes
         let mut f20: Option<u32> = None; // wiki markup state, shared by the feature contexts that use it
         if self.aud.is_some() {
             self.audio_contexts(&mut ic);
@@ -296,7 +296,8 @@ impl Predictor {
             self.ipred = ap;
         }
         for i in 0..nc {
-            (nh[i], nx[i]) = self.ctx_hash(i, &ic, &mut f20);
+            (nh[i], nx[i]) = self.ctx_hash(i, &ic, &mut f16, &mut f20);
+            self.ht.prefetch_pend(i);
         }
         // remember the byte just seen in each previous context (run model)
         if !self.buf.is_empty() {
@@ -304,16 +305,18 @@ impl Predictor {
             for i in 0..nc {
                 let h = self.hctx[i];
                 let ri = (h as usize ^ (self.hx[i] as usize) << 20) & self.rmask;
-                let (e, hv) = (self.runs[ri], &mut self.hist[ri]);
-                if e >> 16 != h >> 16 {
-                    *hv = 0;
-                } else if e & 0xff != b {
-                    *hv = ((*hv >> 16) + 1).min(2) << 16 | (*hv & 0xff) << 8 | (e & 0xff);
-                }
-                let e = &mut self.runs[ri];
+                let pair = self.rh[ri];
+                let e = pair as u32;
+                let mut hv = (pair >> 32) as u32;
                 let chk = h >> 16;
-                let cnt = if *e >> 16 == chk && *e & 0xff == b { ((*e >> 8) & 0xff).min(254) + 1 } else { 1 };
-                *e = chk << 16 | cnt << 8 | b;
+                if e >> 16 != chk {
+                    hv = 0;
+                } else if e & 0xff != b {
+                    hv = ((hv >> 16) + 1).min(2) << 16 | (hv & 0xff) << 8 | (e & 0xff);
+                }
+                let cnt = if e >> 16 == chk && e & 0xff == b { ((e >> 8) & 0xff).min(254) + 1 } else { 1 };
+                let ne = chk << 16 | cnt << 8 | b;
+                self.rh[ri] = ne as u64 | (hv as u64) << 32;
             }
         }
         for i in 0..nc {
@@ -322,9 +325,15 @@ impl Predictor {
             self.hx[i] = nx[i];
             self.slot[i] = self.ht.find_i(h, nx[i], i);
             let ri = (h as usize ^ (nx[i] as usize) << 20) & self.rmask;
-            let e = self.runs[ri];
-            self.run[i] = if e >> 16 == h >> 16 { e & 0xffff } else { 0 };
-            self.hb[i] = if self.run[i] != 0 { self.hist[ri] } else { 0 };
+            let pair = self.rh[ri];
+            let e = pair as u32;
+            if e >> 16 == h >> 16 {
+                self.run[i] = e & 0xffff;
+                self.hb[i] = (pair >> 32) as u32;
+            } else {
+                self.run[i] = 0;
+                self.hb[i] = 0;
+            }
         }
     }
 
@@ -334,7 +343,7 @@ impl Predictor {
     }
 
     /// Searched feature context (exp 043): hash of the features selected by `mask` (bit i = feature i).
-    pub(super) fn fctx(&self, mask: u64, k: u32, f20: Option<u32>) -> (u32, u32) {
+    pub(super) fn fctx(&self, mask: u64, k: u32, _f16: Option<u32>, f20: Option<u32>) -> (u32, u32) {
         let c4 = self.c4;
         let n = self.buf.len();
         let cls = |c: u32| -> u32 {
@@ -350,10 +359,10 @@ impl Predictor {
             }
         };
         let mut h = k.wrapping_mul(0x9E37_79B1);
-        for i in 0..32u32 {
-            if mask >> i & 1 == 0 {
-                continue;
-            }
+        let mut rem = mask as u32;
+        while rem != 0 {
+            let i = rem.trailing_zeros();
+            rem &= rem - 1;
             let v = match i {
                 0 => c4 & 0xff,
                 5 => self.word0,
@@ -361,46 +370,46 @@ impl Predictor {
                 12 => self.depth.min(15) | self.indent.min(31) << 4,
                 15 => if self.line0 < n { self.buf[self.line0] as u32 } else { 256 },
                 16 => {
-                    // last punctuation / bracket byte within 64 bytes
-                    let mut v = 0u32;
-                    for j in 1..=n.min(64) {
-                        let b = self.buf[n - j];
-                        if b.is_ascii_punctuation() {
-                            v = b as u32 | (j.min(15) as u32) << 8;
-                            break;
+                    if self.punc_pos[0] > 0 {
+                        let j = n - self.punc_pos[0] + 1;
+                        if j <= 64 {
+                            self.punc_byte[0] as u32 | (j.min(15) as u32) << 8
+                        } else {
+                            0
                         }
+                    } else {
+                        0
                     }
-                    v
                 }
                 17 => (c4 & 0xff) >> 4 | ((c4 >> 8) & 0xff) >> 4 << 4,
                 18 => self.top_open(),
                 20 => f20.unwrap_or_else(|| self.wiki_state()),
                 21 => {
-                    // words since the sentence start (., !, ?, newline)
-                    let mut c = 0u32;
-                    for j in 1..=n.min(256) {
-                        let b = self.buf[n - j];
-                        if matches!(b, b'.' | b'!' | b'?' | b'\n') {
-                            break;
-                        }
-                        c += (b == b' ') as u32;
-                    }
-                    c.min(15)
-                }
-                23 => {
-                    let mut v = 0u32;
-                    let mut k2 = 0;
-                    for j in 1..=n.min(128) {
-                        let b = self.buf[n - j];
-                        if b.is_ascii_punctuation() {
-                            v = v << 8 | b as u32;
-                            k2 += 1;
-                            if k2 == 2 {
+                    // words since the sentence start (., !, ?, newline) within 256 bytes
+                    if n - self.sent_pos < 256 || (self.sent_pos == 0 && n <= 256) {
+                        self.sent_sp.min(15)
+                    } else {
+                        let mut c = 0u32;
+                        for j in 1..=n.min(256) {
+                            let b = self.buf[n - j];
+                            if matches!(b, b'.' | b'!' | b'?' | b'\n') {
                                 break;
                             }
+                            c += (b == b' ') as u32;
                         }
+                        c.min(15)
                     }
-                    v
+                }
+                23 => {
+                    if self.punc_pos[0] > 0 && n - self.punc_pos[0] + 1 <= 128 {
+                        let mut v = self.punc_byte[0] as u32;
+                        if self.punc_pos[1] > 0 && n - self.punc_pos[1] + 1 <= 128 {
+                            v = (v << 8) | self.punc_byte[1] as u32;
+                        }
+                        v
+                    } else {
+                        0
+                    }
                 }
                 27 => self.para0,
                 29 => self.gap0,
@@ -416,6 +425,9 @@ impl Predictor {
     /// lies wholly inside the window, the later of open / close decides).
     pub(super) fn wiki_state(&self) -> u32 {
         let n = self.buf.len();
+        if self.wiki_pos == 0 || n - self.wiki_pos >= 160 {
+            return 0;
+        }
         let w = &self.buf[n.saturating_sub(160)..];
         let mut last = [-1i64; 6]; // [[ ]] {{ }} < >
         let mut q = 0u32;

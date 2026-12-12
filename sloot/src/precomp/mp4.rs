@@ -1,4 +1,4 @@
-//! MP4 / MOV chunk offsets (precomp kind 16).
+//! MP4 / MOV sample tables (precomp kind 16 legacy, kind 42 current).
 //!
 //! The `stco` / `co64` tables of an MP4 give the file offset of every chunk of every track — a large table (one
 //! 4- or 8-byte entry per chunk; 135 KB of a 1 MB file in the corpus) that costs ~3 bits per byte, although it is
@@ -9,7 +9,10 @@
 //! comes next) goes to the recon. Gaps, padding or odd layouts only make some differences non-zero: the inverse is
 //! exact for any layout. Only the offsets change, so the box structure of the plain stream is the original one.
 //!
-//! Recon: `[16] tracks:var chunks:var track-of-chunk bytes`.
+//! Kind 42 also delta-codes `stsc.first_chunk` (`fc[i] - fc[i-1] - 1`, almost always 0) and `stss` sync-sample
+//! numbers (`s[i] - s[i-1]`) in place, which are monotonically increasing 4-byte big-endian counters.
+//!
+//! Recon: `[42] tracks:var chunks:var track-of-chunk bytes` (chunks = 0 when `stco` was not contiguous).
 
 struct Trak {
     co: usize,    // byte offset of the first chunk-offset entry
@@ -18,7 +21,10 @@ struct Trak {
     ssz: u32,     // constant sample size (0 = per-sample table)
     sz: usize,    // byte offset of the first per-sample size
     ns: usize,    // samples in stsz
+    stsc_off: usize, // byte offset of the first stsc entry
+    stsc_n: usize,   // number of stsc entries
     sc: Vec<(u32, u32)>, // stsc runs: (first chunk, samples per chunk)
+    stss: Option<(usize, usize)>, // (byte offset of first stss entry, entry count)
 }
 
 fn be32(d: &[u8], p: usize) -> Option<u32> {
@@ -83,7 +89,11 @@ fn parse(d: &[u8]) -> Option<Vec<Trak>> {
             return None;
         }
         let sc = (0..nc).map(|i| (be32(d, cp + 8 + 12 * i).unwrap(), be32(d, cp + 12 + 12 * i).unwrap())).collect();
-        out.push(Trak { co: co + 8, n, w, ssz, sz: zp + 12, ns, sc });
+        let stss = child(d, s, e, b"stss").and_then(|(sp, _)| {
+            let nss = be32(d, sp + 4)? as usize;
+            (nss <= 1 << 26 && sp + 8 + 4 * nss <= d.len()).then_some((sp + 8, nss))
+        });
+        out.push(Trak { co: co + 8, n, w, ssz, sz: zp + 12, ns, stsc_off: cp + 8, stsc_n: nc, sc, stss });
     }
     (!out.is_empty() && out.len() < 256).then_some(out)
 }
@@ -131,47 +141,83 @@ fn put_var(o: &mut Vec<u8>, mut v: u64) {
 pub fn analyse(d: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
     let tr = parse(d)?;
     let total: usize = tr.iter().map(|t| t.n).sum();
-    if total < 64 {
+    let total_stsc: usize = tr.iter().map(|t| t.stsc_n).sum();
+    let total_stss: usize = tr.iter().filter_map(|t| t.stss.map(|x| x.1)).sum();
+    if total < 64 && total_stsc < 64 && total_stss < 64 {
         return None;
     }
-    let sizes: Vec<Vec<u64>> = tr.iter().map(|t| chunk_sizes(d, t)).collect();
     let mut plain = d.to_vec();
-    let mut next = vec![0usize; tr.len()];
-    let mut seq = Vec::with_capacity(total);
-    let mut e = 0u64;
-    let mut zeros = 0usize;
-    for _ in 0..total {
-        // the track whose next chunk comes first in the file
-        let mut best: Option<(u64, usize)> = None;
-        for (i, t) in tr.iter().enumerate() {
-            if next[i] < t.n {
-                let o = get(d, t.co + t.w * next[i], t.w);
-                if best.is_none_or(|b| o < b.0) {
-                    best = Some((o, i));
+    let mut seq = Vec::new();
+    let mut do_stco = false;
+    if total >= 64 {
+        let sizes: Vec<Vec<u64>> = tr.iter().map(|t| chunk_sizes(d, t)).collect();
+        let mut next = vec![0usize; tr.len()];
+        let mut cand_seq = Vec::with_capacity(total);
+        let mut e = 0u64;
+        let mut zeros = 0usize;
+        for _ in 0..total {
+            // the track whose next chunk comes first in the file
+            let mut best: Option<(u64, usize)> = None;
+            for (i, t) in tr.iter().enumerate() {
+                if next[i] < t.n {
+                    let o = get(d, t.co + t.w * next[i], t.w);
+                    if best.is_none_or(|b| o < b.0) {
+                        best = Some((o, i));
+                    }
                 }
             }
+            let (o, i) = best?;
+            let t = &tr[i];
+            let mask = if t.w == 4 { 0xffff_ffff } else { u64::MAX };
+            let res = o.wrapping_sub(e) & mask;
+            zeros += (res == 0) as usize;
+            put(&mut plain, t.co + t.w * next[i], t.w, res);
+            e = o.wrapping_add(sizes[i][next[i]]);
+            cand_seq.push(i as u8);
+            next[i] += 1;
         }
-        let (o, i) = best?;
-        let t = &tr[i];
-        let mask = if t.w == 4 { 0xffff_ffff } else { u64::MAX };
-        let res = o.wrapping_sub(e) & mask;
-        zeros += (res == 0) as usize;
-        put(&mut plain, t.co + t.w * next[i], t.w, res);
-        e = o.wrapping_add(sizes[i][next[i]]);
-        seq.push(i as u8);
-        next[i] += 1;
+        if zeros * 2 >= total {
+            seq = cand_seq;
+            do_stco = true;
+        } else {
+            // not a contiguous layout: restore stco bytes
+            for t in &tr {
+                plain[t.co..t.co + t.w * t.n].copy_from_slice(&d[t.co..t.co + t.w * t.n]);
+            }
+        }
     }
-    if zeros * 2 < total {
-        return None; // not a contiguous layout: leave the offsets to the model
+    if !do_stco && total_stsc < 64 && total_stss < 64 {
+        return None;
     }
-    let mut recon = vec![16u8];
+    // Delta-code stsc.first_chunk (fc[i] - prev - 1) and stss sync-sample numbers (s[i] - prev) in place.
+    for t in &tr {
+        let mut prev = 0u32;
+        for k in 0..t.stsc_n {
+            let p = t.stsc_off + 12 * k;
+            let fc = be32(d, p).unwrap();
+            let delta = fc.wrapping_sub(prev).wrapping_sub(1);
+            plain[p..p + 4].copy_from_slice(&delta.to_be_bytes());
+            prev = fc;
+        }
+        if let Some((sp, nss)) = t.stss {
+            let mut prev = 0u32;
+            for k in 0..nss {
+                let p = sp + 4 * k;
+                let v = be32(d, p).unwrap();
+                let delta = v.wrapping_sub(prev);
+                plain[p..p + 4].copy_from_slice(&delta.to_be_bytes());
+                prev = v;
+            }
+        }
+    }
+    let mut recon = vec![42u8];
     put_var(&mut recon, tr.len() as u64);
-    put_var(&mut recon, total as u64);
+    put_var(&mut recon, seq.len() as u64);
     recon.extend_from_slice(&seq);
     Some((d.len(), plain, recon))
 }
 
-/// Inverse of `analyse` (recon without the kind byte).
+/// Inverse of legacy kind 16 (recon without the kind byte).
 pub fn rebuild(plain: &[u8], r: &[u8]) -> Option<Vec<u8>> {
     let tr = parse(plain)?;
     let mut rd = super::Rd { b: r, p: 0 };
@@ -183,6 +229,60 @@ pub fn rebuild(plain: &[u8], r: &[u8]) -> Option<Vec<u8>> {
     let seq = rd.bytes(total).ok()?;
     let sizes: Vec<Vec<u64>> = tr.iter().map(|t| chunk_sizes(plain, t)).collect();
     let mut out = plain.to_vec();
+    let mut next = vec![0usize; tr.len()];
+    let mut e = 0u64;
+    for &s in seq {
+        let i = s as usize;
+        let t = tr.get(i)?;
+        if next[i] >= t.n {
+            return None;
+        }
+        let mask = if t.w == 4 { 0xffff_ffff } else { u64::MAX };
+        let o = e.wrapping_add(get(plain, t.co + t.w * next[i], t.w)) & mask;
+        put(&mut out, t.co + t.w * next[i], t.w, o);
+        e = o.wrapping_add(sizes[i][next[i]]);
+        next[i] += 1;
+    }
+    Some(out)
+}
+
+/// Inverse of kind 42 (recon without the kind byte): restores `stsc` and `stss` first, then `stco`/`co64`.
+pub fn rebuild_v2(plain: &[u8], r: &[u8]) -> Option<Vec<u8>> {
+    let tr0 = parse(plain)?;
+    let mut rd = super::Rd { b: r, p: 0 };
+    let nt = rd.var().ok()? as usize;
+    let total = rd.var().ok()? as usize;
+    if nt != tr0.len() || (total != 0 && total != tr0.iter().map(|t| t.n).sum::<usize>()) {
+        return None;
+    }
+    let seq = rd.bytes(total).ok()?;
+    let mut out = plain.to_vec();
+    for t in &tr0 {
+        let mut prev = 0u32;
+        for k in 0..t.stsc_n {
+            let p = t.stsc_off + 12 * k;
+            let delta = be32(&out, p)?;
+            let fc = prev.wrapping_add(delta).wrapping_add(1);
+            out[p..p + 4].copy_from_slice(&fc.to_be_bytes());
+            prev = fc;
+        }
+        if let Some((sp, nss)) = t.stss {
+            let mut prev = 0u32;
+            for k in 0..nss {
+                let p = sp + 4 * k;
+                let delta = be32(&out, p)?;
+                let v = prev.wrapping_add(delta);
+                out[p..p + 4].copy_from_slice(&v.to_be_bytes());
+                prev = v;
+            }
+        }
+    }
+    if total == 0 {
+        return Some(out);
+    }
+    // Re-parse so `sc` has the restored first_chunk values before computing chunk sizes.
+    let tr = parse(&out)?;
+    let sizes: Vec<Vec<u64>> = tr.iter().map(|t| chunk_sizes(&out, t)).collect();
     let mut next = vec![0usize; tr.len()];
     let mut e = 0u64;
     for &s in seq {

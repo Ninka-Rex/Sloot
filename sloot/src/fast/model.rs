@@ -4,6 +4,10 @@ use super::*;
 
 impl Model {
     pub fn new(lvl: u8, tbits: u8, img: Option<(usize, usize)>, len: usize) -> Model {
+        Self::new_rev(FAST_REV, lvl, tbits, img, len)
+    }
+
+    pub fn new_rev(rev: u8, lvl: u8, tbits: u8, img: Option<(usize, usize)>, len: usize) -> Model {
         // a JPEG coefficient stream is marked by channels 0xD0 (no geometry)
         let jpeg = matches!(img, Some((_, 0xD0)));
         let aud = matches!(img, Some((_, 0xA0)));
@@ -83,15 +87,18 @@ let s = crate::knobs::cfg();
         let ens = full && alone && big_enough && s.word_helper && (wdt || ctext || generic || x86.is_some() || arm);
         // the long match model
         let m2min = if plain && lv_on(lvl, Extra::LongMatch) { 32 } else { 0 };
-        let nx = n + 3 + if m2min > 0 { 2 } else { 0 };
+        let r13 = rev >= 13;
+        let has_o2 = r13;
+        let nx = n + 3 + if m2min > 0 { 2 } else { 0 } + has_o2 as usize + r13 as usize;
         // mixer learning rate: text-like kinds and JPEG train faster
         let lr = if ctext || wdt || jpeg { 2 } else { 4 };
-        // the three main mixers of a level 2 text stream learn at per-weight-set rates
-        let set_rate = (full && (ctext || wdt)).then_some(SET_RATE);
+        // per-weight-set learning rates (rev 13: all streams; rev 12: level 2 text only)
+        let set_rate = (r13 || (full && (ctext || wdt))).then_some(SET_RATE);
         let tb = tbits as usize;
         let mb = (tb - 1).clamp(16, 24);
         let iv2 = lv_on(lvl, Extra::Image) && img.is_some();
         Model {
+            rev,
             lvl,
             n,
             t: vec![[0u8; 16]; 1 << tb],
@@ -100,6 +107,9 @@ let s = crate::knobs::cfg();
             cx: [0; MAXC],
             sm: Sm::states(n, 1023),
             o1: Sm::flat(1 << 16, 255),
+            o2: if has_o2 { Some(Sm::flat(if full { 1 << 20 } else { 1 << 18 }, 255)) } else { None },
+            o2_base: 0,
+            a3_base: 0,
             mt: vec![0u32; 1 << mb],
             mmask: (1 << mb) - 1,
             mptr: 0,
@@ -107,12 +117,13 @@ let s = crate::knobs::cfg();
             mkey: 0,
             mexp: 0,
             mm: Sm::flat(256, 1023),
-            x: [0; 2 * MAXC + 6],
+            x: [0; 2 * MAXC + 8],
             nx,
             mx: Mixer::new(nx, 16 * 256, lr).set_rates(set_rate),
             mx2: if full { Some(Mixer::new(nx, 256 * 8, lr).set_rates(set_rate)) } else { None },
             a1: Apm::new(256 + 32 * 256, 7),
             a2: Apm::new(1 << 16, 7),
+            a3: if r13 && full { Some(Apm::new(1 << 16, 7)) } else { None },
             pr: 2048,
             buf: Vec::with_capacity(crate::container::cap(len as u64)),
             c0: 1,
@@ -168,7 +179,7 @@ let s = crate::knobs::cfg();
             nl: Box::default(),
             ilp: 0,
             m2: if m2min > 0 {
-                Some(Box::new(Mm2 { min: m2min, t: vec![0; 1 << mb], mask: (1 << mb) - 1, h: 0, ml: (0..m2min).fold(1u64, |a, _| a.wrapping_mul(HM)), len: 0, ptr: 0, exp: 0, sm: Sm::flat(64, 1023), base: nx - 2, act: false, sel: 0 }))
+                Some(Box::new(Mm2 { min: m2min, t: vec![0; 1 << mb], mask: (1 << mb) - 1, h: 0, ml: (0..m2min).fold(1u64, |a, _| a.wrapping_mul(HM)), len: 0, ptr: 0, exp: 0, sm: Sm::flat(64, 1023), base: n + 3, act: false, sel: 0 }))
             } else {
                 None
             },
@@ -234,23 +245,39 @@ let s = crate::knobs::cfg();
     pub(super) fn find_slot(&mut self, i: usize, h: u64) {
         let chk = (h >> 56) as u8 | 1;
         let base = (h as usize) & self.tmask;
-        let mut best = base;
-        let mut bp = u32::MAX;
-        for k in 0..3 {
-            let j = (base ^ k) & self.tmask;
-            let s = &self.t[j];
-            if s[0] == chk {
-                self.slot[i] = j;
+        let j1 = base ^ 1;
+        let j2 = base ^ 2;
+        debug_assert!(self.tmask < self.t.len());
+        // SAFETY: self.tmask is (1 << tb) - 1 < self.t.len(), so base, base^1, base^2 are all <= self.tmask
+        let t = &mut self.t;
+        unsafe {
+            if t.get_unchecked(base)[0] == chk {
+                self.slot[i] = base;
                 return;
             }
-            let pr = priority(s[1]);
-            if pr < bp {
-                bp = pr;
-                best = j;
+            if t.get_unchecked(j1)[0] == chk {
+                self.slot[i] = j1;
+                return;
             }
+            if t.get_unchecked(j2)[0] == chk {
+                self.slot[i] = j2;
+                return;
+            }
+            let p0 = priority(t.get_unchecked(base)[1]);
+            let p1 = priority(t.get_unchecked(j1)[1]);
+            let p2 = priority(t.get_unchecked(j2)[1]);
+            let (mut best, mut bp) = (base, p0);
+            if p1 < bp {
+                bp = p1;
+                best = j1;
+            }
+            if p2 < bp {
+                best = j2;
+            }
+            let dst = t.get_unchecked_mut(best);
+            *dst = [0u8; 16];
+            dst[0] = chk;
+            self.slot[i] = best;
         }
-        self.t[best] = [0u8; 16];
-        self.t[best][0] = chk;
-        self.slot[i] = best;
     }
 }

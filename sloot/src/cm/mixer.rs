@@ -17,6 +17,7 @@ pub struct Mixer {
     w: Vec<i32>,
     sel_off: Vec<usize>,
     row: Vec<usize>,
+    row_idx: Vec<usize>,
     pr: Vec<i32>,
     pub out: Vec<i32>,
     lr: i32,
@@ -40,6 +41,18 @@ pub struct Mixer {
 /// 16-bit mode: a weight set whose |error| (12-bit) is at most this is not updated.
 const ELIM: i32 = 32;
 
+/// Precomputed `ceil(2^32 / (16 + c))` for `c < 4096`: replaces 19-24 64-bit integer divisions per bit
+/// in `Mixer::update16` bit-for-bit for all `num <= 65536`.
+static RSB_INV: [u64; 4096] = {
+    let mut t = [0u64; 4096];
+    let mut c = 0usize;
+    while c < 4096 {
+        t[c] = (1u64 << 32).div_ceil(16 + c as u64);
+        c += 1;
+    }
+    t
+};
+
 impl Mixer {
     pub fn new(n: usize, sizes: &[usize], lr: i32, init_w: i32) -> Self {
         let mut sel_off = Vec::new();
@@ -49,13 +62,21 @@ impl Mixer {
             tot += s;
         }
         let k = sizes.len();
+        let rl = if n >= 8 { n.div_ceil(8) * 8 } else { n };
+        let mut w = vec![0; tot * rl];
+        if init_w != 0 {
+            for r in 0..tot {
+                w[r * rl..r * rl + n].fill(init_w);
+            }
+        }
         Mixer {
             n,
-            x: vec![0; n],
+            x: vec![0; rl],
             nx: 0,
-            w: vec![init_w; tot * n],
+            w,
             sel_off,
             row: vec![0; k],
+            row_idx: vec![0; k],
             pr: vec![2048; k],
             out: vec![0; k],
             lr,
@@ -65,7 +86,7 @@ impl Mixer {
             energy: 0,
             sel: vec![0; k],
             q16: false,
-            rl: n,
+            rl,
             w16: Vec::new(),
             x16: Vec::new(),
             rsb: 0,
@@ -77,12 +98,12 @@ impl Mixer {
 
     /// Middle-layer init: every row of weight set i starts as the unit vector e_i (pass-through of input i).
     pub fn with_identity(mut self) -> Self {
-        let n = self.n;
+        let rl = self.rl.max(1);
         for i in 0..self.sel_off.len() {
-            let end = if i + 1 < self.sel_off.len() { self.sel_off[i + 1] } else { self.w.len() / n };
+            let end = if i + 1 < self.sel_off.len() { self.sel_off[i + 1] } else { self.w.len() / rl };
             for r in self.sel_off[i]..end {
-                for j in 0..n {
-                    self.w[r * n + j] = if j == i { 1 << 16 } else { 0 };
+                for j in 0..self.n {
+                    self.w[r * rl + j] = if j == i { 1 << 16 } else { 0 };
                 }
             }
         }
@@ -100,22 +121,22 @@ impl Mixer {
 
     /// Set the initial weight of input j in every row.
     pub fn with_input_weight(mut self, j: usize, v: i32) -> Self {
-        let n = self.n;
-        for r in 0..self.w.len() / n {
-            self.w[r * n + j] = v;
+        let rl = self.rl.max(1);
+        for r in 0..self.w.len() / rl {
+            self.w[r * rl + j] = v;
         }
         self
     }
 
     /// Switch to the 16-bit weight mode (call right after `new`).
     pub fn with_q16(mut self) -> Self {
-        let n = self.n.max(1);
-        let rows = self.w.len() / n;
+        let old_rl = self.rl.max(1);
+        let rows = self.w.len() / old_rl;
         self.rl = self.n.div_ceil(16) * 16;
         self.w16 = vec![0; rows * self.rl];
         for r in 0..rows {
             for j in 0..self.n {
-                self.w16[r * self.rl + j] = (self.w[r * n + j] >> 3).clamp(-32768, 32767) as i16;
+                self.w16[r * self.rl + j] = (self.w[r * old_rl + j] >> 3).clamp(-32768, 32767) as i16;
             }
         }
         self.x16 = vec![0; self.rl];
@@ -157,7 +178,7 @@ impl Mixer {
         if self.q16 {
             super::ConsView { ptr: self.w16.as_mut_ptr() as usize, len: self.w16.len(), row: self.rl.max(1), ty: 0 }
         } else {
-            super::ConsView { ptr: self.w.as_mut_ptr() as usize, len: self.w.len(), row: self.n.max(1), ty: 2 }
+            super::ConsView { ptr: self.w.as_mut_ptr() as usize, len: self.w.len(), row: self.rl.max(1), ty: 2 }
         }
     }
 
@@ -183,9 +204,7 @@ impl Mixer {
     #[inline(always)]
     fn mark(&mut self) {
         if !self.gmark.is_empty() {
-            let rl = self.rl.max(1);
-            for i in 0..self.row.len() {
-                let k = self.row[i] / rl;
+            for &k in &self.row_idx {
                 if self.gmark[k] == 0 {
                     self.gmark[k] = 1;
                     self.gdirty.push(k as u32);
@@ -197,36 +216,52 @@ impl Mixer {
     #[inline(always)]
     pub fn select(&mut self, i: usize, ctx: usize) {
         self.sel[i] = ctx;
-        let r = (self.sel_off[i] + ctx) * self.rl;
+        let k = self.sel_off[i] + ctx;
+        self.row_idx[i] = k;
+        let r = k * self.rl;
         self.row[i] = r;
         if self.q16 {
             // weights of the chosen set: fetched while the caller still computes inputs
             let p = self.w16[r..].as_ptr() as *const u8;
-            for k in (0..self.rl * 2).step_by(64) {
-                super::slots::prefetch(unsafe { p.add(k) });
+            for o in (0..self.rl * 2).step_by(64) {
+                super::slots::prefetch(unsafe { p.add(o) });
+            }
+        } else if self.w.len() > 16384 {
+            let p = self.w[r..].as_ptr() as *const u8;
+            for o in (0..self.rl * 4).step_by(64) {
+                super::slots::prefetch(unsafe { p.add(o) });
             }
         }
     }
 
-    /// The dot products and the loops around them, compiled once per CPU kind (`isa`): the kernels inline here.
-    pub fn mix(&mut self) {
-        mix_d(self)
-    }
-
     #[inline(always)]
-    fn mix_k<const V: bool>(&mut self) {
+    pub fn mix_k<const V: bool>(&mut self) {
         if self.q16 {
             return self.mix16::<V>();
         }
         let nx = self.nx;
-        let x = &self.x[..nx];
+        let len = if nx == self.n { self.rl } else { nx };
+        let x = &self.x[..len];
         if self.nlms > 0 {
-            let e: i64 = x.iter().map(|&a| a as i64 * a as i64).sum();
+            let e = super::simd::dot_i32_i64_k::<V>(x, x);
             self.energy = e / nx.max(1) as i64;
         }
-        for i in 0..self.row.len() {
-            let w = &self.w[self.row[i]..self.row[i] + nx];
-            let dot = super::simd::dot_i32_i64_k::<V>(x, w);
+        let n = self.row.len();
+        let mut i = 0;
+        while i + 2 <= n {
+            let (r0, r1) = (self.row[i], self.row[i + 1]);
+            let [d0, d1] = super::simd::dot_i32_i64x2_k::<V>(x, &self.w[r0..r0 + len], &self.w[r1..r1 + len]);
+            let s0 = ((d0 >> 16) as i32).clamp(-2047, 2047);
+            let s1 = ((d1 >> 16) as i32).clamp(-2047, 2047);
+            self.out[i] = s0;
+            self.pr[i] = squash(s0);
+            self.out[i + 1] = s1;
+            self.pr[i + 1] = squash(s1);
+            i += 2;
+        }
+        if i < n {
+            let r0 = self.row[i];
+            let dot = super::simd::dot_i32_i64_k::<V>(x, &self.w[r0..r0 + len]);
             let s = ((dot >> 16) as i32).clamp(-2047, 2047);
             self.out[i] = s;
             self.pr[i] = squash(s);
@@ -236,17 +271,33 @@ impl Mixer {
     #[inline(always)]
     fn mix16<const V: bool>(&mut self) {
         let nx = self.nx;
-        let e: i64 = self.x[..nx].iter().map(|&a| a as i64 * a as i64).sum();
+        let e = super::simd::pack_energy16_k::<V>(&self.x[..nx], &mut self.x16);
         self.energy = e / nx.max(1) as i64;
-        for (d, &a) in self.x16.iter_mut().zip(&self.x[..nx]) {
-            *d = a.clamp(-32768, 32767) as i16;
-        }
         let rl = self.rl;
-        for i in 0..self.row.len() {
+        let n = self.row.len();
+        let mut i = 0;
+        while i + 4 <= n {
+            let (r0, r1, r2, r3) = (self.row[i], self.row[i + 1], self.row[i + 2], self.row[i + 3]);
+            let ds = super::simd::dot16x4_k::<V>(
+                &self.x16,
+                &self.w16[r0..r0 + rl],
+                &self.w16[r1..r1 + rl],
+                &self.w16[r2..r2 + rl],
+                &self.w16[r3..r3 + rl],
+            );
+            for k in 0..4 {
+                let s = (ds[k] >> 13).clamp(-2047, 2047);
+                self.out[i + k] = s;
+                self.pr[i + k] = squash(s);
+            }
+            i += 4;
+        }
+        while i < n {
             let dot = super::simd::dot16_k::<V>(&self.x16, &self.w16[self.row[i]..self.row[i] + rl]);
             let s = (dot >> 13).clamp(-2047, 2047);
             self.out[i] = s;
             self.pr[i] = squash(s);
+            i += 1;
         }
     }
 
@@ -260,6 +311,8 @@ impl Mixer {
     fn update16<const V: bool>(&mut self, y: u32) {
         let rl = self.rl;
         let sc = if self.nlms > 0 { self.step_scale() } else { 1 << 16 };
+        let mut jobs = [(0usize, 0i16); 32];
+        let mut nj = 0usize;
         for i in 0..self.row.len() {
             let e12 = ((y as i32) << 12) - self.pr[i];
             if e12.abs() <= ELIM {
@@ -267,8 +320,17 @@ impl Mixer {
             }
             let mut lr = if i & 1 == 1 && self.lrb > 0 { self.lrb } else { self.lr } as i64;
             if self.rsb > 0 {
-                let c = &mut self.cnt[self.row[i] / rl];
-                lr += (lr * self.rsb * 2) / (16 + *c as i64);
+                let c = &mut self.cnt[self.row_idx[i]];
+                let cv = *c as usize;
+                let num = lr * self.rsb * 2;
+                let add = if cv < RSB_INV.len() && num >= 0 && num <= 65536 {
+                    ((num as u64 * unsafe { *RSB_INV.get_unchecked(cv) }) >> 32) as i64
+                } else if num >= 0 && num < 16 + cv as i64 {
+                    0
+                } else {
+                    num / (16 + cv as i64)
+                };
+                lr += add;
                 *c = c.saturating_add(1);
             }
             let err = ((e12 as i64) * lr * sc) >> 16;
@@ -278,58 +340,81 @@ impl Mixer {
                 continue;
             }
             let r = self.row[i];
+            if nj < jobs.len() {
+                jobs[nj] = (r, e4);
+                nj += 1;
+            } else {
+                super::simd::train16_k::<V>(&mut self.w16[r..r + rl], &self.x16, e4);
+            }
+        }
+        let mut j = 0;
+        let base = self.w16.as_mut_ptr();
+        while j + 4 <= nj {
+            let ((r0, e0), (r1, e1), (r2, e2), (r3, e3)) = (jobs[j], jobs[j + 1], jobs[j + 2], jobs[j + 3]);
+            debug_assert!(r0 != r1 && r0 != r2 && r0 != r3 && r1 != r2 && r1 != r3 && r2 != r3);
+            debug_assert!(r0 + rl <= self.w16.len() && r1 + rl <= self.w16.len() && r2 + rl <= self.w16.len() && r3 + rl <= self.w16.len());
+            // SAFETY: each selector i owns a disjoint row range in w16, so r0..r3 are non-overlapping
+            unsafe {
+                super::simd::train16x4_k::<V>(&self.x16, base.add(r0), e0, base.add(r1), e1, base.add(r2), e2, base.add(r3), e3);
+            }
+            j += 4;
+        }
+        while j < nj {
+            let (r, e4) = jobs[j];
             super::simd::train16_k::<V>(&mut self.w16[r..r + rl], &self.x16, e4);
+            j += 1;
         }
         self.nx = 0;
     }
 
-    pub fn update(&mut self, y: u32) {
-        update_d(self, y)
-    }
-
     #[inline(always)]
-    fn update_k<const V: bool>(&mut self, y: u32) {
+    pub fn update_k<const V: bool>(&mut self, y: u32) {
         self.mark();
         if self.q16 {
             return self.update16::<V>(y);
         }
         let nx = self.nx;
+        let len = if nx == self.n { self.rl } else { nx };
+        let n = self.row.len();
+        let base = self.w.as_mut_ptr();
         if self.nlms > 0 {
             let sc = self.step_scale();
-            for i in 0..self.row.len() {
-                let err = ((((y as i64) << 12) - self.pr[i] as i64) * self.lr as i64 * sc) >> 16;
-                let err = err.clamp(-(1 << 30), 1 << 30);
+            let mut i = 0;
+            while i + 2 <= n {
+                let e0 = (((((y as i64) << 12) - self.pr[i] as i64) * self.lr as i64 * sc) >> 16).clamp(-(1 << 30), 1 << 30);
+                let e1 = (((((y as i64) << 12) - self.pr[i + 1] as i64) * self.lr as i64 * sc) >> 16).clamp(-(1 << 30), 1 << 30);
+                let (r0, r1) = (self.row[i], self.row[i + 1]);
+                debug_assert!(r0 != r1 && r0 + len <= self.w.len() && r1 + len <= self.w.len());
+                unsafe { super::simd::train_i32x2_k::<V>(&self.x[..len], base.add(r0), e0, base.add(r1), e1) };
+                i += 2;
+            }
+            if i < n {
+                let err = (((((y as i64) << 12) - self.pr[i] as i64) * self.lr as i64 * sc) >> 16).clamp(-(1 << 30), 1 << 30);
                 let r = self.row[i];
-                let w = &mut self.w[r..r + nx];
-                super::simd::train_i32_k::<V>(w, &self.x[..nx], err);
+                super::simd::train_i32_k::<V>(&mut self.w[r..r + len], &self.x[..len], err);
             }
         } else {
-            for i in 0..self.row.len() {
+            let mut i = 0;
+            while i + 2 <= n {
+                let e0 = ((((y as i32) << 12) - self.pr[i]) * self.lr) as i64;
+                let e1 = ((((y as i32) << 12) - self.pr[i + 1]) * self.lr) as i64;
+                let (r0, r1) = (self.row[i], self.row[i + 1]);
+                debug_assert!(r0 != r1 && r0 + len <= self.w.len() && r1 + len <= self.w.len());
+                unsafe { super::simd::train_i32x2_k::<V>(&self.x[..len], base.add(r0), e0, base.add(r1), e1) };
+                i += 2;
+            }
+            if i < n {
                 let err = (((y as i32) << 12) - self.pr[i]) * self.lr;
                 let r = self.row[i];
-                let w = &mut self.w[r..r + nx];
-                for (wj, &xj) in w.iter_mut().zip(&self.x[..nx]) {
-                    *wj += (xj * err + 0x8000) >> 16;
-                }
+                super::simd::train_i32_k::<V>(&mut self.w[r..r + len], &self.x[..len], err as i64);
             }
         }
         self.nx = 0;
     }
 }
 
-v3fn!(fn mix_d(m: &mut Mixer) => mix_f);
-#[inline(always)]
-fn mix_f<const V: bool>(m: &mut Mixer) {
-    m.mix_k::<V>()
-}
-v3fn!(fn update_d(m: &mut Mixer, y: u32) => update_f);
-#[inline(always)]
-fn update_f<const V: bool>(m: &mut Mixer, y: u32) {
-    m.update_k::<V>(y)
-}
-
 impl crate::cm::snap::Snap for Mixer {
     fn snap(&mut self, s: &mut crate::cm::snap::Snapper) {
-        crate::snap_fields!(self, s, n, x, nx, w, sel_off, row, pr, out, lr, lrb, nlms, nlms_d, energy, q16, sel, rl, w16, x16, rsb, cnt);
+        crate::snap_fields!(self, s, n, x, nx, w, sel_off, row, row_idx, pr, out, lr, lrb, nlms, nlms_d, energy, q16, sel, rl, w16, x16, rsb, cnt);
     }
 }

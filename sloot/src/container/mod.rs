@@ -51,7 +51,7 @@ pub const M_FSTAG: u64 = 16;
 /// Params / payload: see `pix.rs`.
 pub const M_PIX: u64 = 17;
 mod decode;
-pub use decode::{decode_retry, decode_stream, leaves};
+pub use decode::{current_name, decode_retry, decode_stream, leaves};
 
 /// Flag in a depth argument: the data went through the derivers already (the archive does that per file).
 pub(crate) const DERIVED: u32 = 0x100;
@@ -599,13 +599,21 @@ fn encode_stream_any(data: &[u8], depth: u32, hint: Option<(u32, u8)>) -> Stream
             // the coders now see these streams instead of `data` (the segment table is a few bytes, left out)
             let unwrapped = (main.len() + plains.len() + recons.len() + imgs.iter().map(|i| i.0.len()).sum::<usize>()) as u64;
             crate::progress::resized(data.len() as u64, unwrapped);
+            // the largest part keeps its share of the block's memory reservation: the small ones would start first and
+            // take part of it (exp 269). Parts: 0 main, 1 plains, 2 recons, 3.. images
+            let sizes: Vec<usize> = [main.len(), plains.len(), recons.len()].into_iter().chain(imgs.iter().map(|i| i.0.len())).collect();
+            let big = (0..sizes.len()).max_by_key(|&i| (sizes[i], std::cmp::Reverse(i))).unwrap_or(0);
+            let hold = if sizes[big] >= 1 << 20 { Some(crate::archive::hold_for(crate::archive::block_mem(sizes[big] as u64))) } else { None };
+            let held = hold.as_ref().is_some_and(|h| h.is_set());
+            let on = |i: usize| held && i == big;
             let (a, b, c, ims) = std::thread::scope(|sc| {
-                let ha = crate::knobs::paced(sc.spawn(crate::progress::carry(|| encode_stream_d(&main, MAX_DEPTH))));
-                let hc = crate::knobs::paced(sc.spawn(crate::progress::carry(|| encode_stream_d(&recons, MAX_DEPTH))));
-                let hi: Vec<_> = imgs.iter().map(|&(d, h)| crate::knobs::paced(sc.spawn(crate::progress::carry(move || encode_stream_h(d, MAX_DEPTH, Some(h)))))).collect();
-                let b = encode_stream_d(&plains, depth + 1);
+                let ha = crate::knobs::paced(sc.spawn(crate::progress::carry(|| crate::archive::as_held_part(on(0), || encode_stream_d(&main, MAX_DEPTH)))));
+                let hc = crate::knobs::paced(sc.spawn(crate::progress::carry(|| crate::archive::as_held_part(on(2), || encode_stream_d(&recons, MAX_DEPTH)))));
+                let hi: Vec<_> = imgs.iter().enumerate().map(|(k, &(d, h))| crate::knobs::paced(sc.spawn(crate::progress::carry(move || crate::archive::as_held_part(on(3 + k), || encode_stream_h(d, MAX_DEPTH, Some(h))))))).collect();
+                let b = crate::archive::as_held_part(on(1), || encode_stream_d(&plains, depth + 1));
                 (ha.join().unwrap(), b, hc.join().unwrap(), hi.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>())
             });
+            drop(hold);
             drop(imgs);
             drop(segs);
             // the segment table (gaps, lengths, hints) is coded like any other stream: with hundreds of embedded
@@ -655,19 +663,24 @@ let s = crate::knobs::cfg();
     if lz_here && hint.is_none() && s.lz.is_some_and(|l| l.ppm) && data.len() >= 64 {
         let order = crate::ppm::ORDER;
         let stream = |params: Vec<u8>, payload: Vec<u8>, d: &[u8], method: u64| Stream { method, params, raw_len: d.len() as u64, crc: crc32(d), payload };
-        if data.len() <= 768 << 10 {
+        // Binary streams that clearly suit LZMA2 (and are not text or UTF-16) skip the PPMd trial and go straight to
+        // LZMA2 below: faster and avoids PPMd/LZ beating LZMA2 on <= 768 KB executables/DLLs.
+        let lzma_pre = s.lzma_binary.filter(|_| brotli.is_none() && data.len() >= 64 << 10 && lzma_suits(data));
+        let skip_ppm = lzma_pre.is_some() && !texty(data);
+        if !skip_ppm && data.len() <= 768 << 10 {
             // small texts: order 6, 8, 16 or 24 (books of 100-600 KB differ by up to 6% either way; logs and markup
             // like the long orders, exp 132 / 137). Every candidate and the LZ coding run at once (exp 143: the
             // trials one after another made Normal 45 % slower on small streams); the choice is the same as before:
             // 6 vs 8, then 16 only where 8 won, then 24 only where 16 won.
             let q = |o: u8| crate::progress::quiet(|| crate::ppm::compress(data, o));
-            let (main, alt, long, longer, (lp, lc)) = std::thread::scope(|sc| {
+            let (main, alt, long, longer, (lp, lc), lzm) = std::thread::scope(|sc| {
                 let alt = sc.spawn(move || q(if order == 6 { 8 } else { 6 }));
                 let long = sc.spawn(move || q(crate::ppm::ORDER_LONG));
                 let longer = sc.spawn(move || q(crate::ppm::ORDER_LONGER));
                 let lzh = sc.spawn(|| crate::progress::quiet(|| crate::lz::compress(data, lz as u8)));
+                let lzmh = lzma_pre.map(|preset| sc.spawn(move || crate::progress::quiet(|| lzma_pack(data, preset))));
                 let main = crate::ppm::compress(data, order);
-                (main, alt.join().unwrap(), long.join().unwrap(), longer.join().unwrap(), lzh.join().unwrap())
+                (main, alt.join().unwrap(), long.join().unwrap(), longer.join().unwrap(), lzh.join().unwrap(), lzmh.map(|h| h.join().unwrap()))
             });
             let (mut pp, mut pc) = main;
             if alt.1.len() < pc.len() {
@@ -679,11 +692,18 @@ let s = crate::knobs::cfg();
             if pp[1] == crate::ppm::ORDER_LONG && longer.1.len() < pc.len() {
                 (pp, pc) = longer;
             }
-            if pc.len().min(lc.len()) >= data.len() {
+            let (mut bm, mut bp, mut bc) = if pc.len() < lc.len() { (M_PPM, pp, pc) } else { (M_LZ, lp, lc) };
+            if let Some((mp, mc)) = lzm {
+                if mc.len() < bc.len() {
+                    (bm, bp, bc) = (M_LZMA, mp, mc);
+                }
+            }
+            if bc.len() >= data.len() {
                 return Stream { method: M_STORED, params: vec![], raw_len: data.len() as u64, crc, payload: data.to_vec() };
             }
-            return if pc.len() < lc.len() { stream(pp, pc, data, M_PPM) } else { stream(lp, lc, data, M_LZ) };
+            return stream(bp, bc, data, bm);
         }
+        if !skip_ppm {
         // three 256 KB samples, each coded by PPMd (order 8, 16, 24) and LZ, all at once (exp 143); the sizes are
         // used exactly as before: 16 where the samples prefer it over 8, then 24 where it beats 16
         let sample = |k: usize| {
@@ -766,6 +786,7 @@ let s = crate::knobs::cfg();
             }
             return Stream { method: M_SPLIT, params: vec![], raw_len: data.len() as u64, crc, payload };
         }
+        }
     }
 // `lzma_binary` (exp 108): binary streams of the fast-engine and LZ profiles (not fastest's brotli path) go to
     // LZMA2 instead: 57 MB of executables 14.28 MB / 10.6 s -> 13.89 MB / 3.4 s. Only streams of 64 KB or more (on
@@ -807,7 +828,7 @@ let s = crate::knobs::cfg();
         // (up to 32 MB: LZMA2 runs on one core)
         let drawn = p[1] == 0 && brotli.is_some() && data.len() <= 32 << 20 && drawn_image(data, p[6] as usize);
         let (px, lzm) = std::thread::scope(|sc| {
-            let h = drawn.then(|| sc.spawn(|| crate::progress::quiet(|| lzma_pack(data, 3))));
+            let h = drawn.then(|| sc.spawn(|| crate::progress::quiet(|| lzma_pack(data, 5))));
             (crate::pix::compress(&p, data), h.map(|h| h.join().unwrap()))
         });
         if let Some((lp, lb)) = lzm {
@@ -824,12 +845,11 @@ let s = crate::knobs::cfg();
     }
     if let (true, Some(bq)) = (lz_here, brotli) {
         let pp = 4 << 20;
-        // binary and machine-code streams go to LZMA2 instead (executables -4.8 %, binary -1 % against brotli 6)
-        let preset = s.lz.and_then(|l| l.lzma_code).filter(|_| lzma_suits(data));
+        let lzma_preset = s.lz.and_then(|l| l.lzma_code);
+        let whole_lzma = lzma_preset.is_some() && lzma_suits(data);
         let one = |d: &[u8]| -> Stream {
-            // text goes to PPMd (exp 234: dev -1.0 points, pack +0.5 s, unpack +0.9 s); the rest of what is not
-            // binary to brotli
-            let (method, params, payload) = if let Some(preset) = preset {
+            // text goes to PPMd (exp 234: dev -1.0 points, pack +0.5 s, unpack +0.9 s); binary to LZMA2; rest to brotli
+            let (method, params, payload) = if let Some(preset) = lzma_preset.filter(|_| lzma_suits(d)) {
                 let (p, b) = lzma_pack(d, preset);
                 (M_LZMA, p, b)
             } else if hint.is_none() && text_like(d) {
@@ -846,7 +866,7 @@ let s = crate::knobs::cfg();
         };
         // LZMA2 is slower than brotli 6: its pieces are 2 MB so a binary stream uses every core (exp 233: 1 MB
         // pieces lost 0.15 points on dev, 4 MB took 0.7 s more for 0.2)
-        let pp = if preset.is_some() { 2 << 20 } else { pp };
+        let pp = if whole_lzma { 2 << 20 } else { pp };
         if data.len() <= pp + pp / 2 {
             return one(data);
         }
@@ -922,10 +942,19 @@ let s = crate::knobs::cfg();
         // context: a 1 GB block went in 64 pieces of 16 MB on 12 cores, and on one thread too). Each piece keeps its
         // length, so unpacking is the same.
         // (a piece is not cut again: it is coded as it is, `fast::in_piece`)
+        // Cap batch_share so a single huge slow block (e.g. 178 MB text inside a 4 GB unwrapped batch) is not
+        // forced onto one core as a long-tail straggler after every other block finishes (exp 312).
+        const SHARE_CAP: usize = 32 << 20;
+        const STAG_SHARE_CAP: usize = 24 << 20;
+        let mut stag_piece = piece;
         if !lz_here {
-            piece = piece.max(data.len().div_ceil(crate::archive::light_jobs().max(1))).max(crate::archive::batch_share() as usize);
+            let per_core = data.len().div_ceil(crate::archive::light_jobs().max(1));
+            let bs = crate::archive::batch_share() as usize;
+            piece = piece.max(per_core).max(bs.min(SHARE_CAP));
+            stag_piece = stag_piece.max(per_core).max(bs.min(STAG_SHARE_CAP));
             if crate::fast::in_piece() {
                 piece = piece.max(data.len());
+                stag_piece = stag_piece.max(data.len());
             }
         }
         // x86 / x64 code (exp 050): pieces too, each with the code model (one 200 MB program ran on one core: 105 s
@@ -946,9 +975,9 @@ let s = crate::knobs::cfg();
         // big text (exp 182): staggered fork, members that start from copies of one model (`fast::stag_members`;
         // enwik8 under high: 4 independent pieces 18.47 MB in 57 s, 4 staggered members 17.77 MB in 61 s, 2 members
         // with 2 GB tables and the local-vocabulary contexts 17.43 MB in 116 s)
-        let stag_n = if data.len() > piece + piece / 2 { crate::fast::stag_members(data.len()) } else { 0 };
-        if !lz_here && hint.is_none() && fast == 2 && stag_n >= 2 && data.len() > piece + piece / 2 {
-            let kind = if crate::fast::lv_on(fast, crate::fast::Extra::Dictionary) && data.starts_with(crate::precomp::wdict::MAGIC) { 0x57 } else if crate::fast::lv_on(fast, crate::fast::Extra::Text) && texty(data) && plain_text(data) { 0x43 } else { 0 };
+        let stag_n = if data.len() > stag_piece + stag_piece / 2 { crate::fast::stag_members(data.len()) } else { 0 };
+        if !lz_here && hint.is_none() && fast == 2 && stag_n >= 2 && data.len() > stag_piece + stag_piece / 2 {
+            let kind = if crate::fast::lv_on(fast, crate::fast::Extra::Dictionary) && data.starts_with(crate::precomp::wdict::MAGIC) { 0x57 } else if crate::fast::lv_on(fast, crate::fast::Extra::Text) && texty(data) { 0x43 } else { 0 };
             if kind > 0 {
                 let n = stag_n;
                 let shape = crate::fast::STAG_SHAPE;
@@ -1081,10 +1110,11 @@ let s = crate::knobs::cfg();
         } else {
             1
         };
+        prm.ppmx = prm.text && gang_n == 1 && crate::knobs::cfg().ppm_mixer;
         let gang = |p: Params| cm::compress_gang(data, p, gang_n, if img_rows > 0 { img_rows } else { 256 }, img_rows > 0);
         let payload = if gang_n > 1 { gang(prm) } else { cm::compress(data, prm) };
         if payload.len() < data.len() {
-            let mut params = vec![MODEL_REV, prm.tbits, prm.mmbits | (prm.num as u8) << 7];
+            let mut params = vec![MODEL_REV, prm.tbits, prm.mmbits | (prm.num as u8) << 7 | (prm.ppmx as u8) << 6];
             if let Some((ch, bps)) = prm.audio {
                 params.extend_from_slice(&[0xA0, ch, bps]);
             } else if prm.jpeg {
@@ -1395,7 +1425,7 @@ const FASTEST_PPM_ORDER: u8 = 10;
 fn text_like(d: &[u8]) -> bool {
     let w = &d[..d.len().min(1 << 16)];
     let n = w.iter().filter(|&&b| (32..127).contains(&b) || b == 9 || b == 10 || b == 13 || b >= 0xC0).count();
-    !w.is_empty() && n * 10 >= w.len() * 9
+    !w.is_empty() && n * 100 >= w.len() * 85
 }
 
 /// Fastest profile, exp 105: binary data LZMA2 models better than brotli. Up to four 64 KB samples: under 85 %
@@ -1416,7 +1446,7 @@ fn lzma_suits(d: &[u8]) -> bool {
         return false;
     }
     let e: f64 = h.iter().filter(|&&c| c > 0).map(|&c| { let q = c as f64 / n as f64; -q * q.log2() }).sum();
-    (pr * 1000) < n * 850 && e * 1000.0 < 7200.0
+    (pr * 1000) < n * 850 && e * 1000.0 < 7700.0
 }
 
 /// Fast-engine profiles, exp 108: LZMA2 only where it clearly beats the fast engine on two 256 KB samples (at 1/3 and

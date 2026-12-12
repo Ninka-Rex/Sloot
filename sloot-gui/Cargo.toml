@@ -1,6 +1,6 @@
 [package]
 name = "sloot-gui"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 license = "MIT"
 description = "Small desktop front end for the sloot compressor (Windows and Linux)"
@@ -42,5 +42,6 @@ unsafe_code = "deny"
 # size (exp 248: 8.12 -> 6.79 MB; the app does little work of its own, sloot does the compressing)
 lto = "fat"
 codegen-units = 1
+panic = "abort"
 strip = "symbols"
 opt-level = "s"

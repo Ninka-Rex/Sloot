@@ -121,6 +121,29 @@ const LIGHT: &str = "cm-light";
 const MEDIUM: &str = "cm-medium";
 const FULL: &str = "cm-full";
 
+/// A method label as stored in an archive, in today's names. Archives made before the names changed hold
+/// "cm-fast-1", "cm-x86-fast-2", "cm-text" or "cm"; they are shown as "cm-light", "cm-medium-x86", "cm-full-text" and
+/// "cm-full". Any other label (and every new one) is shown as it is.
+pub fn current_name(m: &str) -> String {
+    // (a block's label may join several coders with a plus)
+    if m.contains('+') {
+        return m.split('+').map(current_name).collect::<Vec<_>>().join("+");
+    }
+    if m.starts_with("cm-light") || m.starts_with("cm-medium") || m.starts_with("cm-full") {
+        return m.to_string();
+    }
+    for (old, new) in [("-fast-1", LIGHT), ("-fast-2", MEDIUM)] {
+        match m.strip_suffix(old).and_then(|k| k.strip_prefix("cm")) {
+            Some(kind) if kind.is_empty() || kind.starts_with('-') => return format!("{new}{kind}"),
+            _ => {}
+        }
+    }
+    match m.strip_prefix("cm") {
+        Some(kind) if kind.is_empty() || (kind.starts_with('-') && !kind.contains("fast")) => format!("{FULL}{kind}"),
+        _ => m.to_string(),
+    }
+}
+
 /// A fast-engine stream by what it holds (`params[3]`) and its level (`params[1]`): "cm-light-text",
 /// "cm-medium-x86". The engine codes text and source code alike, so both are "text".
 fn fast_name(params: &[u8]) -> String {
@@ -342,10 +365,11 @@ pub fn decode_stream(s: &Stream) -> Result<Vec<u8>, String> {
 /// writes with this too (`container::cm_stream`): a setting the params cannot express would make the decoder run a
 /// different model (rev 59 bug: a text-like .NET stream was coded with the IL model and stored as plain code).
 pub(super) fn cm_params(params: &[u8]) -> Result<Params, String> {
-    if params.len() < 3 || params[0] != MODEL_REV {
+    if params.len() < 3 || !(crate::model::MIN_MODEL_REV..=MODEL_REV).contains(&params[0]) {
         return Err(format!(
-            "stream uses CM model revision {:?}; this build implements revision {}",
+            "stream uses CM model revision {:?}; this build implements revisions {}..={}",
             params.first(),
+            crate::model::MIN_MODEL_REV,
             MODEL_REV
         ));
     }
@@ -371,8 +395,36 @@ pub(super) fn cm_params(params: &[u8]) -> Result<Params, String> {
         net: marker == 0xB7,
         wd: marker == 0xB8,
         pyc: marker == 0xBA,
+        ppmx: params[0] >= 34 && params[2] & 0x40 != 0,
         lite: false,
     })
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::current_name;
+
+    /// Labels stored by earlier builds are shown in today's names; new and unrelated labels are left alone.
+    #[test]
+    fn old_labels_are_shown_in_the_new_names() {
+        for (old, new) in [
+            ("cm-fast-1", "cm-light"),
+            ("cm-fast-2", "cm-medium"),
+            ("cm-x86-fast-2", "cm-medium-x86"),
+            ("cm-text-fast-1", "cm-light-text"),
+            ("cm", "cm-full"),
+            ("cm-jpeg", "cm-full-jpeg"),
+            ("cm-fast-2+lzma", "cm-medium+lzma"),
+            ("cm-medium-text", "cm-medium-text"),
+            ("cm-light", "cm-light"),
+            ("cm-full-image", "cm-full-image"),
+            ("lzma2", "lzma2"),
+            ("stored", "stored"),
+            ("cmx", "cmx"),
+        ] {
+            assert_eq!(current_name(old), new, "{old}");
+        }
+    }
 }
 
 #[cfg(test)]

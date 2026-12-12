@@ -3,17 +3,17 @@
 use super::state::STATES;
 
 /// 2^17/(2n+3): adaptation rate 1/(n+1.5) for a context seen n times.
-const fn build_dt() -> [i64; 1024] {
-    let mut t = [0i64; 1024];
+const fn build_dt() -> [u32; 1024] {
+    let mut t = [0u32; 1024];
     let mut i = 0;
     while i < 1024 {
-        t[i] = (1i64 << 17) / (2 * i as i64 + 3);
+        t[i] = (1u32 << 17) / (2 * i as u32 + 3);
         i += 1;
     }
     t
 }
 
-static DT: [i64; 1024] = build_dt();
+static DT: [u32; 1024] = build_dt();
 
 /// Context -> adaptive probability. Entry = 22-bit probability << 10 | 10-bit count.
 #[derive(Clone)]
@@ -36,12 +36,18 @@ impl StateMap {
     }
 
     #[inline(always)]
+    pub fn prefetch(&self, cx: usize) {
+        super::prefetch(self.t.as_ptr().wrapping_add(cx) as *const u8);
+    }
+
+    #[inline(always)]
     pub fn update(&mut self, y: u32) {
-        let e = &mut self.t[self.cx];
+        // SAFETY: self.cx was bounds-checked in p()
+        let e = unsafe { self.t.get_unchecked_mut(self.cx) };
         let n = *e & 1023;
         let p = (*e >> 10) as i64;
-        let np = p + ((((y as i64) << 22) - p) * DT[n as usize] >> 16);
-        *e = ((np.clamp(0, (1 << 22) - 1) as u32) << 10) | (n + (n < self.limit) as u32);
+        let np = p + ((((y as i64) << 22) - p) * DT[n as usize] as i64 >> 16);
+        *e = ((np as u32) << 10) | (n + (n < self.limit) as u32);
     }
 }
 
@@ -63,7 +69,7 @@ pub struct FlatMaps {
 
 impl FlatMaps {
     pub fn new(n: usize, stride: usize, limit: u32, init: impl Fn(usize) -> u32) -> Self {
-        FlatMaps { t: (0..n * stride).map(|k| init(k % stride.max(1))).collect(), stride, limit, cx: vec![0; n] }
+        FlatMaps { t: (0..n * stride).map(|k| init(k % stride.max(1))).collect(), stride, limit, cx: vec![0; n + 8] }
     }
 
     /// 12-bit probability of entry idx of context i (remembered for `update`).
@@ -85,8 +91,46 @@ impl FlatMaps {
         let e = &mut self.t[self.cx[i] as usize];
         let n = *e & 1023;
         let p = (*e >> 10) as i64;
-        let np = p + ((((y as i64) << 22) - p) * DT[n as usize] >> 16);
+        let np = p + ((((y as i64) << 22) - p) * DT[n as usize] as i64 >> 16);
         *e = ((np.clamp(0, (1 << 22) - 1) as u32) << 10) | (n + (n < self.limit) as u32);
+    }
+
+    #[inline(always)]
+    pub fn update_all(&mut self, n: usize, y: u32) {
+        let y22 = (y as i64) << 22;
+        let lim = self.limit;
+        let t = &mut self.t;
+        let len = t.len();
+        for &c in &self.cx[..n] {
+            let ci = c as usize;
+            debug_assert!(ci < len);
+            let e = unsafe { t.get_unchecked_mut(ci) };
+            let cnt = *e & 1023;
+            let p = (*e >> 10) as i64;
+            let np = p + ((y22 - p) * DT[cnt as usize] as i64 >> 16);
+            *e = ((np as u32) << 10) | (cnt + (cnt < lim) as u32);
+        }
+    }
+
+    /// Like `update_all`, skipping entries whose remembered index is `u32::MAX` (unused `idx == 0` run entries).
+    #[inline(always)]
+    pub fn update_all_opt(&mut self, n: usize, y: u32) {
+        let y22 = (y as i64) << 22;
+        let lim = self.limit;
+        let t = &mut self.t;
+        let len = t.len();
+        for &c in &self.cx[..n] {
+            if c == u32::MAX {
+                continue;
+            }
+            let ci = c as usize;
+            debug_assert!(ci < len);
+            let e = unsafe { t.get_unchecked_mut(ci) };
+            let cnt = *e & 1023;
+            let p = (*e >> 10) as i64;
+            let np = p + ((y22 - p) * DT[cnt as usize] as i64 >> 16);
+            *e = ((np as u32) << 10) | (cnt + (cnt < lim) as u32);
+        }
     }
 }
 

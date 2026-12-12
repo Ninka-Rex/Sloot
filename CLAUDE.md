@@ -77,7 +77,7 @@ The first input folder needs a `tiny.txt` at its top and at least 1 MB of data.
 
 ## Archive format
 
-- Every archive starts with `SLR` and the format number, `BUILD_REV` in `sloot/src/header.rs` (now 96), the profile
+- Every archive starts with `SLR` and the format number, `BUILD_REV` in `sloot/src/header.rs` (now 97), the profile
   number and the knobs it was made with. The decoder uses those.
 - Bump `BUILD_REV` whenever decoding changes, and say so. `OLDEST_REV` is the oldest format still read.
 - Also bump the engine's own number when its predictions change: `MODEL_REV` (`model/mod.rs`), `FAST_REV`
@@ -112,7 +112,8 @@ app reads those lines). A skipped file is never deleted by `--move`. The command
 
 `sloot info` and the Method column say `cm-light` (fast engine level 1: medium), `cm-medium` (fast engine level 2:
 high) or `cm-full` (main model: ultra), then what the stream holds, for example `cm-medium-text`. The names are built in
-`container/decode.rs` (`fast_name`, `leaves`) and stored as plain labels in the index; nothing reads them back.
+`container/decode.rs` (`fast_name`, `leaves`) and stored as plain labels in the index; nothing reads them back. Archives made before the rename hold
+`cm-fast-1` and the like: `current_name` (same file) shows those in today's names when listing.
 
 ## Command line
 

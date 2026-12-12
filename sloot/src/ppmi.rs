@@ -66,6 +66,7 @@ fn size_class(n: usize) -> usize {
     SLAB_SIZES.len() - 1
 }
 
+#[derive(Clone)]
 struct PpmTrie {
     ctxs: Vec<Ctx>,
     slab: Vec<State>,
@@ -278,7 +279,7 @@ impl PpmTrie {
     }
 
     /// Fill `probs[0..256]` (total ~ `PPM_BASE_SCALE`) from active `min_ctx` chain.
-    fn collect(&mut self, min_ctx: u32, prev_sym: u8, probs: &mut [u32; 256]) -> u8 {
+    fn collect(&mut self, min_ctx: u32, prev_sym: u8, probs: &mut [u32; 256]) -> (u8, u32) {
         self.tick = self.tick.wrapping_add(1);
         if self.tick == 0 {
             self.seen.fill(0);
@@ -335,15 +336,33 @@ impl PpmTrie {
                     let esc_share = ((rem as u64 * esc_num as u64) / denom as u64) as u32;
                     let sym_budget = rem.saturating_sub(esc_share);
                     let mut allocated = 0u32;
-                    for st in states {
-                        let s = st.sym as usize;
-                        if self.seen[s] != tick {
-                            let m = ((sym_budget as u64 * st.freq as u64) / unmasked_sum as u64) as u32;
-                            self.seen[s] = tick;
-                            self.vals[s] = m;
-                            self.touched[self.ntouched] = s as u8;
-                            self.ntouched += 1;
-                            allocated += m;
+                    if unmasked_cnt == 1 {
+                        for st in states {
+                            let s = st.sym as usize;
+                            if self.seen[s] != tick {
+                                self.seen[s] = tick;
+                                self.vals[s] = sym_budget;
+                                self.touched[self.ntouched] = s as u8;
+                                self.ntouched += 1;
+                                allocated = sym_budget;
+                                break;
+                            }
+                        }
+                    } else {
+                        let d = unmasked_sum as u64;
+                        let inv = ((1u128 << 64) / d as u128) as u64;
+                        for st in states {
+                            let s = st.sym as usize;
+                            if self.seen[s] != tick {
+                                let num = sym_budget as u64 * st.freq as u64;
+                                let q = ((num as u128 * inv as u128) >> 64) as u64;
+                                let m = (q + u64::from(num.wrapping_sub(q.wrapping_mul(d)) >= d)) as u32;
+                                self.seen[s] = tick;
+                                self.vals[s] = m;
+                                self.touched[self.ntouched] = s as u8;
+                                self.ntouched += 1;
+                                allocated += m;
+                            }
                         }
                     }
                     rem = rem.saturating_sub(allocated);
@@ -362,15 +381,20 @@ impl PpmTrie {
         } else {
             0
         };
+        let mut total = 0u32;
         for i in 0..256 {
-            probs[i] = (((self.ord0_freq[i] as u64 * k0) >> 12) as u32).max(1);
+            let v = (((self.ord0_freq[i] as u64 * k0) >> 12) as u32).max(1);
+            probs[i] = v;
+            total += v;
         }
         for idx in 0..self.ntouched {
             let s = self.touched[idx] as usize;
-            probs[s] = self.vals[s].max(1);
+            let nv = self.vals[s].max(1);
+            total = total - probs[s] + nv;
+            probs[s] = nv;
             self.vals[s] = 0;
         }
-        top_ord
+        (top_ord, total)
     }
 
     fn rescale_ctx(&mut self, c_id: u32) {
@@ -560,6 +584,7 @@ struct Slot2 {
     c1: u8,
 }
 
+#[derive(Clone)]
 struct Hash2Tab {
     slots: Vec<Slot2>,
     mask: usize,
@@ -632,6 +657,7 @@ fn mix64(mut x: u64) -> u64 {
 
 const N_AUX: usize = 6; // [Match, WordBi, WordTri, WordSkip, Skip1, DocCache]
 
+#[derive(Clone)]
 struct Engine {
     ppm: PpmTrie,
     // Auxiliary predictors
@@ -655,8 +681,8 @@ struct Engine {
     w_len: u8,
     in_wdict: bool,
     min_ctx: u32,
-    // 8 context rows x 6 log-linear weights
-    weights: [[f32; N_AUX]; 8],
+    // 8 context rows x 6 Q8 log-linear weights (256 = 1.0)
+    weights: [[i32; N_AUX]; 8],
     probs: [u32; 256],
     exp2_lut: &'static [u32],
 }
@@ -672,10 +698,8 @@ impl Engine {
         let w_pow = if len >= 32 << 20 { 20 } else if len >= 8 << 20 { 18 } else { 16 };
         let sk_pow = if len >= 32 << 20 { 19 } else { 17 };
 
-        let mut weights = [[0.0f32; N_AUX]; 8];
-        for r in &mut weights {
-            *r = [1.8, 0.8, 1.0, 0.6, 0.4, 0.9]; // sensible initial priors tuned immediately by SGD
-        }
+        // Q8 initial priors (~[1.8, 0.8, 1.0, 0.6, 0.4, 0.9]), tuned immediately by integer SGD
+        let weights = [[461i32, 205, 256, 154, 102, 230]; 8];
 
         Self {
             ppm: PpmTrie::new(mem_mb, max_ord),
@@ -724,19 +748,19 @@ impl Engine {
         }
     }
 
-    fn update_all(&mut self, sym: u8, sym_p_q14: u32, total: u32, ctx_row: usize, cands: &[(u8, [f32; N_AUX]); 14], nc: usize) {
-        // 1. SGD update for log-linear weights: lr * sum f * (y - p)
-        let inv_tot = 1.0f32 / (total as f32);
-        let lr = 0.14f32;
+    fn update_all(&mut self, sym: u8, sym_p_q14: u32, total: u32, ctx_row: usize, cands: &[(u8, [i32; N_AUX]); 14], nc: usize) {
+        // 1. Deterministic integer SGD update for Q8 log-linear weights: lr * sum f * (y - p)
+        let tot = (total as i64).max(1);
         let w = &mut self.weights[ctx_row];
         for i in 0..nc {
             let (c_sym, f) = cands[i];
-            let target = if c_sym == sym { 1.0f32 } else { 0.0f32 };
-            let p = (self.probs[c_sym as usize] as f32) * inv_tot;
-            let err = target - p;
+            let target_q12: i64 = if c_sym == sym { 4096 } else { 0 };
+            let p_q12: i64 = ((self.probs[c_sym as usize] as i64) << 12) / tot;
+            let err_q12 = target_q12 - p_q12;
             for k in 0..N_AUX {
-                if f[k] != 0.0 {
-                    w[k] = (w[k] + lr * err * f[k]).clamp(-1.0, 8.0);
+                if f[k] != 0 {
+                    let dw = ((36 * err_q12 * f[k] as i64) >> 20) as i32;
+                    w[k] = (w[k] + dw).clamp(-256, 2048);
                 }
             }
         }
@@ -863,15 +887,15 @@ impl Engine {
 }
 
 impl Engine {
-    fn predict_with_cached_probs(&mut self, sk_key: u64) -> (u32, usize, [(u8, [f32; N_AUX]); 14], usize) {
+    fn predict_with_cached_probs(&mut self, sk_key: u64, mut total: u32) -> (u32, usize, [(u8, [i32; N_AUX]); 14], usize) {
         let prev = (self.c4 & 0xFF) as u8;
         let after_ws = matches!(prev, b' ' | b'\n' | b'\t' | b'.' | b',' | b'[' | b']' | b'{' | b'}' | 0x80..=0xFF);
         let ctx_row = ((self.in_wdict as usize) << 2) | ((after_ws as usize) << 1) | ((self.mlen >= 6) as usize);
 
-        let mut cands: [(u8, [f32; N_AUX]); 14] = [(0, [0.0; N_AUX]); 14];
+        let mut cands: [(u8, [i32; N_AUX]); 14] = [(0, [0; N_AUX]); 14];
         let mut nc = 0usize;
 
-        let mut push_feat = |sym: u8, feat_idx: usize, val: f32| {
+        let mut push_feat = |sym: u8, feat_idx: usize, val: i32| {
             for i in 0..nc {
                 if cands[i].0 == sym {
                     if val > cands[i].1[feat_idx] {
@@ -881,7 +905,7 @@ impl Engine {
                 }
             }
             if nc < cands.len() {
-                let mut f = [0.0f32; N_AUX];
+                let mut f = [0i32; N_AUX];
                 f[feat_idx] = val;
                 cands[nc] = (sym, f);
                 nc += 1;
@@ -890,7 +914,7 @@ impl Engine {
 
         if self.mlen >= 5 && self.mpos < self.buf.len() {
             let mb = self.buf[self.mpos];
-            let s = if self.mlen >= 24 { 2.0 } else { 0.4 + (self.mlen.min(24) as f32) * 0.065 };
+            let s = if self.mlen >= 24 { 512 } else { 102 + (self.mlen.min(24) as i32) * 17 };
             push_feat(mb, 0, s);
         }
 
@@ -902,11 +926,11 @@ impl Engine {
 
         let mut add_slot2 = |q: Option<(u8, u8, u8, u8)>, fidx: usize| {
             if let Some((s0, c0, s1, c1)) = q {
-                let tot = c0 as f32 + c1 as f32 + 2.0;
-                let conf0 = (c0 as f32 / tot) * ((c0 as f32).min(24.0) / 10.0);
+                let tot = c0 as i32 + c1 as i32 + 2;
+                let conf0 = (c0 as i32 * 256 / tot) * (c0 as i32).min(24) / 10;
                 push_feat(s0, fidx, conf0);
                 if c1 > 2 {
-                    let conf1 = (c1 as f32 / tot) * ((c1 as f32).min(16.0) / 14.0);
+                    let conf1 = (c1 as i32 * 256 / tot) * (c1 as i32).min(16) / 14;
                     push_feat(s1, fidx, conf1);
                 }
             }
@@ -917,26 +941,28 @@ impl Engine {
         add_slot2(self.wskip.query(k_wskip), 3);
         add_slot2(self.skip1.query(sk_key), 4);
         if let Some((s0, c0)) = self.doc_query(k_doc) {
-            push_feat(s0, 5, ((c0 as f32).min(12.0)) * 0.14);
+            push_feat(s0, 5, (c0 as i32).min(12) * 36);
         }
 
         if nc > 0 {
             let w = &self.weights[ctx_row];
             for i in 0..nc {
                 let (sym, f) = cands[i];
-                let mut d = 0.0f32;
+                let mut d = 0i32;
                 for k in 0..N_AUX {
                     d += w[k] * f[k];
                 }
-                let q8 = (d * 256.0).round() as i32;
+                let q8 = d >> 8;
                 if q8 != 0 {
                     let mul = self.exp2_lut[(q8 + 1024).clamp(0, 2560) as usize];
-                    self.probs[sym as usize] = (((self.probs[sym as usize] as u64 * mul as u64) >> 10) as u32).clamp(1, 1 << 20);
+                    let old = self.probs[sym as usize];
+                    let nv = (((old as u64 * mul as u64) >> 10) as u32).clamp(1, 1 << 20);
+                    total = total - old + nv;
+                    self.probs[sym as usize] = nv;
                 }
             }
         }
 
-        let mut total: u32 = self.probs.iter().sum();
         if total > (1 << 19) {
             let mut sh = 1u32;
             while (total >> sh) > (1 << 19) {
@@ -952,15 +978,16 @@ impl Engine {
     }
 }
 
-/// Exp 221 (knob `pmx`): this engine as one more model inside the main model's mixer. At each byte it
+/// Exp 221 / 294 (knob `ppm_mixer`): this engine as one more model inside the main model's mixer. At each byte it
 /// builds the 256-way distribution once; each bit's probability is a ratio of two sums of it (running sums).
+#[derive(Clone)]
 pub struct PpmIn {
     eng: Engine,
     cum: [u32; 257],
     sk_key: u64,
     total: u32,
     ctx_row: usize,
-    cands: [(u8, [f32; N_AUX]); 14],
+    cands: [(u8, [i32; N_AUX]); 14],
     nc: usize,
     top_ord: u8,
     ready: bool,
@@ -968,14 +995,15 @@ pub struct PpmIn {
 
 impl PpmIn {
     pub fn new(len: usize) -> Self {
-        Self { eng: Engine::new(len), cum: [0; 257], sk_key: 0, total: 1, ctx_row: 0, cands: [(0, [0.0; N_AUX]); 14], nc: 0, top_ord: 0, ready: false }
+        Self { eng: Engine::new(len), cum: [0; 257], sk_key: 0, total: 1, ctx_row: 0, cands: [(0, [0; N_AUX]); 14], nc: 0, top_ord: 0, ready: false }
     }
 
     fn begin_byte(&mut self) {
         let prev = (self.eng.c4 & 0xFF) as u8;
-        self.top_ord = self.eng.ppm.collect(self.eng.min_ctx, prev, &mut self.eng.probs);
+        let (top_ord, base_total) = self.eng.ppm.collect(self.eng.min_ctx, prev, &mut self.eng.probs);
+        self.top_ord = top_ord;
         self.sk_key = self.eng.skip_key(self.top_ord);
-        let (total, ctx_row, cands, nc) = self.eng.predict_with_cached_probs(self.sk_key);
+        let (total, ctx_row, cands, nc) = self.eng.predict_with_cached_probs(self.sk_key, base_total);
         self.total = total;
         self.ctx_row = ctx_row;
         self.cands = cands;
@@ -997,9 +1025,9 @@ impl PpmIn {
         let w = 256usize >> bp;
         let lo = ((c0 as usize) & ((1usize << bp) - 1)) * w;
         let half = w >> 1;
-        let m0 = (self.cum[lo + half] - self.cum[lo]) as u64;
         let m1 = (self.cum[lo + w] - self.cum[lo + half]) as u64;
-        ((m1 * 4096 / (m0 + m1).max(1)) as i32).clamp(1, 4095)
+        let tot = (self.cum[lo + w] - self.cum[lo]) as u64;
+        ((m1 * 4096 / tot.max(1)) as i32).clamp(1, 4095)
     }
 
     /// Order of the highest context that had symbols for this byte (0 if none): large = a long, usually deterministic match.
@@ -1015,11 +1043,5 @@ impl PpmIn {
         self.eng.step_skip_update(self.sk_key, sym);
         self.eng.update_all(sym, sym_p_q14, self.total, self.ctx_row, &self.cands, self.nc);
         self.ready = false;
-    }
-}
-
-impl Clone for PpmIn {
-    fn clone(&self) -> Self {
-        panic!("ppmx: not cloneable (single streams only)")
     }
 }

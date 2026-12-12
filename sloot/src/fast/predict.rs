@@ -21,15 +21,31 @@ impl Model {
             let n = self.n;
             let t = &self.t[..];
             let sm = &self.sm.t[..];
-            assert!(sm.len() >= n * 256);
+            debug_assert!(sm.len() >= n * 256 && self.tmask < t.len());
+            let slot = &self.slot[..n];
             let x = &mut self.x[..n];
             for i in 0..n {
-                let s = t[self.slot[i]][ti & 15];
+                // SAFETY: slot[i] <= tmask < t.len(), ti in 1..=15; sm[i*256 + 0] is never updated and
+                // stays 1<<31 (p12=2048, stretch(2048)==0), so the branchless lookup is bit-exact.
+                let s = unsafe { *t.get_unchecked(*slot.get_unchecked(i)).get_unchecked(ti) };
                 // SAFETY: i < n, s < 256: below n * 256 <= sm.len()
-                x[i] = if s == 0 { 0 } else { stretch((unsafe { *sm.get_unchecked(i * 256 + s as usize) } >> 20) as i32) };
+                x[i] = stretch((unsafe { *sm.get_unchecked(i * 256 + s as usize) } >> 20) as i32);
             }
         }
         let c1 = (self.c4 & 0xFF) as usize;
+        // Prefetch a2 / a3 rows before the mixer dot products so L3 latency overlaps with mixing
+        if self.rev >= 13 {
+            let a2c = if self.iv2 { (self.ilp as usize) << 8 | self.c0 as usize } else { c1 << 8 | self.c0 as usize };
+            let p2 = self.a2.t.as_ptr().wrapping_add(a2c * 33);
+            crate::cm::prefetch(p2 as *const u8);
+            crate::cm::prefetch(p2.wrapping_add(16) as *const u8);
+            if let Some(a3) = &self.a3 {
+                let a3c = if self.iv2 { (self.ipred as usize) << 8 | self.c0 as usize } else { self.a3_base | self.c0 as usize };
+                let p3 = a3.t.as_ptr().wrapping_add(a3c * 33);
+                crate::cm::prefetch(p3 as *const u8);
+                crate::cm::prefetch(p3.wrapping_add(16) as *const u8);
+            }
+        }
         self.x[self.n] = stretch(self.o1.p(c1 << 8 | self.c0 as usize));
         // match
         let mut lb = 0;
@@ -71,21 +87,44 @@ impl Model {
             self.x[m.base] = a;
             self.x[m.base + 1] = b;
         }
+        if let Some(o2) = &self.o2 {
+            self.x[self.nx - 2] = stretch(o2.p(self.o2_base | self.c0 as usize));
+        }
+        if self.rev >= 13 {
+            self.x[self.nx - 1] = 256;
+        }
         let ml = if self.mlen == 0 { 0 } else if self.mlen < 16 { 1 } else if self.mlen < 32 { 2 } else { 3 };
-        let sel = if self.jp.is_some() || self.m3.is_some() || self.au.is_some() { self.jsel } else if self.iv2 { self.eq } else { ml };
-        let mut s;
+        let sel = if self.jp.is_some() || self.m3.is_some() || self.au.is_some() {
+            self.jsel
+        } else if self.iv2 {
+            self.eq
+        } else if self.rev >= 13 {
+            ml * 4 + (c1 >> 6)
+        } else {
+            ml
+        };
+        let s;
         let sel1 = sel * 256 + self.c0 as usize;
-        // the second mixer's weight set: channel and flatness (images), byte position (ARM64), else the last byte
+        // the second mixer's weight set: channel and flatness (images), byte position (ARM64),
+        // byte class (text/code), record column (structured), else the last byte
         let sel2 = if self.iv2 {
             ((self.buf.len() % self.img.map_or(1, |i| i.1)) & 3) * 2 + (self.eq > 4) as usize
         } else if self.arm.is_some() {
             (self.buf.len() & 3) * 2 + (ml > 0) as usize
+        } else if self.rev >= 13 && self.ext & 4 != 0 {
+            (self.cls as usize) & 7
+        } else if self.rev >= 13 && self.rlen > 1 {
+            (self.buf.len() % self.rlen) & 7
         } else {
             c1 >> 5
         } * 256 + self.c0 as usize;
         if let (Some(m2), Some(m3), Some(fm)) = (&mut self.mx2, &mut self.mx3, &mut self.fm) {
             let c2 = (self.c4 >> 8 & 0xFF) as usize;
-            let sel3 = (c2 >> 4) * 256 + self.c0 as usize;
+            let sel3 = if self.rev >= 13 && self.iv2 {
+                (self.ipred as usize) >> 4
+            } else {
+                c2 >> 4
+            } * 256 + self.c0 as usize;
             let n = self.mx.n;
             #[cfg(target_arch = "x86_64")]
             let fused = V && n >= 8 && m2.n == n && m3.n == n;
@@ -94,6 +133,9 @@ impl Model {
             if fused {
                 #[cfg(target_arch = "x86_64")]
                 {
+                    self.mx.sel_idx = sel1;
+                    m2.sel_idx = sel2;
+                    m3.sel_idx = sel3;
                     self.mx.sel = sel1 * n;
                     m2.sel = sel2 * n;
                     m3.sel = sel3 * n;
@@ -108,9 +150,9 @@ impl Model {
                     self.sx[..3].copy_from_slice(&[s1, s2, s3]);
                 }
             } else {
-                let s1 = self.mx.mix_k::<V>(&self.x[..self.nx], sel1);
-                let s2 = m2.mix_k::<V>(&self.x[..self.nx], sel2);
-                let s3 = m3.mix_k::<V>(&self.x[..self.nx], sel3);
+                let s1 = self.mx.mix_k::<V>(&self.x, sel1);
+                let s2 = m2.mix_k::<V>(&self.x, sel2);
+                let s3 = m3.mix_k::<V>(&self.x, sel3);
                 self.sx[..3].copy_from_slice(&[s1, s2, s3]);
             }
             let nf = if let Some(t) = &mut self.ens {
@@ -119,30 +161,84 @@ impl Model {
             } else {
                 3
             };
-            // (the final mixer has four groups of 256 sets: code, comment, string by the code tracker's lexical state)
-            let fsel = self.cdx.as_ref().map_or(0, |x| match x.lex { 0 => 0, 1 | 2 => 1, _ => 2 }) * 256 + self.c0 as usize;
+            // (the final mixer has four groups of 256 sets: lexical state on code, match-length bucket elsewhere)
+            let fsel = if let Some(x) = self.cdx.as_ref() {
+                match x.lex { 0 => 0, 1 | 2 => 1, _ => 2 }
+            } else if self.rev >= 13 {
+                ml
+            } else {
+                0
+            } * 256 + self.c0 as usize;
             s = fm.mix_k::<V>(&self.sx[..nf], fsel);
-        } else {
-            s = self.mx.mix_k::<V>(&self.x[..self.nx], sel1);
-            if let Some(m2) = &mut self.mx2 {
-                let s2 = m2.mix_k::<V>(&self.x[..self.nx], sel2);
-                s = (s + s2) >> 1;
+        } else if let Some(m2) = &mut self.mx2 {
+            let n = self.mx.n;
+            #[cfg(target_arch = "x86_64")]
+            let fused = V && n >= 8 && m2.n == n;
+            #[cfg(not(target_arch = "x86_64"))]
+            let fused = false;
+            if fused {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    self.mx.sel_idx = sel1;
+                    m2.sel_idx = sel2;
+                    self.mx.sel = sel1 * n;
+                    m2.sel = sel2 * n;
+                    let (d1, d2) = unsafe { mx_dot2_k(&self.x[..n], &self.mx.w[self.mx.sel..self.mx.sel + n], &m2.w[m2.sel..m2.sel + n], &self.mx.g[..n], &m2.g[..n]) };
+                    let s1 = (d1 >> 4).clamp(-2047, 2047);
+                    let s2 = (d2 >> 4).clamp(-2047, 2047);
+                    self.mx.pr = squash16(s1) >> 4;
+                    m2.pr = squash16(s2) >> 4;
+                    s = (s1 + s2) >> 1;
+                }
+            } else {
+                let s1 = self.mx.mix_k::<V>(&self.x, sel1);
+                let s2 = m2.mix_k::<V>(&self.x, sel2);
+                s = (s1 + s2) >> 1;
             }
+        } else {
+            s = self.mx.mix_k::<V>(&self.x, sel1);
         }
         let p16 = squash16(s);
+        let s_apm = stretch(p16 >> 4) + 2048;
+        let (lo, w) = ((s_apm >> 7) as usize, s_apm & 127);
         let a1c = if self.mact {
-            // match state: length bucket and predicted bit, with the partial byte
+            // match state: length bucket and predicted bit, with the partial byte (mlen >= 5 => slots 11..=32)
             let e = (self.x[self.n + 2] > 0) as usize;
             256 + ((self.mlen.min(15) * 2 + e) << 8 | self.c0 as usize)
+        } else if self.rev >= 13 {
+            // slots 0..8 are disjoint from mlen >= 5 (slots 11..=32): give non-match bits an 8-way context
+            let g = if self.iv2 {
+                self.eq.min(7)
+            } else if self.ext & 4 != 0 {
+                (self.cls as usize) & 7
+            } else if self.rlen > 1 {
+                (self.buf.len() % self.rlen) & 7
+            } else {
+                ((self.c4 >> 8 & 0xFF) as usize) >> 5
+            };
+            (g << 8) | self.c0 as usize
         } else {
             self.c0 as usize
         };
-        let pa = self.a1.p(p16, a1c);
-        let h2 = ((c1 << 8 | self.c0 as usize) ^ ((self.c4 >> 8 & 0xFF) as usize) << 4) & 0xFFFF;
-        let h2 = if self.iv2 { (self.ilp as usize) << 8 | self.c0 as usize } else { h2 };
-        let a2c = if self.lvl == 2 { h2 } else { c1 << 8 | self.c0 as usize };
-        let pb = self.a2.p(p16, a2c);
-        let p = (p16 + pa + 2 * pb) >> 2;
+        let pa = self.a1.p_lw(lo, w, a1c);
+        let p = if self.rev >= 13 {
+            let a2c = if self.iv2 { (self.ilp as usize) << 8 | self.c0 as usize } else { c1 << 8 | self.c0 as usize };
+            let pb = self.a2.p_lw(lo, w, a2c);
+            let st = |q: i32| stretch((q >> 4).clamp(1, 4095));
+            if let Some(a3) = &mut self.a3 {
+                let a3c = if self.iv2 { (self.ipred as usize) << 8 | self.c0 as usize } else { self.a3_base | self.c0 as usize };
+                let pc = a3.p_lw(lo, w, a3c);
+                squash16((s + st(pa) + 2 * st(pb) + 2 * st(pc)) / 6)
+            } else {
+                squash16((s + st(pa) + 2 * st(pb)) >> 2)
+            }
+        } else {
+            let h2 = ((c1 << 8 | self.c0 as usize) ^ ((self.c4 >> 8 & 0xFF) as usize) << 4) & 0xFFFF;
+            let h2 = if self.iv2 { (self.ilp as usize) << 8 | self.c0 as usize } else { h2 };
+            let a2c = if self.lvl == 2 { h2 } else { c1 << 8 | self.c0 as usize };
+            let pb = self.a2.p_lw(lo, w, a2c);
+            (p16 + pa + 2 * pb) >> 2
+        };
         self.pr = p;
         (p.clamp(32, 65535 - 32)) as u32
     }
@@ -169,6 +265,9 @@ impl Model {
     pub(super) fn update_cruise(&mut self, y: u32) {
         let c1 = (self.c4 & 0xFF) as usize;
         self.o1.up(c1 << 8 | self.c0 as usize, y);
+        if let Some(o2) = &mut self.o2 {
+            o2.up(self.o2_base | self.c0 as usize, y);
+        }
         if self.mact {
             self.mm.up(self.sel2, y);
         }
@@ -204,24 +303,28 @@ impl Model {
             let sm = &mut self.sm.t[..];
             let lim = self.sm.limit;
             let yv = (y as i64) << 22;
-            assert!(sm.len() >= n * 256);
+            debug_assert!(sm.len() >= n * 256 && self.tmask < t.len());
+            let slot = &self.slot[..n];
             for i in 0..n {
-                let sl = self.slot[i];
-                let b = &mut t[sl];
-                let s = b[ti & 15];
+                // SAFETY: slot[i] <= tmask < t.len(), ti in 1..=15
+                let cell = unsafe { t.get_unchecked_mut(*slot.get_unchecked(i)).get_unchecked_mut(ti) };
+                let s = *cell;
                 if s != 0 {
                     // SAFETY: i < n and s < 256, so the index is below n * 256 <= sm.len()
                     let e = unsafe { sm.get_unchecked_mut(i * 256 + s as usize) };
                     let c = *e & 1023;
                     let q = (*e >> 10) as i64;
                     let np = q + ((yv - q) * DT[c as usize] as i64 >> 16);
-                    *e = ((np.clamp(0, (1 << 22) - 1) as u32) << 10) | (c + (c < lim) as u32);
+                    *e = ((np as u32) << 10) | (c + (c < lim) as u32);
                 }
-                b[ti & 15] = next(s, y);
+                *cell = next(s, y);
             }
         }
         let c1 = (self.c4 & 0xFF) as usize;
         self.o1.up(c1 << 8 | self.c0 as usize, y);
+        if let Some(o2) = &mut self.o2 {
+            o2.up(self.o2_base | self.c0 as usize, y);
+        }
         if self.mact {
             self.mm.up(self.sel2, y);
         }
@@ -248,20 +351,51 @@ impl Model {
                     unsafe { mx_upd3_k(&self.x[..n], &mut self.mx.g[..n], &mut m2.g[..n], &mut m3.g[..n], g1, g2, g3) };
                 }
             } else {
-                self.mx.up_k::<V>(&self.x[..self.nx], y);
-                m2.up_k::<V>(&self.x[..self.nx], y);
-                m3.up_k::<V>(&self.x[..self.nx], y);
+                self.mx.up_k::<V>(&self.x, y);
+                m2.up_k::<V>(&self.x, y);
+                m3.up_k::<V>(&self.x, y);
             }
             let nf = 3 + self.ens.is_some() as usize;
             fm.up_k::<V>(&self.sx[..nf], y);
-        } else {
-            self.mx.up_k::<V>(&self.x[..self.nx], y);
-            if let Some(m2) = &mut self.mx2 {
-                m2.up_k::<V>(&self.x[..self.nx], y);
+        } else if let Some(m2) = &mut self.mx2 {
+            let n = self.mx.n;
+            #[cfg(target_arch = "x86_64")]
+            let fused = V && n >= 8 && m2.n == n;
+            #[cfg(not(target_arch = "x86_64"))]
+            let fused = false;
+            if fused {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let yi = (y as i32) << 12;
+                    let e1 = self.mx.scaled_err(y);
+                    let e2 = m2.scaled_err(y);
+                    let (ge1, ge2) = (yi - self.mx.pr, yi - m2.pr);
+                    unsafe {
+                        mx_upd2_wg_k(
+                            &self.x[..n],
+                            &mut self.mx.w[self.mx.sel..self.mx.sel + n],
+                            &mut self.mx.g[..n],
+                            &mut m2.w[m2.sel..m2.sel + n],
+                            &mut m2.g[..n],
+                            e1,
+                            ge1,
+                            e2,
+                            ge2,
+                        );
+                    }
+                }
+            } else {
+                self.mx.up_k::<V>(&self.x, y);
+                m2.up_k::<V>(&self.x, y);
             }
+        } else {
+            self.mx.up_k::<V>(&self.x, y);
         }
         self.a1.up(y);
         self.a2.up(y);
+        if let Some(a3) = &mut self.a3 {
+            a3.up(y);
+        }
         self.end_bit(y)
     }
 
@@ -272,8 +406,13 @@ impl Model {
         self.bpos += 1;
         if self.bpos == 8 {
             self.byte_done();
-        } else if self.bpos == 4 {
-            self.find_slots();
+        } else if self.bpos >= 4 {
+            if let Some(o2) = &self.o2 {
+                crate::cm::prefetch(o2.t.as_ptr().wrapping_add(self.o2_base | self.c0 as usize) as *const u8);
+            }
+            if self.bpos == 4 {
+                self.find_slots();
+            }
         }
     }
 
@@ -415,6 +554,15 @@ impl Model {
         self.c0 = 1;
         self.bpos = 0;
         self.c4 = self.c4 << 8 | c as u64;
+        if self.o2.is_some() || self.a3.is_some() {
+            let h = ((self.c4 & 0xFFFF) as u32).wrapping_mul(0x9E37_79B1);
+            let sh = if self.lvl == 2 { 20 } else { 22 };
+            self.o2_base = ((h >> sh) as usize) << 8;
+            self.a3_base = ((h >> 24) as usize) << 8;
+            if let Some(o2) = &self.o2 {
+                crate::cm::prefetch(o2.t.as_ptr().wrapping_add(self.o2_base) as *const u8);
+            }
+        }
         // a finished word shifts into the word history
         if self.wdt && (0x80..0xC0).contains(&c) {
             // a dictionary code's lead byte: a new word (codes follow each other with an implied space)

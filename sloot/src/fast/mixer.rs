@@ -9,6 +9,17 @@ pub(super) const SSE_START: u8 = 12;
 /// learns fast (rate 21.5), a settled one slowly (1.5).
 pub(super) const SET_RATE: (i32, i32, u32) = (384, 5120, 256);
 
+/// Precomputed `(extra * k) / (k + c)` for `SET_RATE` and `c < 4096`: eliminates three 64-bit divisions per bit.
+static RATE_LUT: [u16; 4096] = {
+    let mut t = [0u16; 4096];
+    let mut c = 0usize;
+    while c < 4096 {
+        t[c] = ((SET_RATE.1 as u64 * SET_RATE.2 as u64) / (SET_RATE.2 as u64 + c as u64)) as u16;
+        c += 1;
+    }
+    t
+};
+
 /// Adaptive probability per index; entry = 22-bit p << 10 | count.
 #[derive(Clone)]
 pub(super) struct Sm {
@@ -42,58 +53,81 @@ impl Sm {
     }
     #[inline(always)]
     pub(super) fn p(&self, i: usize) -> i32 {
-        (self.t[i] >> 20) as i32
+        debug_assert!(i < self.t.len());
+        (unsafe { *self.t.get_unchecked(i) } >> 20) as i32
     }
     #[inline(always)]
     pub(super) fn up(&mut self, i: usize, y: u32) {
-        let e = self.t[i];
+        debug_assert!(i < self.t.len());
+        let cell = unsafe { self.t.get_unchecked_mut(i) };
+        let e = *cell;
         let n = e & 1023;
         let p = (e >> 10) as i64;
         let np = p + ((((y as i64) << 22) - p) * DT[n as usize] as i64 >> 16);
-        self.t[i] = ((np.clamp(0, (1 << 22) - 1) as u32) << 10) | (n + (n < self.limit) as u32);
+        *cell = ((np as u32) << 10) | (n + (n < self.limit) as u32);
     }
 }
 
+/// Precomputed `ceil(2^32 / d)` for `d in 1..=256`: replaces integer division `/ (n + 1)` in `Apm::up`
+/// bit-for-bit for all `|diff| <= 65536`.
+static APM_INV: [u64; 257] = {
+    let mut t = [0u64; 257];
+    let mut d = 1usize;
+    while d <= 256 {
+        t[d] = (1u64 << 32).div_ceil(d as u64);
+        d += 1;
+    }
+    t
+};
+
 /// SSE over 33 interpolation buckets of the stretched probability.
+/// Each cell packs `(p: u16) << 8 | (cnt: u8)` into one `u32` so `Apm::up` hits the same cache line as `Apm::p`.
 #[derive(Clone)]
 pub(super) struct Apm {
-    pub(super) t: Vec<u16>,
+    pub(super) t: Vec<u32>,
     pub(super) idx: usize,
     pub(super) rate: i32,
-    pub(super) cnt: Vec<u8>, // each cell's update count while it is young
 }
 
 impl Apm {
     pub(super) fn new(n: usize, rate: i32) -> Apm {
         // every context starts with the same 33-entry row: computed once, then copied (was 2.4 M squash16 calls per
         // model, ~5 ms for every fast-engine stream and trial estimate)
-        let row: Vec<u16> = (0..33).map(|j| squash16((j as i32 - 16) * 128).clamp(16, 65520) as u16).collect();
+        let row: Vec<u32> = (0..33)
+            .map(|j| ((squash16((j as i32 - 16) * 128).clamp(16, 65520) as u32) << 8) | SSE_START as u32)
+            .collect();
         let t = row.repeat(n);
-        let cnt = vec![SSE_START; t.len()];
-        Apm { t, idx: 0, rate, cnt }
+        Apm { t, idx: 0, rate }
     }
     #[inline(always)]
-    pub(super) fn p(&mut self, pr16: i32, cx: usize) -> i32 {
-        let s = stretch(pr16 >> 4) + 2048;
-        let lo = (s >> 7) as usize;
-        let w = s & 127;
+    pub(super) fn p_lw(&mut self, lo: usize, w: i32, cx: usize) -> i32 {
         let base = cx * 33 + lo;
         self.idx = base + (w >> 6) as usize;
-        (self.t[base] as i32 * (128 - w) + self.t[base + 1] as i32 * w) >> 7
+        // SAFETY: cx < n, lo <= 31, so base + 1 < self.t.len()
+        let (a, b) = unsafe { (*self.t.get_unchecked(base) >> 8, *self.t.get_unchecked(base + 1) >> 8) };
+        (a as i32 * (128 - w) + b as i32 * w) >> 7
     }
     #[inline(always)]
     pub(super) fn up(&mut self, y: u32) {
-        let v = self.t[self.idx] as i32;
+        // SAFETY: self.idx was set in p_lw to base + (w >> 6) < self.t.len()
+        let cell = unsafe { self.t.get_unchecked_mut(self.idx) };
+        let e = *cell;
+        let v = (e >> 8) as i32;
+        let n = (e & 0xFF) as usize;
         // a new cell learns fast and settles to the fixed rate
-        let c = &mut self.cnt[self.idx];
-        let n = *c as i32;
-        if n < (1 << self.rate) && n < 255 {
-            *c += 1;
-            self.t[self.idx] = (v + (((y as i32) << 16) - v) / (n + 1)).clamp(16, 65520) as u16;
+        if n < (1usize << self.rate) && n < 255 {
+            let delta = if y != 0 {
+                (((65536 - v) as u64 * APM_INV[n + 1]) >> 32) as i32
+            } else {
+                -(((v as u64 * APM_INV[n + 1]) >> 32) as i32)
+            };
+            let np = (v + delta).clamp(16, 65520) as u32;
+            *cell = (np << 8) | (n + 1) as u32;
             return;
         }
         let g = ((y as i32) << 16) + ((y as i32) << self.rate) - 2 * y as i32;
-        self.t[self.idx] = (v + ((g - v) >> self.rate)).clamp(16, 65520) as u16;
+        let np = (v + ((g - v) >> self.rate)).clamp(16, 65520) as u32;
+        *cell = (np << 8) | (n as u32);
     }
 }
 
@@ -102,6 +136,7 @@ pub(super) struct Mixer {
     pub(super) w: Vec<i32>,
     pub(super) n: usize,
     pub(super) sel: usize,
+    pub(super) sel_idx: usize,
     pub(super) lr: i32,
     pub(super) pr: i32,
     // shared weights: every set is global + its own offset; the global part learns from every bit, so rarely
@@ -128,10 +163,17 @@ impl Mixer {
         match self.sr {
             None => d * self.lr,
             Some((base, extra, k)) => {
-                let s = self.sel / self.n;
-                let c = self.cnt[s];
-                self.cnt[s] = c.saturating_add(1);
-                let rate = base + ((extra as u64 * k as u64) / (k as u64 + c as u64)) as i32;
+                let s = self.sel_idx;
+                debug_assert!(s < self.cnt.len());
+                let cnt = unsafe { self.cnt.get_unchecked_mut(s) };
+                let c = *cnt;
+                *cnt = c.saturating_add(1);
+                let add = if (c as usize) < RATE_LUT.len() && extra == SET_RATE.1 && k == SET_RATE.2 {
+                    unsafe { *RATE_LUT.get_unchecked(c as usize) as i32 }
+                } else {
+                    ((extra as u64 * k as u64) / (k as u64 + c as u64)) as i32
+                };
+                let rate = base + add;
                 // |d| < 4096 and rate <= base + extra: the product fits easily; rounded back to rate units
                 (d * rate + 128) >> 8
             }
@@ -139,15 +181,22 @@ impl Mixer {
     }
 
     pub(super) fn new(n: usize, sets: usize, lr: i32) -> Mixer {
-        Mixer { w: vec![0; n * sets], n, sel: 0, lr, pr: 2048, g: vec![(1 << 16) / n as i32; n], eff: vec![0; n], sr: None, cnt: Vec::new() }
+        // Pad row stride to a multiple of 8 when n >= 8 so AVX2 kernels never run a scalar tail loop.
+        // Callers pass `x` with zeros in `n..stride`, so padded weights stay 0 and dot products are bit-exact.
+        let stride = if n >= 8 { (n + 7) & !7 } else { n };
+        let mut g = vec![0i32; stride];
+        let g0 = (1 << 16) / n as i32;
+        g[..n].fill(g0);
+        Mixer { w: vec![0; stride * sets], n: stride, sel: 0, sel_idx: 0, lr, pr: 2048, g, eff: vec![0; stride], sr: None, cnt: Vec::new() }
     }
     #[inline(always)]
     pub(super) fn mix_k<const V: bool>(&mut self, x: &[i32], sel: usize) -> i32 {
+        self.sel_idx = sel;
         self.sel = sel * self.n;
         let mut dot = 0i32;
         #[cfg(target_arch = "x86_64")]
         if V && self.n >= 8 {
-            // SAFETY: caller verified AVX2 (V == true); slices are at least n long
+            // SAFETY: caller verified AVX2 (V == true); slices are at least self.n long (multiple of 8)
             dot = unsafe { mx_dot_k(&x[..self.n], &self.w[self.sel..self.sel + self.n], &self.g[..self.n]) };
             let s = (dot >> 4).clamp(-2047, 2047);
             self.pr = squash16(s) >> 4;
@@ -168,10 +217,9 @@ impl Mixer {
         #[cfg(target_arch = "x86_64")]
         if V && self.n >= 8 {
             let n = self.n;
-            // SAFETY: caller verified AVX2 (V == true); slices are n long
-            unsafe { mx_upd_k(&x[..n], &mut self.w[self.sel..self.sel + n], err) };
             let ge = ((y as i32) << 12) - self.pr;
-            unsafe { mx_upd_k(&x[..n], &mut self.g[..n], ge) };
+            // SAFETY: caller verified AVX2 (V == true); slices are n long (multiple of 8)
+            unsafe { mx_upd_wg_k(&x[..n], &mut self.w[self.sel..self.sel + n], &mut self.g[..n], err, ge) };
             return;
         }
         let w = &mut self.w[self.sel..self.sel + self.n];
@@ -203,39 +251,96 @@ pub(super) unsafe fn mx_dot_k(x: &[i32], w: &[i32], g: &[i32]) -> i32 {
         }
         i += 8;
     }
-    let mut lanes = [0i32; 8];
-    unsafe { _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, acc) };
-    let mut dot = lanes.iter().fold(0i32, |a, &b| a.wrapping_add(b));
-    while i < n {
-        let e = w[i].wrapping_add(g[i]);
-        dot = dot.wrapping_add(x[i].wrapping_mul(e >> 4) >> 8);
-        i += 1;
-    }
+    let dot = unsafe {
+        let s = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+        let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b01_00_11_10));
+        let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b10_11_00_01));
+        _mm_cvtsi128_si32(s)
+    };
+    debug_assert_eq!(i, n);
     dot
 }
 
-/// Mixer update, AVX2: w += (x * err + 2^13) >> 14 (wrapping), as the scalar loop.
+/// Fused `w` + `g` mixer update, AVX2: loads `x` once for both `w` and `g` (bit-identical to two `mx_upd_k`).
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-pub(super) unsafe fn mx_upd_k(x: &[i32], w: &mut [i32], err: i32) {
+pub(super) unsafe fn mx_upd_wg_k(x: &[i32], w: &mut [i32], g: &mut [i32], err: i32, ge: i32) {
     use std::arch::x86_64::*;
     let n = x.len();
     let ev = _mm256_set1_epi32(err);
+    let gv = _mm256_set1_epi32(ge);
     let rnd = _mm256_set1_epi32(1 << 13);
     let mut i = 0;
     while i + 8 <= n {
         unsafe {
             let xv = _mm256_loadu_si256(x.as_ptr().add(i) as *const __m256i);
-            let wv = _mm256_loadu_si256(w.as_ptr().add(i) as *const __m256i);
-            let d = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(xv, ev), rnd), 14);
-            _mm256_storeu_si256(w.as_mut_ptr().add(i) as *mut __m256i, _mm256_add_epi32(wv, d));
+            let pw = w.as_mut_ptr().add(i) as *mut __m256i;
+            let pg = g.as_mut_ptr().add(i) as *mut __m256i;
+            let wv = _mm256_loadu_si256(pw);
+            let gval = _mm256_loadu_si256(pg);
+            let dw = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(xv, ev), rnd), 14);
+            let dg = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(xv, gv), rnd), 14);
+            _mm256_storeu_si256(pw, _mm256_add_epi32(wv, dw));
+            _mm256_storeu_si256(pg, _mm256_add_epi32(gval, dg));
         }
         i += 8;
     }
-    while i < n {
-        w[i] = w[i].wrapping_add(x[i].wrapping_mul(err).wrapping_add(1 << 13) >> 14);
-        i += 1;
+    debug_assert_eq!(i, n);
+}
+
+/// Fused 2-mixer dot product, AVX2 (`medium`): loads `x` once for both weight rows (bit-identical to two `mx_dot_k`).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(super) unsafe fn mx_dot2_k(x: &[i32], w1: &[i32], w2: &[i32], g1: &[i32], g2: &[i32]) -> (i32, i32) {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let (mut a1, mut a2) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+    let mut i = 0;
+    while i + 8 <= n {
+        unsafe {
+            let xv = _mm256_loadu_si256(x.as_ptr().add(i) as *const __m256i);
+            let r1 = _mm256_add_epi32(_mm256_loadu_si256(w1.as_ptr().add(i) as *const __m256i), _mm256_loadu_si256(g1.as_ptr().add(i) as *const __m256i));
+            let r2 = _mm256_add_epi32(_mm256_loadu_si256(w2.as_ptr().add(i) as *const __m256i), _mm256_loadu_si256(g2.as_ptr().add(i) as *const __m256i));
+            a1 = _mm256_add_epi32(a1, _mm256_srai_epi32(_mm256_mullo_epi32(xv, _mm256_srai_epi32(r1, 4)), 8));
+            a2 = _mm256_add_epi32(a2, _mm256_srai_epi32(_mm256_mullo_epi32(xv, _mm256_srai_epi32(r2, 4)), 8));
+        }
+        i += 8;
     }
+    let (d1, d2) = unsafe {
+        let hsum = |a: __m256i| -> i32 {
+            let s = _mm_add_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
+            let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b01_00_11_10));
+            let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b10_11_00_01));
+            _mm_cvtsi128_si32(s)
+        };
+        (hsum(a1), hsum(a2))
+    };
+    debug_assert_eq!(i, n);
+    (d1, d2)
+}
+
+/// Fused 2-mixer `w` + `g` update, AVX2 (`medium`): loads `x` once for both mixers (bit-identical to two `mx_upd_wg_k`).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(super) unsafe fn mx_upd2_wg_k(x: &[i32], w1: &mut [i32], g1: &mut [i32], w2: &mut [i32], g2: &mut [i32], e1: i32, ge1: i32, e2: i32, ge2: i32) {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let (ev1, gv1, ev2, gv2) = (_mm256_set1_epi32(e1), _mm256_set1_epi32(ge1), _mm256_set1_epi32(e2), _mm256_set1_epi32(ge2));
+    let rnd = _mm256_set1_epi32(1 << 13);
+    let mut i = 0;
+    while i + 8 <= n {
+        unsafe {
+            let xv = _mm256_loadu_si256(x.as_ptr().add(i) as *const __m256i);
+            let (pw1, pg1) = (w1.as_mut_ptr().add(i) as *mut __m256i, g1.as_mut_ptr().add(i) as *mut __m256i);
+            let (pw2, pg2) = (w2.as_mut_ptr().add(i) as *mut __m256i, g2.as_mut_ptr().add(i) as *mut __m256i);
+            _mm256_storeu_si256(pw1, _mm256_add_epi32(_mm256_loadu_si256(pw1), _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(xv, ev1), rnd), 14)));
+            _mm256_storeu_si256(pg1, _mm256_add_epi32(_mm256_loadu_si256(pg1), _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(xv, gv1), rnd), 14)));
+            _mm256_storeu_si256(pw2, _mm256_add_epi32(_mm256_loadu_si256(pw2), _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(xv, ev2), rnd), 14)));
+            _mm256_storeu_si256(pg2, _mm256_add_epi32(_mm256_loadu_si256(pg2), _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(xv, gv2), rnd), 14)));
+        }
+        i += 8;
+    }
+    debug_assert_eq!(i, n);
 }
 
 /// Fused 3-mixer dot product, AVX2: loads `x` once for all three weight rows (bit-identical to three `mx_dot_k`).
@@ -267,25 +372,16 @@ pub(super) unsafe fn mx_dot3_k(x: &[i32], w1: &[i32], w2: &[i32], w3: &[i32], g:
         }
         i += 8;
     }
-    let mut l1 = [0i32; 8];
-    let mut l2 = [0i32; 8];
-    let mut l3 = [0i32; 8];
-    unsafe {
-        _mm256_storeu_si256(l1.as_mut_ptr() as *mut __m256i, a1);
-        _mm256_storeu_si256(l2.as_mut_ptr() as *mut __m256i, a2);
-        _mm256_storeu_si256(l3.as_mut_ptr() as *mut __m256i, a3);
-    }
-    let mut d1 = l1.iter().fold(0i32, |a, &b| a.wrapping_add(b));
-    let mut d2 = l2.iter().fold(0i32, |a, &b| a.wrapping_add(b));
-    let mut d3 = l3.iter().fold(0i32, |a, &b| a.wrapping_add(b));
-    while i < n {
-        let xv = x[i];
-        let (e1, e2, e3) = (w1[i].wrapping_add(g1[i]), w2[i].wrapping_add(g2[i]), w3[i].wrapping_add(g3[i]));
-        d1 = d1.wrapping_add(xv.wrapping_mul(e1 >> 4) >> 8);
-        d2 = d2.wrapping_add(xv.wrapping_mul(e2 >> 4) >> 8);
-        d3 = d3.wrapping_add(xv.wrapping_mul(e3 >> 4) >> 8);
-        i += 1;
-    }
+    let (d1, d2, d3) = unsafe {
+        let h12 = _mm256_hadd_epi32(a1, a2);
+        let h30 = _mm256_hadd_epi32(a3, _mm256_setzero_si256());
+        let h = _mm256_hadd_epi32(h12, h30);
+        let s = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
+        let mut out = [0i32; 4];
+        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, s);
+        (out[0], out[1], out[2])
+    };
+    debug_assert_eq!(i, n);
     (d1, d2, d3)
 }
 
@@ -316,11 +412,5 @@ pub(super) unsafe fn mx_upd3_k(x: &[i32], w1: &mut [i32], w2: &mut [i32], w3: &m
         }
         i += 8;
     }
-    while i < n {
-        let xv = x[i];
-        w1[i] = w1[i].wrapping_add(xv.wrapping_mul(e1).wrapping_add(1 << 13) >> 14);
-        w2[i] = w2[i].wrapping_add(xv.wrapping_mul(e2).wrapping_add(1 << 13) >> 14);
-        w3[i] = w3[i].wrapping_add(xv.wrapping_mul(e3).wrapping_add(1 << 13) >> 14);
-        i += 1;
-    }
+    debug_assert_eq!(i, n);
 }

@@ -545,10 +545,12 @@ pub fn cpu_kinds(exe: &Path) -> (u32, u32, u32, u32) {
     })
 }
 
-/// The share of the job done, from sloot's status line ("unpacking x  12.3%  ...").
+/// The share of the job done, from sloot's status line ("unpacking x  12.3%  ..."): the last percentage before
+/// " elapsed" (the archive's name comes first and may hold one, "Report 50%.sloot"; the activity after it has its own).
 fn status_fraction(s: &str) -> Option<f64> {
     let line = s.lines().next()?;
-    line.split_whitespace().find_map(|w| w.strip_suffix('%')?.parse::<f64>().ok()).map(|p| (p / 100.0).clamp(0.0, 1.0))
+    let head = line.find(" elapsed, ETA ").map_or(line, |at| &line[..at]);
+    head.split_whitespace().filter_map(|w| w.strip_suffix('%')?.parse::<f64>().ok()).last().map(|p| (p / 100.0).clamp(0.0, 1.0))
 }
 
 // ---------- short runs whose output is read (list, info) ----------
@@ -587,9 +589,9 @@ pub fn open_folder(p: &Path) {
 
 #[derive(Clone)]
 pub enum JobTag {
-    /// Created this archive (or added to it from the New archive window); opened when done if the flag is set (not
-    /// when the window made one archive per input).
-    Create(PathBuf, bool),
+    /// Created this archive (or added to it from the New archive window); opened when done if the first flag is set
+    /// (not when the window made one archive per input), and tested when done if the second flag is set.
+    Create(PathBuf, bool, bool),
     /// Unpacked into this folder.
     Extract(PathBuf),
     Test,
@@ -668,9 +670,8 @@ pub struct Job {
     pub background: bool,
     paused_at: Option<Instant>,
     paused_for: Duration,
-    /// Time left as shown: (seconds, working time when it was set); refreshed every few seconds, not every line.
-    eta: Option<(f64, f64)>,
-    eta_due: f64,
+    /// Adaptive, straggler-fused, anti-jitter ETA tracker.
+    eta: EtaTracker,
     pos: Option<egui::Pos2>,
     /// Close was clicked in the Working window (it runs as its own viewport; the app picks this up).
     close_req: bool,
@@ -681,6 +682,97 @@ pub struct Job {
     /// The job deletes the files it archives (`--move`): a partial file left after a failure or Cancel is kept, not
     /// deleted (see `keep_written`).
     keep_written: bool,
+}
+
+/// Adaptive, anti-jitter ETA estimator for `sloot-gui`.
+///
+/// Fuses `sloot`'s straggler-aware CLI ETA (which sees per-block active tasks) with a rolling 30 s
+/// progress-velocity window, responds quickly after live priority/core/background changes, freezes cleanly
+/// during pauses, and uses a small deadband so the countdown never flickers.
+#[derive(Default)]
+struct EtaTracker {
+    samples: std::collections::VecDeque<(f64, f64)>,
+    shown: Option<(f64, f64)>,
+    next_update: f64,
+    fast_adapt_until: f64,
+}
+
+impl EtaTracker {
+    /// Call when the user changes priority, cores, or background mode mid-job so ETA adapts rapidly.
+    fn on_speed_change(&mut self, now: f64) {
+        while self.samples.front().is_some_and(|&(t, _)| t < now - 2.0) {
+            self.samples.pop_front();
+        }
+        self.fast_adapt_until = now + 12.0;
+        self.next_update = now;
+    }
+
+    fn update(&mut self, now: f64, pct: f32, cli_eta: Option<f64>, paused: bool) -> Option<f64> {
+        let countdown = self.shown.map(|(v, at)| (v - (now - at)).max(0.0));
+        if paused {
+            return countdown;
+        }
+        let pct_f = (pct as f64).clamp(0.0, 100.0);
+        if self.samples.back().is_none_or(|&(t, _)| now - t >= 0.5) {
+            self.samples.push_back((now, pct_f));
+            while self.samples.len() > 2 && self.samples[0].0 < now - 30.0 {
+                self.samples.pop_front();
+            }
+        }
+        if now < self.next_update {
+            return countdown;
+        }
+        self.next_update = now + 1.0;
+
+        let cli = cli_eta.filter(|&e| e > 0.0 && e < 100.0 * 86400.0);
+        let pct_est = self.samples.front().and_then(|&(t0, p0)| {
+            let dt = now - t0;
+            let dp = pct_f - p0;
+            if dt >= 3.0 && dp > 0.05 && pct_f < 99.95 {
+                let est = (100.0 - pct_f) / (dp / dt);
+                (est > 0.0 && est < 100.0 * 86400.0).then_some(est)
+            } else {
+                None
+            }
+        });
+
+        let target = match (cli, pct_est) {
+            (Some(c), Some(p)) => Some(0.75 * c + 0.25 * p),
+            (Some(c), None) => Some(c),
+            (None, Some(p)) if now >= 3.0 && pct_f >= 1.0 => Some(p),
+            _ => None,
+        };
+
+        let Some(t) = target else {
+            if pct_f >= 99.95 || now < 3.0 {
+                self.shown = None;
+                return None;
+            }
+            return countdown;
+        };
+
+        let next = match countdown {
+            Some(old) => {
+                if (t - old).abs() <= 1.5 {
+                    old
+                } else {
+                    let alpha = if now < self.fast_adapt_until {
+                        0.45
+                    } else if t < old {
+                        0.25
+                    } else if t > 1.3 * old {
+                        0.28
+                    } else {
+                        0.14
+                    };
+                    old + (t - old) * alpha
+                }
+            }
+            None => t,
+        };
+        self.shown = Some((next, now));
+        Some(next)
+    }
 }
 
 impl Drop for Job {
@@ -1289,8 +1381,7 @@ impl Job {
             background: false,
             paused_at: None,
             paused_for: Duration::ZERO,
-            eta: None,
-            eta_due: 0.0,
+            eta: EtaTracker::default(),
             pos: None,
             close_req: false,
             cancel_ask: false,
@@ -1502,13 +1593,20 @@ impl Job {
     }
 
     pub fn set_prio(&mut self, p: u8) {
-        self.prio = p.min(2);
-        self.write_control();
+        let p = p.min(2);
+        if self.prio != p {
+            self.prio = p;
+            self.eta.on_speed_change(self.working());
+            self.write_control();
+        }
     }
 
     pub fn set_cores(&mut self, c: &str) {
-        self.cores = c.to_string();
-        self.write_control();
+        if self.cores != c {
+            self.cores = c.to_string();
+            self.eta.on_speed_change(self.working());
+            self.write_control();
+        }
     }
 
     /// Seconds of work so far (pauses left out).
@@ -1542,7 +1640,10 @@ impl Job {
 
     /// Hide the window and drop the process to idle priority, or bring both back.
     pub fn set_background(&mut self, on: bool) {
-        self.background = on;
+        if self.background != on {
+            self.background = on;
+            self.eta.on_speed_change(self.working());
+        }
         if !on {
             self.hidden = false;
         }
@@ -1582,27 +1683,16 @@ impl Job {
         (pct, t)
     }
 
-    /// The smoothed time left: a new estimate from sloot is taken at most every 5 s and blended with the running
-    /// count-down, so the number neither jumps nor flickers. None while it cannot be known yet.
+    /// Adaptive time left: fuses sloot's straggler-aware ETA with the GUI's rolling progress velocity,
+    /// adapts quickly after priority/core changes, and applies an anti-jitter deadband so the countdown stays smooth.
     fn time_left(&mut self) -> Option<f64> {
         let (stats, pct) = {
             let s = lock(&self.shared);
             (s.stats.clone(), s.pct)
         };
         let now = self.working();
-        let shown = self.eta.map(|(v, at)| (v - (now - at)).max(0.0));
-        if now >= self.eta_due && !self.paused() {
-            self.eta_due = now + 5.0;
-            let new = fields(&stats).eta.filter(|&e| now >= 5.0 && pct > 0.0 && e < 100.0 * 86400.0);
-            self.eta = match (shown, new) {
-                (_, None) => None,
-                // sloot smooths its estimate (exp 179); a light blend here only hides the 5 s steps
-                (Some(old), Some(n)) => Some((0.6 * old + 0.4 * n, now)),
-                (_, Some(n)) => Some((n, now)),
-            };
-            return self.eta.map(|(v, _)| v);
-        }
-        shown
+        let cli_eta = fields(&stats).eta;
+        self.eta.update(now, pct, cli_eta, self.paused())
     }
 
 
@@ -2316,6 +2406,8 @@ mod tests {
     fn fraction_of_a_status_line() {
         assert_eq!(status_fraction("unpacking a.sloot  block 2 of 9  12.5%  1.20 MB/9.60 MB  3.0 MB/s"), Some(0.125));
         assert_eq!(status_fraction("unpacking a.sloot  reading index"), None);
+        // a percentage in the archive's name or in the activity is not the progress
+        assert_eq!(status_fraction("| unpacking Report 50%.sloot  block 1 of 4  2.0%  1.0 MB/50 MB  1.0 MB/s  0:01 elapsed, ETA 0:49  | cm 90%"), Some(0.02));
     }
 
     #[test]
@@ -2323,5 +2415,25 @@ mod tests {
         assert!(PROFILES.iter().map(|p| p.0).eq(crate::header::PROFILES));
         assert!(valid_knobs("tables=512,threads=2") && !valid_knobs("tables=x") && !valid_knobs("tbmax=22") && valid_knobs(""));
         assert_eq!(known_knobs("tbmax=22,pieces=4"), "pieces=4");
+    }
+
+    #[test]
+    fn eta_tracker_tracks_steady_slowdown_and_speed_change() {
+        let mut tr = EtaTracker::default();
+        // Steady 1%/sec -> at t=10s, pct=10%, remaining should be ~90s
+        for s in 0..=10 {
+            let _ = tr.update(s as f64, s as f32, Some((100 - s) as f64), false);
+        }
+        let e10 = tr.update(10.0, 10.0, Some(90.0), false).unwrap();
+        assert!((e10 - 90.0).abs() < 5.0, "expected ~90s, got {e10}");
+        // Paused: returns exact countdown without drifting
+        assert_eq!(tr.update(10.0, 10.0, Some(90.0), true), Some(e10));
+        // Speed change + 4x slowdown (CLI says 300s): adapts quickly within a few ticks
+        tr.on_speed_change(11.0);
+        let mut e = e10;
+        for s in 11..=16 {
+            e = tr.update(s as f64, 10.0 + (s - 10) as f32 * 0.25, Some(300.0), false).unwrap();
+        }
+        assert!(e > 220.0, "expected rapid adaptation toward 300s, got {e}");
     }
 }

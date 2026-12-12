@@ -40,15 +40,18 @@ impl Ctr {
     }
     #[inline(always)]
     fn p(&self, i: usize) -> i32 {
-        (self.t[i] >> 20) as i32
+        debug_assert!(i < self.t.len());
+        (unsafe { *self.t.get_unchecked(i) } >> 20) as i32
     }
     #[inline(always)]
     fn up(&mut self, i: usize, y: u32) {
-        let e = self.t[i];
+        debug_assert!(i < self.t.len());
+        let cell = unsafe { self.t.get_unchecked_mut(i) };
+        let e = *cell;
         let n = e & 1023;
         let p = (e >> 10) as i64;
         let np = p + ((((y as i64) << 22) - p) * DT[n as usize] as i64 >> 16);
-        self.t[i] = ((np.clamp(64, (1 << 22) - 64) as u32) << 10) | (n + (n < self.limit) as u32);
+        *cell = ((np.clamp(64, (1 << 22) - 64) as u32) << 10) | (n + (n < self.limit) as u32);
     }
 }
 
@@ -72,17 +75,23 @@ impl Apm {
     #[inline(always)]
     fn p(&mut self, st: i32, cx: usize) -> i32 {
         let s = st.clamp(-2047, 2047) + 2048;
-        let lo = (s >> 7) as usize;
-        let w = s & 127;
+        self.p_lw((s >> 7) as usize, s & 127, cx)
+    }
+    #[inline(always)]
+    fn p_lw(&mut self, lo: usize, w: i32, cx: usize) -> i32 {
         let base = cx * 33 + lo;
         self.idx = base + (w >> 6) as usize;
-        (self.t[base] as i32 * (128 - w) + self.t[base + 1] as i32 * w) >> 7
+        debug_assert!(base + 1 < self.t.len());
+        let (a, b) = unsafe { (*self.t.get_unchecked(base), *self.t.get_unchecked(base + 1)) };
+        (a as i32 * (128 - w) + b as i32 * w) >> 7
     }
     #[inline(always)]
     fn up(&mut self, y: u32) {
         let g = ((y as i32) << 16) + ((y as i32) << self.rate) - 2 * y as i32;
-        let v = self.t[self.idx] as i32;
-        self.t[self.idx] = (v + ((g - v) >> self.rate)).clamp(16, 65520) as u16;
+        debug_assert!(self.idx < self.t.len());
+        let cell = unsafe { self.t.get_unchecked_mut(self.idx) };
+        let v = *cell as i32;
+        *cell = (v + ((g - v) >> self.rate)).clamp(16, 65520) as u16;
     }
 }
 
@@ -202,17 +211,22 @@ impl Model {
         self.sel = (self.rq * 8 + self.bit) * NI;
         self.sel2 = self.c1 * NI;
         let (mut d1, mut d2) = (0i64, 0i64);
+        let w1 = &self.w[self.sel..self.sel + NI];
+        let w2 = &self.w2[self.sel2..self.sel2 + NI];
         for i in 0..NI {
-            d1 += self.x[i] as i64 * self.w[self.sel + i] as i64;
-            d2 += self.x[i] as i64 * self.w2[self.sel2 + i] as i64;
+            let xi = self.x[i] as i64;
+            d1 += xi * w1[i] as i64;
+            d2 += xi * w2[i] as i64;
         }
         let s1 = ((d1 >> 16) as i32).clamp(-2047, 2047);
         let s2 = ((d2 >> 16) as i32).clamp(-2047, 2047);
         self.pm = squash16(s1) >> 4;
         self.pm2 = squash16(s2) >> 4;
         let s = (s1 + s2) >> 1;
-        let p1 = self.a1.p(s, self.i1);
-        let p2 = self.a2.p(s, self.rq << 8 | c0);
+        let sa = s + 2048;
+        let (lo, w) = ((sa >> 7) as usize, sa & 127);
+        let p1 = self.a1.p_lw(lo, w, self.i1);
+        let p2 = self.a2.p_lw(lo, w, self.rq << 8 | c0);
         let p = (squash16(s) * 2 + p1 + p2) >> 2;
         p.clamp(32, 65535 - 32) as u32
     }
@@ -221,9 +235,11 @@ impl Model {
     fn update(&mut self, y: u32) {
         let err = ((y as i32) << 12) - self.pm;
         let err2 = ((y as i32) << 12) - self.pm2;
+        let w1 = &mut self.w[self.sel..self.sel + NI];
+        let w2 = &mut self.w2[self.sel2..self.sel2 + NI];
         for i in 0..NI {
-            self.w[self.sel + i] += (self.x[i] * err) >> 10;
-            self.w2[self.sel2 + i] += (self.x[i] * err2) >> 10;
+            w1[i] += (self.x[i] * err) >> 10;
+            w2[i] += (self.x[i] * err2) >> 10;
         }
         let c0 = self.c0;
         self.o0.up(c0, y);
@@ -259,6 +275,8 @@ impl Model {
         self.bit = 0;
         self.rq = runq(self.run_len);
         self.fhist = (self.fhist << 1 | (self.run_len > 1) as usize) & 255;
+        let fb_idx = (self.rq << 8 | self.c1) << 8 | self.c2;
+        crate::cm::prefetch(self.fb.t.as_ptr().wrapping_add(fb_idx) as *const u8);
     }
 
     /// The last bit of a byte known to differ from c1 whose first 7 bits equal c1's: it is the other one.
@@ -382,9 +400,9 @@ pub struct Bw {
     pub samples: Vec<u32>,
 }
 
-/// Distance between samples: about 64 per block, at least 64 KB.
+/// Distance between samples: power of two, about 64 per block, at least 64 KB.
 fn sample_rate(n: usize) -> usize {
-    (n / 64).clamp(1 << 16, 1 << 24)
+    (n / 64).clamp(1 << 16, 1 << 24).next_power_of_two().min(1 << 24)
 }
 
 /// Suffix array (libsais), then the BWT of text + end marker: row 0 is the marker's suffix (preceded by the last
@@ -396,14 +414,16 @@ pub fn transform(t: &[u8]) -> Bw {
     let rc = libsais_rs::libsais(t, &mut sa, 0, None);
     assert!(rc == 0, "libsais failed: {rc}");
     let r = sample_rate(n);
+    let r_mask = r - 1;
+    let r_shift = r.trailing_zeros();
     let mut samples = vec![0u32; (n - 1) / r + 1];
     let mut u = vec![0u8; n];
     u[0] = t[n - 1];
     let (mut o, mut idx) = (1usize, 0u32);
     for (i, &s) in sa.iter().enumerate() {
         let s = s as usize;
-        if s % r == 0 {
-            samples[s / r] = (i + 1) as u32;
+        if s & r_mask == 0 {
+            samples[s >> r_shift] = (i + 1) as u32;
         }
         if s == 0 {
             idx = (i + 1) as u32;
@@ -478,27 +498,72 @@ pub fn untransform(u: &[u8], idx: u32, r: usize, samples: &[u32]) -> Result<Vec<
             }
         });
     }
-    // segment k = text [k*r, min((k+1)*r, n)): from the row of the suffix at its end, back to its start
+    // segment k = text [k*r, min((k+1)*r, n)): walk 4 segments in lockstep per worker to expose DRAM MLP
     let ns = samples.len();
     let lf = &lf;
-    let segs: Vec<Result<Vec<u8>, String>> = crate::archive::par_map(ns, t, |k| {
-        let (a, e) = (k * r, ((k + 1) * r).min(n));
-        let mut row = if e < n { samples[k + 1] as usize } else { 0 };
-        let mut out = vec![0u8; e - a];
-        for j in (0..e - a).rev() {
-            if row == p {
+    let groups = ns.div_ceil(4);
+    let seg_groups: Vec<Result<Vec<u8>, String>> = crate::archive::par_map(groups, t, |g| {
+        let k0 = g * 4;
+        let cnt = (ns - k0).min(4);
+        let mut a = [0usize; 4];
+        let mut e = [0usize; 4];
+        let mut row = [0usize; 4];
+        let mut rem = [0usize; 4];
+        let mut tot = 0usize;
+        for m in 0..cnt {
+            let k = k0 + m;
+            a[m] = k * r;
+            e[m] = ((k + 1) * r).min(n);
+            rem[m] = e[m] - a[m];
+            tot += rem[m];
+            row[m] = if e[m] < n { samples[k + 1] as usize } else { 0 };
+        }
+        let mut out = vec![0u8; tot];
+        let mut off = [0usize; 4];
+        for m in 1..cnt {
+            off[m] = off[m - 1] + rem[m - 1];
+        }
+        if cnt == 4 && rem[0] == rem[1] && rem[1] == rem[2] && rem[2] == rem[3] {
+            let len = rem[0];
+            let (mut r0, mut r1, mut r2, mut r3) = (row[0], row[1], row[2], row[3]);
+            let (o0, o1, o2, o3) = (off[0], off[1], off[2], off[3]);
+            for j in (0..len).rev() {
+                if r0 == p || r1 == p || r2 == p || r3 == p {
+                    return Err("damaged BWT block".to_string());
+                }
+                out[o0 + j] = l(r0);
+                out[o1 + j] = l(r1);
+                out[o2 + j] = l(r2);
+                out[o3 + j] = l(r3);
+                r0 = unsafe { *lf.get_unchecked(r0) } as usize;
+                r1 = unsafe { *lf.get_unchecked(r1) } as usize;
+                r2 = unsafe { *lf.get_unchecked(r2) } as usize;
+                r3 = unsafe { *lf.get_unchecked(r3) } as usize;
+            }
+            row = [r0, r1, r2, r3];
+        } else {
+            for m in 0..cnt {
+                let mut r_cur = row[m];
+                let om = off[m];
+                for j in (0..rem[m]).rev() {
+                    if r_cur == p {
+                        return Err("damaged BWT block".to_string());
+                    }
+                    out[om + j] = l(r_cur);
+                    r_cur = unsafe { *lf.get_unchecked(r_cur) } as usize;
+                }
+                row[m] = r_cur;
+            }
+        }
+        for m in 0..cnt {
+            if row[m] != samples[k0 + m] as usize {
                 return Err("damaged BWT block".to_string());
             }
-            out[j] = l(row);
-            row = lf[row] as usize;
-        }
-        if row != samples[k] as usize {
-            return Err("damaged BWT block".to_string());
         }
         Ok(out)
     });
     let mut out = Vec::with_capacity(n);
-    for s in segs {
+    for s in seg_groups {
         out.extend_from_slice(&s?);
     }
     Ok(out)

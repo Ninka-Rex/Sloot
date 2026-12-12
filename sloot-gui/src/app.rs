@@ -25,7 +25,7 @@ fn secret_str(s: &Option<Secret>) -> Option<&str> {
 }
 
 enum State {
-    Loading(Receiver<(Header, LoadOutcome)>),
+    Loading(Receiver<(u64, Header, LoadOutcome)>),
     Ready(Loaded),
     NeedPassword { wrong: bool },
     Failed(String),
@@ -118,9 +118,59 @@ struct View {
     ascending: bool,
     filter: String,
     cwd: String,
+    back: Vec<String>,
+    forward: Vec<String>,
+    focus_search: bool,
     /// The rows on screen, kept until the folder, search, sort or listing changes: building and sorting them
     /// every frame froze the window on archives with tens of thousands of files.
     rows: Option<(RowsKey, Rc<Vec<Row>>)>,
+}
+
+impl View {
+    fn go(&mut self, to: String) {
+        if to != self.cwd {
+            let prev = std::mem::replace(&mut self.cwd, to);
+            self.back.push(prev);
+            if self.back.len() > 64 {
+                self.back.remove(0);
+            }
+            self.forward.clear();
+            self.selected.clear();
+        }
+    }
+
+    fn go_back(&mut self) {
+        if let Some(prev) = self.back.pop() {
+            let cur = std::mem::replace(&mut self.cwd, prev);
+            self.forward.push(cur);
+            self.selected.clear();
+        }
+    }
+
+    fn go_forward(&mut self) {
+        if let Some(next) = self.forward.pop() {
+            let cur = std::mem::replace(&mut self.cwd, next);
+            self.back.push(cur);
+            self.selected.clear();
+        }
+    }
+
+    fn go_up(&mut self) {
+        if !self.cwd.is_empty() {
+            let up = parent(&self.cwd).to_string();
+            self.go(up);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.selected.clear();
+        self.filter.clear();
+        self.cwd.clear();
+        self.back.clear();
+        self.forward.clear();
+        self.focus_search = false;
+        self.rows = None;
+    }
 }
 
 /// What the rows depend on, besides the listing itself: folder, search, sort column, direction.
@@ -228,7 +278,17 @@ impl App {
             settings,
             exe,
             open: None,
-            view: View { selected: BTreeSet::new(), sort: Col::Name, ascending: true, filter: String::new(), cwd: String::new(), rows: None },
+            view: View {
+                selected: BTreeSet::new(),
+                sort: Col::Name,
+                ascending: true,
+                filter: String::new(),
+                cwd: String::new(),
+                back: Vec::new(),
+                forward: Vec::new(),
+                focus_search: false,
+                rows: None,
+            },
             new: None,
             jobs: Vec::new(),
             dialog: None,
@@ -281,22 +341,19 @@ impl App {
         let (tx, rx) = channel();
         let (p, pw, c) = (path.clone(), password.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| archive::load(&exe, &p, secret_str(&pw))))
+            let file_size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            let (header, outcome) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| archive::load(&exe, &p, secret_str(&pw))))
                 .unwrap_or_else(|_| (Header::default(), LoadOutcome::Err("internal error while reading the archive".into())));
-            let _ = tx.send(r);
+            let _ = tx.send((file_size, header, outcome));
             c.request_repaint();
         });
         // a comment draft belongs to the archive it was started on
         self.props.draft = None;
-        self.view.selected.clear();
-        self.view.filter.clear();
-        self.view.cwd.clear();
-        self.view.rows = None;
+        self.view.reset();
         self.error = None;
         self.settings.add_recent(&path);
         self.settings.save();
-        let file_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        self.open = Some(Open { path, header: Header::default(), state: State::Loading(rx), password, password_input: Secret::default(), file_size, unlock_wrong: false });
+        self.open = Some(Open { path, header: Header::default(), state: State::Loading(rx), password, password_input: Secret::default(), file_size: 0, unlock_wrong: false });
     }
 
     fn poll_open(&mut self) {
@@ -305,8 +362,9 @@ impl App {
             State::Loading(rx) => rx.try_recv().ok(),
             _ => None,
         };
-        let Some((header, outcome)) = got else { return };
+        let Some((file_size, header, outcome)) = got else { return };
         self.view.rows = None;
+        o.file_size = file_size;
         o.header = header;
         o.state = match outcome {
             // a readable-names archive lists even with a wrong password: it stays locked
@@ -809,7 +867,7 @@ impl App {
                 (true, false) => "Updating",
             };
             let title = format!("{verb} {}", style::file_name(&t.out));
-            let mut job = Job::new(ctx, title, JobTag::Create(t.out.clone(), one), exe.clone(), cmd, n.low_priority(), part);
+            let mut job = Job::new(ctx, title, JobTag::Create(t.out.clone(), one, n.test_after), exe.clone(), cmd, n.low_priority(), part);
             if opts.move_files {
                 job.keep_written();
             }
@@ -832,7 +890,7 @@ impl App {
 /// The archive a job writes, if it writes one.
 fn writes(tag: &JobTag) -> Option<&Path> {
     match tag {
-        JobTag::Create(p, _) | JobTag::Edit(p) | JobTag::Repair(p) => Some(p),
+        JobTag::Create(p, _, _) | JobTag::Edit(p) | JobTag::Repair(p) => Some(p),
         JobTag::Extract(_) | JobTag::Test => None,
     }
 }
@@ -854,19 +912,19 @@ impl App {
         let has_open = self.open.is_some();
         let sel = self.view.selected.clone();
         let theme = self.settings.theme;
-        let recent: Vec<PathBuf> = self.settings.recent.iter().map(PathBuf::from).filter(|p| p.exists()).collect();
+        let recent: Vec<PathBuf> = self.settings.recent.iter().map(PathBuf::from).collect();
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
-                    if ui.add_enabled(!busy, egui::Button::new("New archive...")).clicked() {
+                    if ui.button("New archive...").clicked() {
                         act = Act::New;
                         ui.close();
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Open...")).clicked() {
+                    if ui.button("Open...").clicked() {
                         act = Act::Open;
                         ui.close();
                     }
-                    ui.add_enabled_ui(!busy && !recent.is_empty(), |ui| {
+                    ui.add_enabled_ui(!recent.is_empty(), |ui| {
                         ui.menu_button("Open recent", |ui| {
                             for r in &recent {
                                 if ui.button(style::file_name(r)).on_hover_text(r.display().to_string()).clicked() {
@@ -876,7 +934,7 @@ impl App {
                             }
                         });
                     });
-                    if ui.add_enabled(has_open && !busy, egui::Button::new("Close archive")).clicked() {
+                    if ui.add_enabled(has_open, egui::Button::new("Close archive")).clicked() {
                         act = Act::Close;
                         ui.close();
                     }
@@ -1187,7 +1245,7 @@ impl App {
                 }
             });
             ui.add_space(16.0);
-            let recent: Vec<PathBuf> = self.settings.recent.iter().map(PathBuf::from).filter(|p| p.exists()).collect();
+            let recent: Vec<PathBuf> = self.settings.recent.iter().map(PathBuf::from).collect();
             if !recent.is_empty() {
                 ui.label(egui::RichText::new("Recent archives").strong());
                 for r in recent {
@@ -1262,38 +1320,41 @@ impl App {
                 }
             }
             State::Ready(Loaded::Folder(l)) => {
-                nav_bar(ui, &mut self.view, &style::file_name(&open.path));
-                if !l.comment.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Comment:").weak());
-                        ui.add(egui::Label::new(egui::RichText::new(style::comment_preview(&l.comment)).monospace()).truncate());
-                        if ui.small_button("View...").clicked() {
-                            view_comment = true;
-                        }
-                    });
-                }
-                if l.locked() {
-                    ui.horizontal(|ui| {
-                        style::padlock(ui, 14.0);
-                        ui.label(if self.pending_test { "Enter the password to test this archive:" } else { "Locked: the file data needs the password." });
-                        let r = style::password_field(ui, &mut open.password_input, false, "password", 180.0);
-                        if self.pending_test {
-                            r.request_focus();
-                        }
-                        let enter = (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if (ui.button("Unlock").clicked() || enter) && !open.password_input.is_empty() {
-                            retry = Some(std::mem::take(&mut open.password_input));
-                        }
-                        if self.pending_test && ui.button("Cancel").clicked() {
-                            self.pending_test = false;
-                        }
-                        if open.unlock_wrong {
-                            ui.colored_label(style::ERR, "Wrong password.");
-                        }
-                    });
-                }
+                ui.spacing_mut().item_spacing.y = 3.0;
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
+                    nav_bar(ui, &mut self.view, &style::file_name(&open.path));
+                    if !l.comment.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Comment:").weak());
+                            ui.add(egui::Label::new(egui::RichText::new(style::comment_preview(&l.comment)).monospace()).truncate());
+                            if ui.small_button("View...").clicked() {
+                                view_comment = true;
+                            }
+                        });
+                    }
+                    if l.locked() {
+                        ui.horizontal(|ui| {
+                            style::padlock(ui, 14.0);
+                            ui.label(if self.pending_test { "Enter the password to test this archive:" } else { "Locked: the file data needs the password." });
+                            let r = style::password_field(ui, &mut open.password_input, false, "password", 180.0);
+                            if self.pending_test {
+                                r.request_focus();
+                            }
+                            let enter = (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if (ui.button("Unlock").clicked() || enter) && !open.password_input.is_empty() {
+                                retry = Some(std::mem::take(&mut open.password_input));
+                            }
+                            if self.pending_test && ui.button("Cancel").clicked() {
+                                self.pending_test = false;
+                            }
+                            if open.unlock_wrong {
+                                ui.colored_label(style::ERR, "Wrong password.");
+                            }
+                        });
+                    }
+                });
                 let mut cols = Col::parse(&self.settings.columns);
-                let (changed, acted) = table(ui, &mut self.view, &l.entries, &mut cols);
+                let (changed, acted) = table(ui, &mut self.view, &l.entries, &mut cols, &self.settings.time_zone);
                 if changed {
                     self.settings.columns = Col::join(&cols);
                     self.settings.save();
@@ -1366,6 +1427,7 @@ impl App {
         // the running (or just finished) jobs, each in its own window
         // (archive to open, made by a Create job: then it does not take the edit password)
         let mut open_created: Option<(PathBuf, bool)> = None;
+        let mut test_created: Vec<PathBuf> = Vec::new();
         let mut closed: Vec<usize> = Vec::new();
         for i in 0..self.jobs.len() {
             let me = self.jobs[i].clone();
@@ -1387,12 +1449,23 @@ impl App {
                         self.edit_pw = None;
                     }
                 }
-                if f.ok
-                    && let JobTag::Create(p, true) | JobTag::Repair(p) | JobTag::Edit(p) = &tag
-                {
-                    // a split archive is opened at its first part
-                    let p = if create && !p.exists() { crate::new_more::first_part(p).unwrap_or_else(|| p.clone()) } else { p.clone() };
-                    open_created = Some((p, create));
+                if f.ok {
+                    match &tag {
+                        JobTag::Create(p, open_after, test_after) => {
+                            // a split archive is opened/tested at its first part
+                            let p = if !p.exists() { crate::new_more::first_part(p).unwrap_or_else(|| p.clone()) } else { p.clone() };
+                            if *open_after {
+                                open_created = Some((p.clone(), true));
+                            }
+                            if *test_after {
+                                test_created.push(p);
+                            }
+                        }
+                        JobTag::Repair(p) | JobTag::Edit(p) => {
+                            open_created = Some((p.clone(), false));
+                        }
+                        _ => {}
+                    }
                 }
             }
             if close {
@@ -1414,6 +1487,13 @@ impl App {
                 None => self.open.as_ref().filter(|o| o.path == p).and_then(|o| o.password.clone()),
             };
             self.start_open(ctx, p, pw);
+        }
+        if let Some(exe) = self.exe.clone() {
+            for p in test_created {
+                let title = format!("Testing {}", style::file_name(&p));
+                let cmd = cli::test_cmd(&p, None);
+                self.start_job(ctx, title, JobTag::Test, exe.clone(), cmd, None);
+            }
         }
 
         if let Some(d) = &mut self.dialog {
@@ -1506,16 +1586,16 @@ impl App {
         let mut open = true;
         let mut changed = false;
         let mut theme_changed = false;
-        let size = egui::vec2(760.0, 440.0);
+        let size = egui::vec2(540.0, 415.0);
         if self.settings_pos.is_none() {
             // centred over the main window (its outer rectangle, in screen points), not wherever the system puts it
             let main = ctx.input(|i| i.viewport().outer_rect);
             self.settings_pos = Some(main.map_or(egui::pos2(100.0, 100.0), |r| (r.center() - size / 2.0).max(egui::pos2(0.0, 0.0))));
         }
         let vb = egui::ViewportBuilder::default()
-            .with_title("sloot-gui - Settings")
+            .with_title("Settings - sloot-gui")
             .with_inner_size(size)
-            .with_min_inner_size([520.0, 300.0])
+            .with_min_inner_size([460.0, 380.0])
             .with_position(self.settings_pos.unwrap())
             .with_icon(style::icon());
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("sloot-settings"), vb, |ui, _class| {
@@ -1524,56 +1604,154 @@ impl App {
         if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
             open = false;
         }
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.label(egui::RichText::new("sloot program").strong());
-            ui.label(egui::RichText::new("Looked for next to sloot-gui first, then here, then in PATH.").weak().small());
-            ui.horizontal(|ui| {
-                if ui.add(egui::TextEdit::singleline(&mut self.settings.sloot_path).hint_text("path of sloot / sloot.exe").desired_width(340.0)).changed() {
-                    changed = true;
+        egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.global_style()).inner_margin(egui::Margin::symmetric(14, 12))).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+
+                // Program
+                ui.label(egui::RichText::new("Program").strong());
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 82.0).max(160.0);
+                    if ui.add(egui::TextEdit::singleline(&mut self.settings.sloot_path).hint_text("path of sloot / sloot.exe (auto-detected if blank)").desired_width(w)).changed() {
+                        changed = true;
+                    }
+                    if ui.button("Browse...").clicked()
+                        && let Some(f) = rfd::FileDialog::new().set_title("sloot program").pick_file()
+                    {
+                        self.settings.sloot_path = f.display().to_string();
+                        changed = true;
+                    }
+                });
+                let typed = std::path::Path::new(self.settings.sloot_path.trim());
+                if !self.settings.sloot_path.trim().is_empty() && cli::is_self(typed) {
+                    ui.colored_label(style::ERR, "That is sloot-gui itself - pick sloot / sloot.exe (the command-line program).");
                 }
-                if ui.button("Browse...").clicked()
-                    && let Some(f) = rfd::FileDialog::new().set_title("sloot program").pick_file()
-                {
-                    self.settings.sloot_path = f.display().to_string();
-                    changed = true;
-                }
-            });
-            let typed = std::path::Path::new(self.settings.sloot_path.trim());
-            if !self.settings.sloot_path.trim().is_empty() && cli::is_self(typed) {
-                ui.colored_label(style::ERR, "That is sloot-gui itself - pick sloot / sloot.exe (the command-line program).");
-            }
-            match &self.exe {
-                Some(p) => ui.label(format!("In use: {}", p.display())),
-                None => ui.colored_label(style::ERR, "Not found."),
-            };
-            ui.add_space(8.0);
-            if ui.checkbox(&mut self.settings.low_priority, "Run extract, test and repair at low priority (new archives choose their own in the New archive window)").changed() {
-                changed = true;
-            }
-            #[cfg(windows)]
-            if ui.checkbox(&mut self.settings.tray, "Minimize button sends sloot-gui to the notification area (tray) instead of the taskbar").changed() {
-                crate::tray::set_enabled(self.settings.tray);
-                changed = true;
-            }
-            #[cfg(any(windows, target_os = "linux"))]
-            {
-                ui.add_space(8.0);
-                if self.large_pages.ui(ui, &mut self.settings.large_pages) {
-                    crate::largepages::set_enabled(self.settings.large_pages);
-                    changed = true;
-                }
-            }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label("Theme:");
-                for (t, name) in [(Theme::System, "System"), (Theme::Light, "Light"), (Theme::Dark, "Dark")] {
-                    if ui.selectable_label(self.settings.theme == t, name).clicked() {
-                        self.settings.theme = t;
-                        theme_changed = true;
+                match &self.exe {
+                    Some(p) => {
+                        let s = format!("In use: {}", p.display());
+                        ui.add(egui::Label::new(egui::RichText::new(&s).weak().small()).truncate()).on_hover_text(&s);
+                    }
+                    None => {
+                        ui.colored_label(style::ERR, "sloot program not found.");
                     }
                 }
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(2.0);
+
+                // Behavior
+                ui.label(egui::RichText::new("Behavior").strong());
+                if ui.checkbox(&mut self.settings.low_priority, "Run extract, test, and repair at low CPU priority")
+                    .on_hover_text("New archives choose their own priority in the New archive window")
+                    .changed()
+                {
+                    changed = true;
+                }
+                #[cfg(windows)]
+                {
+                    if ui.checkbox(&mut self.settings.tray, "Minimize button sends sloot-gui to the tray instead of the taskbar").changed() {
+                        crate::tray::set_enabled(self.settings.tray);
+                        changed = true;
+                    }
+                    if ui.checkbox(&mut self.settings.tray_notify, "Show notification the first time minimized to the tray").changed() {
+                        crate::tray::set_notify(self.settings.tray_notify);
+                        changed = true;
+                    }
+                }
+
+                #[cfg(any(windows, target_os = "linux"))]
+                {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(2.0);
+                    if self.large_pages.ui(ui, &mut self.settings.large_pages) {
+                        crate::largepages::set_enabled(self.settings.large_pages);
+                        changed = true;
+                    }
+                }
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(2.0);
+
+                // Appearance
+                ui.label(egui::RichText::new("Appearance").strong());
+                egui::Grid::new("settings_appearance_grid").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+                    ui.label(egui::RichText::new("Theme").weak());
+                    ui.horizontal(|ui| {
+                        for (t, name) in [(Theme::System, "System"), (Theme::Light, "Light"), (Theme::Dark, "Dark")] {
+                            if ui.selectable_label(self.settings.theme == t, name).clicked() {
+                                self.settings.theme = t;
+                                theme_changed = true;
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new("Time zone").weak());
+                    let local_lbl = format!("System local ({})", crate::localtime::tz_short_label("local"));
+                    const TZ_CHOICES: &[(&str, &str)] = &[
+                        ("utc", "UTC (UTC+00:00)"),
+                        ("-12:00", "UTC-12:00"),
+                        ("-11:00", "UTC-11:00"),
+                        ("-10:00", "UTC-10:00 (Hawaii)"),
+                        ("-09:00", "UTC-09:00 (Alaska)"),
+                        ("-08:00", "UTC-08:00 (Pacific)"),
+                        ("-07:00", "UTC-07:00 (Mountain)"),
+                        ("-06:00", "UTC-06:00 (Central)"),
+                        ("-05:00", "UTC-05:00 (Eastern)"),
+                        ("-04:00", "UTC-04:00 (Atlantic)"),
+                        ("-03:30", "UTC-03:30 (Newfoundland)"),
+                        ("-03:00", "UTC-03:00 (Brazil / Argentina)"),
+                        ("-02:00", "UTC-02:00"),
+                        ("-01:00", "UTC-01:00 (Azores)"),
+                        ("+01:00", "UTC+01:00 (Central Europe)"),
+                        ("+02:00", "UTC+02:00 (Eastern Europe)"),
+                        ("+03:00", "UTC+03:00 (Moscow / East Africa)"),
+                        ("+03:30", "UTC+03:30 (Iran)"),
+                        ("+04:00", "UTC+04:00 (Gulf)"),
+                        ("+04:30", "UTC+04:30 (Afghanistan)"),
+                        ("+05:00", "UTC+05:00 (Pakistan)"),
+                        ("+05:30", "UTC+05:30 (India)"),
+                        ("+06:00", "UTC+06:00 (Bangladesh)"),
+                        ("+07:00", "UTC+07:00 (Indochina)"),
+                        ("+08:00", "UTC+08:00 (China / Singapore)"),
+                        ("+09:00", "UTC+09:00 (Japan / Korea)"),
+                        ("+09:30", "UTC+09:30 (Central Australia)"),
+                        ("+10:00", "UTC+10:00 (Eastern Australia)"),
+                        ("+11:00", "UTC+11:00"),
+                        ("+12:00", "UTC+12:00 (New Zealand)"),
+                        ("+13:00", "UTC+13:00"),
+                        ("+14:00", "UTC+14:00"),
+                    ];
+                    let cur_label = if self.settings.time_zone.is_empty() || self.settings.time_zone.eq_ignore_ascii_case("local") {
+                        local_lbl.clone()
+                    } else {
+                        TZ_CHOICES.iter().find(|&&(k, _)| k.eq_ignore_ascii_case(&self.settings.time_zone)).map_or_else(|| self.settings.time_zone.clone(), |&(_, l)| l.to_string())
+                    };
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("settings_tz").selected_text(cur_label).width(240.0).show_ui(ui, |ui| {
+                            if ui.selectable_label(self.settings.time_zone.is_empty() || self.settings.time_zone.eq_ignore_ascii_case("local"), &local_lbl).clicked() {
+                                self.settings.time_zone = "local".into();
+                                changed = true;
+                            }
+                            for &(k, lbl) in TZ_CHOICES {
+                                if ui.selectable_label(self.settings.time_zone.eq_ignore_ascii_case(k), lbl).clicked() {
+                                    self.settings.time_zone = k.into();
+                                    changed = true;
+                                }
+                            }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("  Close  ").clicked() {
+                                open = false;
+                            }
+                        });
+                    });
+                    ui.end_row();
+                });
             });
-            ui.label(egui::RichText::new("The advanced knob string for new archives is under Archive > Properties.").weak().small());
         });
         });
         if changed || theme_changed {
@@ -1718,59 +1896,236 @@ fn right(ui: &mut egui::Ui, t: String) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(t));
 }
 
-/// The bar above the file list: an up button and the path as clickable segments (the archive's name is the root),
-/// in one framed field like a file manager's address bar, with the search box on the right.
+/// Small crisp vector arrow button (`dir`: 0 = back/left, 1 = forward/right, 2 = up).
+fn nav_icon_btn(ui: &mut egui::Ui, dir: u8, enabled: bool, tip: &str) -> bool {
+    let size = egui::vec2(24.0, 26.0);
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let vis = ui.visuals();
+    if ui.is_rect_visible(rect) {
+        if enabled && (resp.hovered() || resp.is_pointer_button_down_on()) {
+            let fill = if resp.is_pointer_button_down_on() { vis.widgets.active.bg_fill } else { vis.widgets.hovered.weak_bg_fill };
+            ui.painter().rect_filled(rect, egui::CornerRadius::same(5), fill);
+        }
+        let col = if !enabled {
+            vis.weak_text_color().gamma_multiply(0.45)
+        } else if resp.hovered() {
+            vis.strong_text_color()
+        } else {
+            vis.text_color()
+        };
+        let stroke = egui::Stroke::new(1.5, col);
+        let c = rect.center();
+        let d = 4.2;
+        let p = ui.painter();
+        match dir {
+            0 => {
+                p.line_segment([egui::pos2(c.x + d, c.y), egui::pos2(c.x - d, c.y)], stroke);
+                p.line_segment([egui::pos2(c.x - d, c.y), egui::pos2(c.x - 0.5, c.y - d + 0.5)], stroke);
+                p.line_segment([egui::pos2(c.x - d, c.y), egui::pos2(c.x - 0.5, c.y + d - 0.5)], stroke);
+            }
+            1 => {
+                p.line_segment([egui::pos2(c.x - d, c.y), egui::pos2(c.x + d, c.y)], stroke);
+                p.line_segment([egui::pos2(c.x + d, c.y), egui::pos2(c.x + 0.5, c.y - d + 0.5)], stroke);
+                p.line_segment([egui::pos2(c.x + d, c.y), egui::pos2(c.x + 0.5, c.y + d - 0.5)], stroke);
+            }
+            _ => {
+                p.line_segment([egui::pos2(c.x, c.y + d), egui::pos2(c.x, c.y - d)], stroke);
+                p.line_segment([egui::pos2(c.x, c.y - d), egui::pos2(c.x - d + 0.5, c.y - 0.5)], stroke);
+                p.line_segment([egui::pos2(c.x, c.y - d), egui::pos2(c.x + d - 0.5, c.y - 0.5)], stroke);
+            }
+        }
+    }
+    resp.on_hover_text(tip).clicked() && enabled
+}
+
+/// The bar above the file list: Back / Forward / Up buttons, clickable breadcrumb address bar, and a matching
+/// framed search pill with Ctrl+F focus, match count badge, and clear button.
 fn nav_bar(ui: &mut egui::Ui, v: &mut View, archive: &str) {
+    if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+        v.focus_search = true;
+    }
+    if ui.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft)) {
+        if !v.back.is_empty() {
+            v.go_back();
+        } else {
+            v.go_up();
+        }
+    }
+    if ui.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight)) {
+        v.go_forward();
+    }
+    if ui.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp)) {
+        v.go_up();
+    }
+    if !v.filter.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        v.filter.clear();
+    }
+
+    let h = 26.0;
+    let vis = ui.visuals().clone();
+    let search_id = ui.scope_id().with("archive_search_box");
+    let search_focused = ui.ctx().memory(|m| m.has_focus(search_id));
+    let match_count = if !v.filter.is_empty() { v.rows.as_ref().map(|(_, r)| r.len()) } else { None };
+
     ui.horizontal(|ui| {
-        let search_w = 200.0;
-        let bar_w = (ui.available_width() - search_w - ui.spacing().item_spacing.x).max(120.0);
+        ui.spacing_mut().item_spacing.x = 3.0;
+        if nav_icon_btn(ui, 0, !v.back.is_empty(), "Back (Alt+Left)") {
+            v.go_back();
+        }
+        if nav_icon_btn(ui, 1, !v.forward.is_empty(), "Forward (Alt+Right)") {
+            v.go_forward();
+        }
+        if nav_icon_btn(ui, 2, !v.cwd.is_empty(), "Up one folder (Alt+Up)") {
+            v.go_up();
+        }
+        ui.add_space(2.0);
+
+        let search_w = (ui.available_width() * 0.30).clamp(185.0, 260.0);
+        let bar_w = (ui.available_width() - search_w - 6.0).max(120.0);
         let mut go: Option<String> = None;
-        let h = 28.0;
-        let vis = ui.visuals().clone();
+
+        // Breadcrumb address bar
         egui::Frame::new()
             .fill(vis.extreme_bg_color)
             .stroke(vis.widgets.noninteractive.bg_stroke)
             .corner_radius(egui::CornerRadius::same(5))
-            .inner_margin(egui::Margin::symmetric(4, 0))
+            .inner_margin(egui::Margin::symmetric(6, 0))
             .show(ui, |ui| {
-                ui.set_width(bar_w - 8.0);
+                ui.set_width((bar_w - 12.0).max(80.0));
                 ui.set_height(h);
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+                    ui.spacing_mut().button_padding = egui::vec2(5.0, 2.0);
                     let parts: Vec<&str> = v.cwd.split('/').filter(|s| !s.is_empty()).collect();
+                    // Crisp painted vector chevron separator between folders
                     let sep = |ui: &mut egui::Ui| {
-                        ui.label(egui::RichText::new(" › ").color(vis.weak_text_color()));
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, h), egui::Sense::hover());
+                        if ui.is_rect_visible(r) {
+                            let c = r.center();
+                            let st = egui::Stroke::new(1.35, vis.text_color().gamma_multiply(0.55));
+                            let p = ui.painter();
+                            p.line_segment([egui::pos2(c.x - 2.0, c.y - 3.5), egui::pos2(c.x + 2.0, c.y)], st);
+                            p.line_segment([egui::pos2(c.x + 2.0, c.y), egui::pos2(c.x - 2.0, c.y + 3.5)], st);
+                        }
                     };
-                    // a segment: flat until hovered; the current folder is plain bold text
                     let seg = |ui: &mut egui::Ui, text: String, current: bool| -> bool {
                         if current {
+                            ui.add_space(3.0);
                             ui.add(egui::Label::new(egui::RichText::new(text).strong()).truncate());
                             false
                         } else {
-                            ui.add(egui::Button::new(text).frame(false).frame_when_inactive(false)).clicked()
+                            let btn = egui::Button::new(egui::RichText::new(text).color(vis.text_color()))
+                                .frame(false)
+                                .frame_when_inactive(false)
+                                .corner_radius(egui::CornerRadius::same(4));
+                            ui.add(btn).clicked()
                         }
                     };
                     if seg(ui, archive.to_string(), parts.is_empty()) {
                         go = Some(String::new());
                     }
-                    for (i, p) in parts.iter().enumerate() {
+                    let start = if parts.len() > 4 {
                         sep(ui);
-                        if seg(ui, p.to_string(), i + 1 == parts.len()) {
+                        let parent_idx = parts.len() - 4;
+                        let ell_tip = parts[..=parent_idx].join("/");
+                        let ell = egui::Button::new(egui::RichText::new("…").color(vis.weak_text_color()))
+                            .frame(false)
+                            .frame_when_inactive(false)
+                            .corner_radius(egui::CornerRadius::same(4));
+                        if ui.add(ell).on_hover_text(ell_tip).clicked() {
+                            go = Some(parts[..=parent_idx].join("/"));
+                        }
+                        parts.len() - 3
+                    } else {
+                        0
+                    };
+                    for (i, p) in parts.iter().enumerate().skip(start) {
+                        sep(ui);
+                        if seg(ui, (*p).to_string(), i + 1 == parts.len()) {
                             go = Some(parts[..=i].join("/"));
                         }
                     }
                 });
             });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add(egui::TextEdit::singleline(&mut v.filter).hint_text("🔍 Search in archive (*.pdf)").desired_width(search_w).min_size(egui::vec2(search_w, h)));
-        });
+
+        // Matching framed search pill
+        let search_stroke = if search_focused {
+            egui::Stroke::new(1.5, vis.selection.bg_fill)
+        } else {
+            vis.widgets.noninteractive.bg_stroke
+        };
+        egui::Frame::new()
+            .fill(vis.extreme_bg_color)
+            .stroke(search_stroke)
+            .corner_radius(egui::CornerRadius::same(5))
+            .inner_margin(egui::Margin::symmetric(8, 0))
+            .show(ui, |ui| {
+                ui.set_width((search_w - 16.0).max(120.0));
+                ui.set_height(h);
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    // Painted magnifying glass: handle starts cleanly outside the circle edge (zero alpha overlap)
+                    let (ir, _) = ui.allocate_exact_size(egui::vec2(14.0, h), egui::Sense::hover());
+                    if ui.is_rect_visible(ir) {
+                        let col = if search_focused { vis.text_color() } else { vis.weak_text_color() };
+                        let st = egui::Stroke::new(1.4, col);
+                        let cc = egui::pos2(ir.left() + 5.2, ir.center().y - 1.2);
+                        let rad = 3.9;
+                        ui.painter().circle_stroke(cc, rad, st);
+                        // 45 deg unit vector = 0.7071; start outside rad + stroke/2 so strokes do not overlap
+                        let start_d = (rad + 0.85) * 0.7071;
+                        let end_d = (rad + 4.3) * 0.7071;
+                        ui.painter().line_segment(
+                            [egui::pos2(cc.x + start_d, cc.y + start_d), egui::pos2(cc.x + end_d, cc.y + end_d)],
+                            st,
+                        );
+                    }
+
+                    let has_filter = !v.filter.is_empty();
+                    let badge_w = match_count.map_or(0.0, |n| if n >= 1000 { 38.0 } else { 26.0 });
+                    let clear_w = if has_filter { 20.0 } else { 0.0 };
+                    let edit_w = (ui.available_width() - badge_w - clear_w).max(40.0);
+
+                    let te = egui::TextEdit::singleline(&mut v.filter)
+                        .id(search_id)
+                        .frame(egui::Frame::NONE)
+                        .align(egui::Align2::LEFT_CENTER)
+                        .hint_text("Search archive… (Ctrl+F)")
+                        .desired_width(edit_w)
+                        .min_size(egui::vec2(edit_w, h));
+                    let resp = ui.add(te);
+                    if v.focus_search {
+                        v.focus_search = false;
+                        resp.request_focus();
+                    }
+
+                    if let Some(n) = match_count {
+                        ui.label(egui::RichText::new(format!("{n}")).small().color(vis.weak_text_color()));
+                    }
+                    if has_filter {
+                        let (cr, cresp) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+                        if ui.is_rect_visible(cr) {
+                            if cresp.hovered() {
+                                ui.painter().circle_filled(cr.center(), 7.5, vis.widgets.hovered.weak_bg_fill);
+                            }
+                            let col = if cresp.hovered() { vis.strong_text_color() } else { vis.weak_text_color() };
+                            let st = egui::Stroke::new(1.4, col);
+                            let c = cr.center();
+                            ui.painter().line_segment([egui::pos2(c.x - 3.0, c.y - 3.0), egui::pos2(c.x + 3.0, c.y + 3.0)], st);
+                            ui.painter().line_segment([egui::pos2(c.x + 3.0, c.y - 3.0), egui::pos2(c.x - 3.0, c.y + 3.0)], st);
+                        }
+                        if cresp.on_hover_text("Clear search (Esc)").clicked() {
+                            v.filter.clear();
+                        }
+                    }
+                });
+            });
+
         if let Some(p) = go {
-            v.cwd = p;
-            v.selected.clear();
+            v.go(p);
         }
     });
-    ui.add_space(2.0);
 }
 
 /// `rows_of`, sorted (folders first, whatever the sort), with the ".." row.
@@ -1792,7 +2147,7 @@ fn sorted_rows(entries: &[Entry], cwd: &str, filter: &str, sort: Col, ascending:
 /// The file list of one folder, with ".." to go up; double click a folder to open it. Right click the header
 /// to choose the columns. Dragging a row starts a drag of the selection (or of that row) out of the window.
 /// Returns (the column choice changed, a drag out or an Extract from the right-click menu).
-fn table(ui: &mut egui::Ui, v: &mut View, entries: &[Entry], cols: &mut Vec<Col>) -> (bool, Option<TableAct>) {
+fn table(ui: &mut egui::Ui, v: &mut View, entries: &[Entry], cols: &mut Vec<Col>, tz: &str) -> (bool, Option<TableAct>) {
     use egui_extras::{Column as TCol, TableBuilder};
     let ctx = ui.ctx().clone();
     let filter = v.filter.to_lowercase();
@@ -1810,11 +2165,22 @@ fn table(ui: &mut egui::Ui, v: &mut View, entries: &[Entry], cols: &mut Vec<Col>
     };
     let ctrl = ui.input(|i| i.modifiers.command);
     let typing = ctx.memory(|m| m.focused().is_some());
-    // Backspace or the mouse's back button: up one folder
-    let back = (!typing && ui.input(|i| i.key_pressed(egui::Key::Backspace))) || ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1));
-    if back && filter.is_empty() && !v.cwd.is_empty() {
-        v.cwd = parent(&v.cwd).to_string();
-        v.selected.clear();
+    // Backspace: up one folder; mouse Extra1 / Extra2: back / forward
+    if !typing && ui.input(|i| i.key_pressed(egui::Key::Backspace)) && filter.is_empty() && !v.cwd.is_empty() {
+        v.go_up();
+        return (false, None);
+    }
+    if ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1)) && filter.is_empty() {
+        if !v.back.is_empty() {
+            v.go_back();
+            return (false, None);
+        } else if !v.cwd.is_empty() {
+            v.go_up();
+            return (false, None);
+        }
+    }
+    if ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra2)) && filter.is_empty() && !v.forward.is_empty() {
+        v.go_forward();
         return (false, None);
     }
     // text in the rows is not selectable: it would take the click from the row
@@ -1825,17 +2191,30 @@ fn table(ui: &mut egui::Ui, v: &mut View, entries: &[Entry], cols: &mut Vec<Col>
     let mut drag: Option<String> = None;
     let mut extract: Option<String> = None;
     let mut changed = false;
-    let mut table = TableBuilder::new(ui).striped(true).resizable(true).sense(egui::Sense::click_and_drag()).cell_layout(egui::Layout::left_to_right(egui::Align::Center));
-    for (k, c) in cols.iter().enumerate() {
-        let tc = if k + 1 == cols.len() { TCol::remainder().at_least(c.width().min(60.0)) } else { TCol::initial(c.width()).at_least(36.0) };
-        table = table.column(tc.clip(true));
-    }
     let shown = cols.clone();
-    table
-        .header(22.0, |mut h| {
-            for c in shown.iter().copied() {
-                let (_, r) = h.col(|ui| {
-                    let clicked = ui.add(egui::Button::new(egui::RichText::new(c.label()).strong()).frame(false)).clicked();
+    let tzl = crate::localtime::tz_short_label(tz);
+    let mod_hdr = format!("Modified ({tzl})");
+    // Wrap the table in a horizontal ScrollArea so wide column sets scroll smoothly via scrollbar,
+    // Shift+Scroll, or mouse side thumbwheel.
+    egui::ScrollArea::horizontal().id_salt("file_table_hscroll").auto_shrink([false, false]).show(ui, |ui| {
+        let mut table = TableBuilder::new(ui).striped(true).resizable(true).sense(egui::Sense::click_and_drag()).cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+        for (k, c) in cols.iter().enumerate() {
+            let tc = if k + 1 == cols.len() {
+                TCol::initial(c.width()).at_least(c.width().min(90.0))
+            } else {
+                TCol::initial(c.width()).at_least(36.0)
+            };
+            table = table.column(tc.clip(true));
+        }
+        table
+            .header(22.0, |mut h| {
+                for c in shown.iter().copied() {
+                    let (_, r) = h.col(|ui| {
+                        if c == Col::Name {
+                            ui.add_space(8.0);
+                        }
+                        let lbl = if c == Col::Modified { mod_hdr.as_str() } else { c.label() };
+                        let clicked = ui.add(egui::Button::new(egui::RichText::new(lbl).strong()).frame(false)).clicked();
                     if v.sort == c {
                         // (drawn, not a text character: the fonts of Linux place that glyph higher than Windows does)
                         let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 5.0), egui::Sense::hover());
@@ -1877,6 +2256,7 @@ fn table(ui: &mut egui::Ui, v: &mut View, entries: &[Entry], cols: &mut Vec<Col>
                 for c in shown.iter().copied() {
                     row.col(|ui| match c {
                         Col::Name => {
+                            ui.add_space(8.0);
                             if e.up {
                                 ui.add(crate::sysicon::icon(ui.ctx(), "", true));
                                 ui.label(&e.name);
@@ -1905,7 +2285,9 @@ fn table(ui: &mut egui::Ui, v: &mut View, entries: &[Entry], cols: &mut Vec<Col>
                             }
                         }
                         Col::Modified => {
-                            ui.label(&e.modified);
+                            if !e.modified.is_empty() {
+                                ui.label(crate::localtime::format_utc_in_tz(&e.modified, tz));
+                            }
                         }
                         Col::Kind => {
                             ui.label(&e.kind);
@@ -1940,10 +2322,10 @@ fn table(ui: &mut egui::Ui, v: &mut View, entries: &[Entry], cols: &mut Vec<Col>
                 }
             });
         });
+    });
     if let Some(p) = enter {
-        v.cwd = p;
+        v.go(p);
         v.filter.clear();
-        v.selected.clear();
     } else if let Some(p) = click {
         if ctrl {
             if !v.selected.remove(&p) {
@@ -2144,7 +2526,10 @@ impl eframe::App for App {
         if !self.started {
             self.started = true;
             #[cfg(windows)]
-            crate::tray::set_enabled(self.settings.tray);
+            {
+                crate::tray::set_enabled(self.settings.tray);
+                crate::tray::set_notify(self.settings.tray_notify);
+            }
             #[cfg(target_os = "linux")]
             crate::tray::attach(&ctx);
         }
@@ -2163,7 +2548,15 @@ impl eframe::App for App {
         self.apply(act, &ctx);
         self.status_bar(ui);
         let mut act = Act::None;
-        egui::CentralPanel::default().show(ui, |ui| act = self.central(ui));
+        let edge_to_edge = matches!(self.open.as_ref().map(|o| &o.state), Some(State::Ready(Loaded::Folder(_))));
+        let panel = if edge_to_edge {
+            egui::CentralPanel::default().frame(
+                egui::Frame::central_panel(&ctx.global_style()).inner_margin(egui::Margin { left: 0, right: 0, top: 4, bottom: 0 }),
+            )
+        } else {
+            egui::CentralPanel::default()
+        };
+        panel.show(ui, |ui| act = self.central(ui));
         self.apply(act, &ctx);
         self.windows(&ctx);
         if self.dialog.is_none() && !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Delete)) && !self.view.selected.is_empty() {

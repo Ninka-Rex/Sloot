@@ -240,6 +240,9 @@ pub(super) static FREED: std::sync::Condvar = std::sync::Condvar::new();
 pub(crate) struct LeaseCell {
     w: u64,
     st: std::sync::Mutex<(bool, u32, u32, u64)>, // (reservation held, lenders, models pinning it, bytes they pin)
+    /// Bytes of it kept for the largest of the parts coded side by side (`hold_for`): the other parts' models may
+    /// not pin them. 0 = none.
+    hold: std::sync::atomic::AtomicU64,
 }
 
 impl LeaseCell {
@@ -256,10 +259,19 @@ impl LeaseCell {
     /// leave too little (the model then needs its own).
     fn pin(&self, need: u64) -> bool {
         let mut g = self.st.lock().unwrap();
-        let ok = g.0 && g.3 + need <= self.w;
+        // (the part the hold is for: the first model it starts takes the hold)
+        let hold = self.hold.load(std::sync::atomic::Ordering::Relaxed);
+        let held_part = HELD_PART.with(|b| b.get());
+        let kept = if held_part { 0 } else { hold };
+        let ok = g.0 && g.3.saturating_add(need).saturating_add(kept) <= self.w;
         if ok {
             g.2 += 1;
             g.3 += need;
+            // (a small model of that part, a segment table say, does not end the hold)
+            if held_part && need >= hold / 2 {
+                self.hold.store(0, std::sync::atomic::Ordering::Relaxed);
+                HELD_PART.with(|b| b.set(false));
+            }
         }
         ok
     }
@@ -303,6 +315,64 @@ impl LeaseCell {
 }
 
 pub(crate) type Lease = Option<std::sync::Arc<LeaseCell>>;
+
+thread_local! {
+    /// This thread codes the part its task's reservation is held for (`as_held_part`).
+    static HELD_PART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Keeps `need` bytes of this task's reservation for one of the parts it is about to code side by side (exp 269),
+/// until that part's model starts or the guard is dropped. Before, the parts' models pinned the reservation in the
+/// order they started: under ultra a block's 316 KB image part pinned 329 MB of a 1.17 GB reservation, so its 3.4 MB
+/// code part (1.17 GB) could not, waited 27 to 55 s for memory of its own while image gangs held the pool, and then
+/// kept one core busy at the end of the job. The other parts' models that do not fit take their own memory, as they
+/// did; nothing more is reserved than before, so the memory limits hold.
+pub(crate) struct Hold(Option<(std::sync::Arc<LeaseCell>, u64)>);
+
+/// Hold back `need` bytes of the reservation (none if there is no reservation, it is smaller than `need`, or a hold
+/// is already set on it, e.g. by an enclosing stream).
+pub(crate) fn hold_for(need: u64) -> Hold {
+    use std::sync::atomic::Ordering::Relaxed;
+    match lease() {
+        Some(l) if need > 0 && need <= l.w && l.hold.compare_exchange(0, need, Relaxed, Relaxed).is_ok() => Hold(Some((l, need))),
+        _ => Hold(None),
+    }
+}
+
+impl Hold {
+    /// The hold was set (`hold_for` sets none when there is no reservation or one is set already).
+    pub(crate) fn is_set(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if let Some((l, need)) = &self.0 {
+            // (only our own hold, if its part has not taken it)
+            let _ = l.hold.compare_exchange(*need, 0, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Run `f` as the part a `hold_for` was made for (when `on`).
+pub(crate) fn as_held_part<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    if !on {
+        return f();
+    }
+    HELD_PART.with(|b| b.set(true));
+    let v = f();
+    HELD_PART.with(|b| b.set(false));
+    // the part ended without a model that took the hold (coded otherwise): the others need not wait for it
+    if let Some(l) = lease() {
+        l.hold.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    v
+}
+
+/// The longest a model waits for a hold on its reservation to be taken (`with_model_mem`). Only a bound: the held
+/// part's model normally starts within a second or two.
+const HOLD_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 thread_local! {
     /// The reservation of the task this thread works for (None = none).
@@ -369,7 +439,7 @@ pub(crate) fn par_map_mem<T: Send>(weights: &[u64], f: impl Fn(usize) -> T + Syn
     let out = par_map(weights.len(), crate::knobs::threads(), |k| {
         let w = weights[k].min(mem_budget());
         pool_take(w);
-        let mine = std::sync::Arc::new(LeaseCell { w, st: std::sync::Mutex::new((true, 0, 0, 0)) });
+        let mine = std::sync::Arc::new(LeaseCell { w, st: std::sync::Mutex::new((true, 0, 0, 0)), hold: std::sync::atomic::AtomicU64::new(0) });
         set_lease(Some(mine.clone()));
         let v = f(k);
         set_lease(None);
@@ -409,13 +479,23 @@ pub(crate) fn with_model_mem<T>(len: u64, more: u64, f: impl FnOnce() -> T) -> T
     let need = block_mem(len).min(mem_budget());
     let outer = lease();
     let have = outer.as_ref().map_or(0, |l| l.w);
-    if more == 0 && have >= need {
-        if let Some(l) = &outer {
-            if l.pin(need) {
-                let v = f();
-                l.unpin(need);
-                return v;
+    if let Some(l) = &outer {
+        let try_pin = || more == 0 && have >= need && l.pin(need);
+        let mut pinned = try_pin();
+        // the reservation is kept for a sibling part's model (`hold_for`): wait for that model to start on it rather
+        // than lend the reservation, still unpinned, to the pool through `with_extra` (exp 269). Once it is pinned,
+        // `with_extra` lends nothing until that model ends, and this model's memory comes from the pool as before.
+        if !pinned && l.hold.load(std::sync::atomic::Ordering::Relaxed) > 0 && !HELD_PART.with(|b| b.get()) {
+            let t = std::time::Instant::now();
+            while l.hold.load(std::sync::atomic::Ordering::Relaxed) > 0 && t.elapsed() < HOLD_WAIT {
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
+            pinned = try_pin();
+        }
+        if pinned {
+            let v = f();
+            l.unpin(need);
+            return v;
         }
     }
     // short, lent out (`with_extra` then takes the whole need afresh) or a gang: wait for the rest
@@ -591,7 +671,7 @@ mod tests {
     /// Models side by side pin no more of a reservation than it holds; once they end, it can be lent again.
     #[test]
     fn models_share_a_reservation_only_as_far_as_it_goes() {
-        let c = LeaseCell { w: 100, st: std::sync::Mutex::new((true, 0, 0, 0)) };
+        let c = LeaseCell { w: 100, st: std::sync::Mutex::new((true, 0, 0, 0)), hold: std::sync::atomic::AtomicU64::new(0) };
         assert!(c.pin(60));
         assert!(!c.pin(60), "two 60-byte models on 100 bytes");
         assert!(c.pin(40));
@@ -600,5 +680,35 @@ mod tests {
         c.unpin(60);
         c.unpin(40);
         assert_eq!(*c.st.lock().unwrap(), (true, 0, 0, 0));
+    }
+
+    /// A hold keeps the reservation for its part: the other parts' models cannot pin into it, the part's own small
+    /// models can without ending it, and its big model takes it (exp 269).
+    #[test]
+    fn a_hold_keeps_the_reservation_for_its_part() {
+        let l = std::sync::Arc::new(LeaseCell { w: 100, st: std::sync::Mutex::new((true, 0, 0, 0)), hold: std::sync::atomic::AtomicU64::new(0) });
+        set_lease(Some(l.clone()));
+        let h = hold_for(90);
+        assert_eq!(l.hold.load(std::sync::atomic::Ordering::Relaxed), 90);
+        assert!(h.is_set() && !hold_for(50).is_set(), "one hold at a time");
+        assert!(!l.pin(30), "a sibling cannot pin into the hold");
+        assert!(l.pin(10), "outside it, it can");
+        l.unpin(10);
+        as_held_part(true, || {
+            assert!(l.pin(5), "the part's own small model");
+            assert_eq!(l.hold.load(std::sync::atomic::Ordering::Relaxed), 90, "does not end the hold");
+            assert!(l.pin(90));
+            assert_eq!(l.hold.load(std::sync::atomic::Ordering::Relaxed), 0, "its big model takes it");
+            l.unpin(90);
+            l.unpin(5);
+        });
+        drop(h);
+        // a part that ends without such a model lets the others go
+        let h = hold_for(90);
+        as_held_part(true, || ());
+        assert_eq!(l.hold.load(std::sync::atomic::Ordering::Relaxed), 0);
+        drop(h);
+        set_lease(None);
+        assert_eq!(*l.st.lock().unwrap(), (true, 0, 0, 0));
     }
 }

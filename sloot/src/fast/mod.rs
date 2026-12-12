@@ -38,8 +38,9 @@ use crate::cm::logistic::{squash16, stretch};
 use crate::cm::state::{next, priority};
 
 /// Format revision. The model's defaults (contexts, rates, extras) are part of the format: any change to them
-/// bumps this, and streams of other revisions are refused.
-pub const FAST_REV: u8 = 12;
+/// bumps this, and streams of other revisions are refused (rev 12 is still decoded for older 0.1.5 archives).
+pub const FAST_REV: u8 = 13;
+const MIN_FAST_REV: u8 = 12;
 
 /// The features of `knobs::Light`.
 #[derive(Clone, Copy)]
@@ -132,6 +133,7 @@ fn hash(a: u64, b: u64) -> u64 {
 #[derive(Clone)]
 pub struct Model {
     lvl: u8,
+    rev: u8,
     n: usize,                 // hashed contexts
     tdrop: u32,               // MP3 contexts left out (`mp3_drop`, a bit per context)
     t: Vec<[u8; 16]>,         // nibble buckets: [check, 15 states]
@@ -140,6 +142,9 @@ pub struct Model {
     cx: [u64; MAXC],          // context hashes (byte boundary)
     sm: Sm,                   // states -> p, one 256 block per context
     o1: Sm,                   // direct order 1: c1 << 8 | c0
+    o2: Option<Sm>,           // rev 13, level 2: direct order 2 (1 << 20 = 4 MB)
+    o2_base: usize,           // cached ((hash(c4 & 0xFFFF) >> 20) << 8) updated in byte_done
+    a3_base: usize,           // cached ((hash(c4 & 0xFFFF) >> 24) << 8) updated in byte_done
     // match model
     mt: Vec<u32>,
     mmask: usize,
@@ -149,12 +154,13 @@ pub struct Model {
     mexp: u32, // predicted byte (valid while mlen > 0)
     mm: Sm,
     // mixing
-    x: [i32; 2 * MAXC + 6],
+    x: [i32; 2 * MAXC + 8],
     nx: usize,
     mx: Mixer,
     mx2: Option<Mixer>,
     a1: Apm,
     a2: Apm,
+    a3: Option<Apm>, // rev 13, level 2: clean order-2 / MED-image APM
     pr: i32,
     // history
     buf: Vec<u8>,
@@ -415,9 +421,10 @@ pub fn compress(data: &[u8], lvl: u8, img: Option<(usize, usize)>) -> (Vec<u8>, 
 }
 
 pub fn decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<u8>, String> {
-    if params.len() != PARAMS || params[0] != FAST_REV || !(1..=2).contains(&params[1]) || !(12..=29).contains(&params[2]) || params[11] > 1 {
+    if params.len() != PARAMS || !(MIN_FAST_REV..=FAST_REV).contains(&params[0]) || !(1..=2).contains(&params[1]) || !(12..=29).contains(&params[2]) || params[11] > 1 {
         return Err("unknown fast-engine parameters".into());
     }
+    let rev = params[0];
     let ch = params[3] as usize;
     if !matches!(ch, 0..=4 | 0xA0 | 0xA3 | 0xD0 | 0xE0 | 0xE1 | 0xE2 | 0xF0 | 0x43 | 0x4E | 0x57) {
         return Err(format!("unknown fast-engine stream kind {ch:#x}"));
@@ -426,7 +433,7 @@ pub fn decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<u8>, 
     let _slot = coder_slot(model_mem(params[1], params[2], len));
     let st = u32::from_le_bytes(params[4..8].try_into().unwrap()) as usize;
     let img = if ch == 0xA0 { Some((st, ch)) } else if ch > 4 { Some((0, ch)) } else if ch > 0 && st > 0 { Some((st, ch)) } else { None };
-    let new = || Model::new(params[1], params[2], img, len);
+    let new = || Model::new_rev(rev, params[1], params[2], img, len);
     let mut m = if params[11] == 1 { without_helper(new) } else { new() };
     m.contexts();
     m.find_slots();
@@ -544,6 +551,17 @@ mod tests {
             let (p, c) = compress(&d, lvl, Some((wd * 3, 3)));
             assert_eq!(p[0], FAST_REV);
             assert!(decompress(&p, &c, d.len()).unwrap() == d, "level {lvl}");
+        }
+    }
+
+    #[test]
+    fn apm_inv_matches_division() {
+        for d in 1usize..=256 {
+            let inv = (1u64 << 32).div_ceil(d as u64);
+            for v in [0i32, 1, 16, 127, 255, 1024, 32768, 65520, 65535] {
+                assert_eq!((((65536 - v) as u64 * inv) >> 32) as i32, (65536 - v) / d as i32, "y=1 v={v} d={d}");
+                assert_eq!(-(((v as u64 * inv) >> 32) as i32), (-v) / d as i32, "y=0 v={v} d={d}");
+            }
         }
     }
 }

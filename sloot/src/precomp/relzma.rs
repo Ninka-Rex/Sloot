@@ -142,6 +142,7 @@ impl<'a> RangeDec<'a> {
         res
     }
 
+    #[inline(always)]
     fn bittree(&mut self, probs: &mut [u16], bits: usize) -> u32 {
         let mut sym = 1usize;
         for _ in 0..bits {
@@ -150,6 +151,7 @@ impl<'a> RangeDec<'a> {
         (sym - (1 << bits)) as u32
     }
 
+    #[inline(always)]
     fn rev_bittree(&mut self, probs: &mut [u16], bits: usize) -> u32 {
         let mut sym = 1usize;
         let mut res = 0u32;
@@ -205,7 +207,7 @@ impl RangeEnc {
             self.range -= bound;
             *p -= *p >> 5;
         }
-        while self.range < 0x0100_0000 {
+        if self.range < 0x0100_0000 {
             self.range <<= 8;
             self.shift_low();
         }
@@ -225,6 +227,7 @@ impl RangeEnc {
         }
     }
 
+    #[inline(always)]
     fn bittree(&mut self, probs: &mut [u16], bits: usize, val: u32) {
         let mut sym = 1usize;
         for i in (0..bits).rev() {
@@ -234,6 +237,7 @@ impl RangeEnc {
         }
     }
 
+    #[inline(always)]
     fn rev_bittree(&mut self, probs: &mut [u16], bits: usize, val: u32) {
         let mut sym = 1usize;
         for i in 0..bits {
@@ -640,15 +644,47 @@ struct Predictor {
     last_dict: usize,
 }
 
+thread_local! {
+    static PRED_POOL: std::cell::RefCell<Vec<(Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Drop for Predictor {
+    fn drop(&mut self) {
+        let head4 = std::mem::take(&mut self.head4);
+        let head3 = std::mem::take(&mut self.head3);
+        let head2 = std::mem::take(&mut self.head2);
+        let prev = std::mem::take(&mut self.prev);
+        PRED_POOL.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.len() < 2 {
+                p.push((head4, head3, head2, prev));
+            }
+        });
+    }
+}
+
 impl Predictor {
     fn new(dict: u32) -> Self {
         let win = (dict as usize).clamp(4096, MAX_RING);
         let ring = win.next_power_of_two();
+        let (mut head4, mut head3, mut head2, mut prev) = PRED_POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
+        if head4.len() != (1 << 18) {
+            head4.resize(1 << 18, u32::MAX);
+        }
+        if head3.len() != (1 << 16) {
+            head3.resize(1 << 16, u32::MAX);
+        }
+        if head2.len() != (1 << 16) {
+            head2.resize(1 << 16, u32::MAX);
+        }
+        if prev.len() < ring {
+            prev.resize(ring, u32::MAX);
+        }
         Self {
-            head4: vec![u32::MAX; 1 << 18],
-            head3: vec![u32::MAX; 1 << 16],
-            head2: vec![u32::MAX; 1 << 16],
-            prev: vec![u32::MAX; ring],
+            head4,
+            head3,
+            head2,
+            prev,
             ring_mask: ring - 1,
             win_limit: win,
             last_dict: usize::MAX,
@@ -684,7 +720,13 @@ impl Predictor {
     #[inline(always)]
     fn match_len(plain: &[u8], p1: usize, p2: usize, maxl: usize) -> usize {
         let mut l = 0usize;
-        while l + 8 <= maxl && plain[p1 + l..p1 + l + 8] == plain[p2 + l..p2 + l + 8] {
+        while l + 8 <= maxl {
+            let a = u64::from_le_bytes(plain[p1 + l..p1 + l + 8].try_into().unwrap());
+            let b = u64::from_le_bytes(plain[p2 + l..p2 + l + 8].try_into().unwrap());
+            let diff = a ^ b;
+            if diff != 0 {
+                return l + (diff.trailing_zeros() >> 3) as usize;
+            }
             l += 8;
         }
         while l < maxl && plain[p1 + l] == plain[p2 + l] {
@@ -923,7 +965,8 @@ pub(crate) fn describe_with(raw: &[u8], spec: LzmaSpec, exact_only: bool) -> Opt
                     };
                     let src = raw.get(p..p.checked_add(pk)?)?;
                     p += pk;
-                    if plain.len().checked_add(un)? > MAX_PLAIN || !super::deflate::within_ratio(plain.len() + un, p) {
+                    // (a stream may run ahead of the ratio while it is read; the whole of it is held to it below)
+                    if plain.len().checked_add(un)? > MAX_PLAIN || !super::deflate::within_ratio_so_far(plain.len() + un, p) {
                         return None;
                     }
                     match rst {
@@ -960,7 +1003,7 @@ pub(crate) fn describe_with(raw: &[u8], spec: LzmaSpec, exact_only: bool) -> Opt
                     return None;
                 }
             }
-            if p != raw.len() {
+            if p != raw.len() || !super::deflate::within_ratio(plain.len(), p) {
                 return None;
             }
             (dict, FLAG_LZMA2 | if has_end { FLAG_END } else { 0 }, 0)

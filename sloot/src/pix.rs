@@ -11,7 +11,8 @@ use crate::cm::coder::{Decoder, Encoder};
 use crate::container::{put_var, Rd};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-pub const PIX_REV: u8 = 1;
+pub const PIX_REV: u8 = 2;
+const MIN_PIX_REV: u8 = 1;
 const PARAMS: usize = 8;
 /// Bytes per band (rounded down to whole rows / samples): enough for the models to learn, small enough for every core.
 const IMAGE_BAND: usize = 1 << 20;
@@ -19,7 +20,7 @@ const AUDIO_BAND: usize = 4 << 20;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
-    Image { st: usize, bpp: usize, mode: u8 },
+    Image { rev: u8, st: usize, bpp: usize, mode: u8 },
     Audio { ch: usize, bps: usize },
 }
 
@@ -63,13 +64,14 @@ pub fn for_estimate(mut p: Vec<u8>) -> Vec<u8> {
 }
 
 fn kind(params: &[u8]) -> Result<Kind, String> {
-    if params.len() != PARAMS || params[0] != PIX_REV {
+    if params.len() != PARAMS || !(MIN_PIX_REV..=PIX_REV).contains(&params[0]) {
         return Err("unknown sample-coder parameters".into());
     }
+    let rev = params[0];
     let a = u32::from_le_bytes(params[2..6].try_into().unwrap()) as usize;
     let b = params[6] as usize;
     match (params[1], params[7]) {
-        (0, m @ 0..=7) if (1..=4).contains(&b) && a >= b && a <= 1 << 30 => Ok(Kind::Image { st: a, bpp: b, mode: m }),
+        (0, m @ 0..=7) if (1..=4).contains(&b) && a >= b && a <= 1 << 30 => Ok(Kind::Image { rev, st: a, bpp: b, mode: m }),
         (1, 0) if (1..=16).contains(&a) && (1..=4).contains(&b) => Ok(Kind::Audio { ch: a, bps: b }),
         _ => Err("unknown sample-coder parameters".into()),
     }
@@ -161,7 +163,8 @@ fn lg(v: u32) -> usize {
 /// Code one band in place: `buf` holds the data (encoding) or zeros that get the data (decoding).
 fn band<I: Io>(io: &mut I, k: Kind, buf: &mut [u8]) {
     match k {
-        Kind::Image { st, bpp, mode } => image(io, st, bpp, mode, buf),
+        Kind::Image { rev: 1, st, bpp, mode } => image(io, st, bpp, mode, buf),
+        Kind::Image { st, bpp, mode, .. } => image_v2(io, st, bpp, mode, buf),
         Kind::Audio { ch, bps } => audio(io, ch, bps, buf),
     }
 }
@@ -349,6 +352,175 @@ fn image<I: Io>(io: &mut I, st: usize, bpp: usize, mode: u8, buf: &mut [u8]) {
     });
 }
 
+#[inline(always)]
+fn code_bit<I: Io>(io: &mut I, nd: &mut Node, bit: u32) -> u32 {
+    let p = (nd.p as u32).clamp(32, 65504);
+    let b = io.bit(bit, p);
+    let target = if b == 1 { 65535 } else { 0 };
+    nd.p = (nd.p as i32 + (((target - nd.p as i32) * RATE[nd.n as usize]) >> 16)) as u16;
+    if (nd.n as usize) < LIMIT {
+        nd.n += 1;
+    }
+    b
+}
+
+/// Code signed residual `r` (-128..=127) via magnitude class (unary 0..=8) + sign + mantissa.
+#[inline(always)]
+fn code_res_v2<I: Io>(io: &mut I, cls_nodes: &mut [Node], sign_node: &mut Node, mant_nodes: &mut [[Node; 3]; 8], r: i8) -> i8 {
+    let mag = (r as i32).unsigned_abs();
+    let cls = if mag == 0 { 0 } else { (32 - mag.leading_zeros()) as usize };
+    let mut dcls = 0usize;
+    while dcls < 8 {
+        if code_bit(io, &mut cls_nodes[dcls], u32::from(cls > dcls)) == 0 {
+            break;
+        }
+        dcls += 1;
+    }
+    if dcls == 0 {
+        return 0;
+    }
+    if dcls == 8 {
+        return -128;
+    }
+    let neg = code_bit(io, sign_node, u32::from(r < 0));
+    let eb = dcls - 1;
+    let mut dmag = 1u32 << eb;
+    let orig_m = mag & ((1u32 << eb) - 1);
+    for k in (0..eb).rev() {
+        let b = (orig_m >> k) & 1;
+        let idx = eb - 1 - k;
+        let db = if idx < 3 { code_bit(io, &mut mant_nodes[dcls][idx], b) } else { io.bit(b, 32768) };
+        dmag |= db << k;
+    }
+    if neg != 0 { -(dmag as i32) as i8 } else { dmag as i8 }
+}
+
+/// Rev 2 image coder: compact L2-resident magnitude-class/sign/mantissa trees (50 KB vs 2 MB) + smooth adaptive
+/// cross-channel weights (`w1`, `w20`, `w21`) + JPEG-LS bias cancellation + 3-pixel match model.
+fn image_v2<I: Io>(io: &mut I, st: usize, bpp: usize, mode: u8, buf: &mut [u8]) {
+    let wide = mode & 4 != 0;
+    let matching = mode & 2 != 0;
+    let cross = mode & 1 != 0 && bpp >= 3;
+    // 4 channels x 12 error levels x 8 gradient levels x 4 e0 levels = 1536 contexts x 8 nodes = 48 KB
+    let mut cls_t = vec![NEW; bpp * 12 * 8 * 4 * 8];
+    let mut sign_t = [NEW; 4 * 9];
+    let mut mant_t = [[[[NEW; 3]; 8]; 6]; 4];
+    let mut res = vec![0i8; buf.len()];
+    let mut table = if matching { vec![0u32; 1 << MATCH_BITS] } else { Vec::new() };
+    let mut hit = if matching { vec![NEW; 4 * 16 * 16] } else { Vec::new() };
+    let mut e0 = 0i32;
+    let mut e1 = 0i32;
+    let mut w1 = 224i32; // smooth 8-bit adaptive cross-channel weight for channel 1 (0..=256)
+    let mut w20 = 112i32; // smooth 8-bit adaptive cross-channel weights for channel 2 (0..=256)
+    let mut w21 = 112i32;
+    let mut mp = 0usize;
+    let mut ml = 0usize;
+    let span = MATCH_PIXELS * bpp;
+    let (mut x, mut c) = (usize::MAX, 0usize);
+    for i in 0..buf.len() {
+        x = x.wrapping_add(1);
+        c += 1;
+        if x == st {
+            x = 0;
+        }
+        if x == 0 || c == bpp {
+            c = 0;
+        }
+        if matching && c == 0 && x + bpp <= st {
+            if ml == 0 {
+                mp = 0;
+            }
+            if i >= 16 {
+                let k = match_key(buf, i, span);
+                let h = ((k.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k.1.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)) >> (64 - MATCH_BITS)) as usize;
+                let cand = table[h] as usize;
+                if mp == 0 && cand >= 16 && match_key(buf, cand, span) == k {
+                    mp = cand;
+                }
+                table[h] = i as u32;
+            }
+        }
+        let has_w = x >= bpp;
+        let has_n = i >= st;
+        let w = if has_w { buf[i - bpp] as i32 } else if has_n { buf[i - st] as i32 } else { 0 };
+        let n = if has_n { buf[i - st] as i32 } else { w };
+        let nw = if has_n && has_w { buf[i - st - bpp] as i32 } else { n };
+        let ne = if has_n && x + bpp < st { buf[i - st + bpp] as i32 } else { n };
+        let med = if nw >= w.max(n) {
+            w.min(n)
+        } else if nw <= w.min(n) {
+            w.max(n)
+        } else {
+            w + n - nw
+        };
+        let grad = (w - nw).unsigned_abs() + (n - nw).unsigned_abs() + (n - ne).unsigned_abs();
+        let qg = lg(grad).min(7);
+        let qe = if c == 0 { 0 } else { lg(e0.unsigned_abs()).min(3) };
+        let mut pred = med;
+        if cross && c > 0 && c < 3 {
+            let off = if c == 1 {
+                (w1 * e0 + 128) >> 8
+            } else if wide {
+                (w20 * e0 + w21 * e1 + 128) >> 8
+            } else {
+                (w1 * e0 + 128) >> 8
+            };
+            pred = (pred + off).clamp(0, 255);
+        }
+        let rw_s = if has_w { res[i - bpp] } else { 0 };
+        let rn_s = if has_n { res[i - st] } else { 0 };
+        let rne_s = if wide && has_n && x + bpp < st { res[i - st + bpp] } else { 0 };
+        let qx = lg(rw_s.unsigned_abs() as u32 + rn_s.unsigned_abs() as u32 + rne_s.unsigned_abs() as u32).min(11);
+        let mq = (qx >> 1).min(5);
+        let ctx = ((((c * 12 + qx) * 8 + qg) * 4 + qe) as usize) * 8;
+        let sw = if rw_s > 0 { 1 } else if rw_s < 0 { 2 } else { 0 };
+        let sn = if rn_s > 0 { 1 } else if rn_s < 0 { 2 } else { 0 };
+        let sctx = c * 9 + sw * 3 + sn;
+        let r_in = buf[i].wrapping_sub(pred as u8) as i8;
+        let rm = if mp != 0 { buf[mp + c].wrapping_sub(pred as u8) as i8 } else { 0 };
+        let r = if mp != 0 && rm == 0 {
+            let r = code_res_v2(io, &mut cls_t[ctx..ctx + 8], &mut sign_t[sctx], &mut mant_t[c][mq], r_in);
+            ml = if r == 0 { ml + 1 } else { 0 };
+            r
+        } else if mp != 0 {
+            let zm_mag = (rm as i32).unsigned_abs();
+            let hidx = ((c * 16 + ml.min(15)) * 4 + qx.min(3)) * 4 + lg(zm_mag).min(4) - 1;
+            let yes = code_bit(io, &mut hit[hidx], u32::from(r_in == rm));
+            if yes == 1 {
+                ml += 1;
+                rm
+            } else {
+                ml = 0;
+                code_res_v2(io, &mut cls_t[ctx..ctx + 8], &mut sign_t[sctx], &mut mant_t[c][mq], r_in)
+            }
+        } else {
+            code_res_v2(io, &mut cls_t[ctx..ctx + 8], &mut sign_t[sctx], &mut mant_t[c][mq], r_in)
+        };
+        let v = (pred as u8).wrapping_add(r as u8);
+        buf[i] = v;
+        res[i] = r;
+        let err = v as i32 - pred;
+        if c == 0 {
+            e0 = v as i32 - med;
+        } else if c == 1 {
+            e1 = v as i32 - med;
+            if cross && e0 != 0 && err != 0 {
+                w1 = (w1 + if (err > 0) == (e0 > 0) { 4 } else { -4 }).clamp(0, 256);
+            }
+        } else if c == 2 && cross && wide && err != 0 {
+            if e0 != 0 {
+                w20 = (w20 + if (err > 0) == (e0 > 0) { 4 } else { -4 }).clamp(0, 256);
+            }
+            if e1 != 0 {
+                w21 = (w21 + if (err > 0) == (e1 > 0) { 4 } else { -4 }).clamp(0, 256);
+            }
+        }
+        if mp != 0 && c + 1 == bpp {
+            mp = if ml > 0 { mp + bpp } else { 0 };
+        }
+    }
+}
+
 /// Contexts of an audio residual byte (zigzag, most significant first): channel x byte position x the channel's
 /// running magnitude (48 levels) x the bytes above (4 levels).
 fn audio<I: Io>(io: &mut I, ch: usize, bps: usize, buf: &mut [u8]) {
@@ -478,6 +650,14 @@ mod tests {
         img.truncate(img.len() - 17);
         let n = round((w as u32 * 3, 3), &img);
         assert!(n < img.len() * 3 / 5, "{n}"); // 3 bits of noise a byte
+        // verify legacy PIX_REV = 1 still decodes
+        let mut p1 = params_for(Some((w as u32 * 3, 3)), img.len()).unwrap();
+        p1[0] = 1;
+        let c1 = compress(&p1, &img).unwrap();
+        assert_eq!(decompress(&p1, &c1, img.len()).unwrap(), img);
+        // verify PIX_REV = 2 round-trips extreme residuals (-128..=127)
+        let ext: Vec<u8> = (0..1024usize).map(|i| ((i * 131) ^ (i >> 2)) as u8).collect();
+        round((32, 1), &ext);
         round((w as u32 * 4, 4), &img[..w * 4 * 50]);
         round((w as u32, 1), &img);
         // every image mode (archives made before mode bit 2 still decode): each round trips

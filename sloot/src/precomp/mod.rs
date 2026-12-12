@@ -40,6 +40,7 @@ pub mod redeflate;
 pub mod type1;
 pub mod wav;
 pub mod flac;
+pub mod zstd;
 
 pub use exe::{arm64_bl, x86_rel};
 use exe::{pe_code_ranges, swap_words};
@@ -458,6 +459,7 @@ fn rebuild_once(plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
         14 => crate::precomp::sqlite::rebuild(plain, &recon[1..]).ok_or(()),
         15 => crate::precomp::nls::rebuild(plain, &recon[1..]).ok_or(()),
         16 => crate::precomp::mp4::rebuild(plain, &recon[1..]).ok_or(()),
+        42 => crate::precomp::mp4::rebuild_v2(plain, &recon[1..]).ok_or(()),
         17 => crate::precomp::eol::rebuild(plain, &recon[1..]).ok_or(()),
         18 => crate::precomp::net::rebuild(plain, &recon[1..]).ok_or(()),
         19 => crate::precomp::wdict::rebuild(plain, &recon[1..]).ok_or(()),
@@ -470,6 +472,7 @@ fn rebuild_once(plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
         39 => crate::precomp::planes::rebuild(plain).ok_or(()),
         40 => crate::precomp::relzma::rebuild(plain, recon),
         41 => crate::precomp::csvcol::rebuild(plain, recon).ok_or(()),
+        43 => crate::precomp::zstd::rebuild(plain, recon),
         25 => crate::precomp::raster::aiff_rebuild(plain, recon).ok_or(()),
         26 => crate::precomp::gif::rebuild(plain, recon).ok_or(()),
         28 => crate::precomp::mcbits::rebuild(plain, recon).ok_or(()),
@@ -1069,6 +1072,18 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
                 out.push(Seg { pos: i, clen: used, plain, recon, hint: None });
                 i += used;
                 continue;
+            }
+        }
+        // Zstandard frame(s) (kind 43): bit-exact decode + columnar sequence recon
+        if w[0] == 0x28 && w[1] == 0xB5 && w[2] == 0x2F && w[3] == 0xFD {
+            if let Some((used, plain, recon)) = crate::precomp::zstd::analyse(w, i == 0) {
+                if used >= MIN_CLEN && worth_expanding(&data[i..i + used], &plain, &recon, None) {
+                    if rebuild(&plain, &recon).map(|b| b == data[i..i + used]).unwrap_or(false) {
+                        out.push(Seg { pos: i, clen: used, plain, recon, hint: None });
+                        i += used;
+                        continue;
+                    }
+                }
             }
         }
         // HDF5 (Substance Painter projects): chunked datasets gathered (kind 32)

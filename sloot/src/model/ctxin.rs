@@ -52,21 +52,29 @@ fn bh_input(i: usize, s: &Src, bsm: &mut Map) -> i32 {
     let code = |v: u32, ok: bool| -> usize {
         if !ok { 0 } else if ((v & 0xff) | 256) >> (8 - bp) != c0 { 1 } else { 2 + ((v >> (7 - bp)) & 1) as usize }
     };
-    let (r, hb) = (s.run[i], s.hb[i]);
-    let n = hb >> 16;
-    let idx = code(r, r != 0) | code(hb, r != 0 && n >= 1) << 2 | code(hb >> 8, r != 0 && n >= 2) << 4 | (bp as usize) << 6;
-    let a = i * bsm.stride + idx;
-    bsm.cx[i] = a as u32;
-    stretch((bsm.t[a] >> 20) as i32)
+    unsafe {
+        let (r, hb) = (*s.run.get_unchecked(i), *s.hb.get_unchecked(i));
+        let n = hb >> 16;
+        let idx = code(r, r != 0) | code(hb, r != 0 && n >= 1) << 2 | code(hb >> 8, r != 0 && n >= 2) << 4 | (bp as usize) << 6;
+        let a = i * bsm.stride + idx;
+        *bsm.cx.get_unchecked_mut(i) = a as u32;
+        stretch((*bsm.t.get_unchecked(a) >> 20) as i32)
+    }
 }
 
-/// Reference: the loop as it was in predict.rs. Returns the number of contexts with a nonzero state.
-pub(super) fn scalar(s: &Src, sm: &mut Map, rsm: &mut Map, bsm: &mut Map, xs: &mut [i32]) -> usize {
+/// Reference: the loop as it was in predict.rs. Returns (number of contexts with a nonzero state, 8-bit mask of nonzero
+/// states in the first 8 contexts).
+pub(super) fn scalar(s: &Src, sm: &mut Map, rsm: &mut Map, bsm: &mut Map, xs: &mut [i32]) -> (usize, u8) {
     let mut known = 0;
+    let mut nz8 = 0u8;
     let mut k = 0;
     for i in 0..s.n {
         let st8 = s.slots[s.slot[i] * 16 + s.nib];
-        known += (st8 != 0) as usize;
+        let nz = st8 != 0;
+        known += nz as usize;
+        if i < 8 && nz {
+            nz8 |= 1 << i;
+        }
         let a = i * sm.stride + st8 as usize;
         sm.cx[i] = a as u32;
         let p = (sm.t[a] >> 20) as i32;
@@ -75,33 +83,38 @@ pub(super) fn scalar(s: &Src, sm: &mut Map, rsm: &mut Map, bsm: &mut Map, xs: &m
         xs[k] = if fl & 1 != 0 { st >> 1 } else { st };
         xs[k + 1] = ((if fl & 4 != 0 { p } else { 0 }) - (if fl & 2 != 0 { 4095 - p } else { 0 })) >> 2;
         let (idx, unc) = run_idx(s.run[i], s.hb[i], s.bp, s.c0);
-        let a = i * rsm.stride + idx;
-        rsm.cx[i] = a as u32;
-        let p = (rsm.t[a] >> 20) as i32;
-        xs[k + 2] = if idx == 0 { 0 } else { stretch(p) >> unc };
+        if idx == 0 {
+            rsm.cx[i] = u32::MAX;
+            xs[k + 2] = 0;
+        } else {
+            let a = i * rsm.stride + idx;
+            rsm.cx[i] = a as u32;
+            let p = (rsm.t[a] >> 20) as i32;
+            xs[k + 2] = stretch(p) >> unc;
+        }
         k += 3;
         if i < s.nb {
             xs[k] = bh_input(i, s, bsm);
             k += 1;
         }
     }
-    known
+    (known, nz8)
 }
 
 const MAXN: usize = super::NCMAX + 8;
 
 /// 8 contexts per step. Same results as `scalar`. Only when `isa::v3()`.
+/// Caller must ensure `s.run`, `s.hb`, `sm.cx`, and `rsm.cx` have length >= `s.n.div_ceil(8) * 8`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,bmi1,bmi2,lzcnt,popcnt")]
-pub(super) unsafe fn avx2(s: &Src, sm: &mut Map, rsm: &mut Map, bsm: &mut Map, xs: &mut [i32]) -> usize {
+pub(super) unsafe fn avx2(s: &Src, sm: &mut Map, rsm: &mut Map, bsm: &mut Map, xs: &mut [i32]) -> (usize, u8) {
     use std::arch::x86_64::*;
     let n = s.n;
     let mut x0 = [0i32; MAXN];
     let mut x1 = [0i32; MAXN];
     let mut x2 = [0i32; MAXN];
-    let mut sa = [0i32; MAXN];
-    let mut ra = [0i32; MAXN];
     let mut known = 0usize;
+    let mut nz8 = 0u8;
     let (bp, c0) = (s.bp as i32, s.c0 as i32);
     let nib4 = (s.nib & !3) as i32;
     unsafe {
@@ -114,18 +127,16 @@ pub(super) unsafe fn avx2(s: &Src, sm: &mut Map, rsm: &mut Map, bsm: &mut Map, x
         let lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
         let (pslots, psm, prs) = (s.slots.as_ptr() as *const i32, sm.t.as_ptr() as *const i32, rsm.t.as_ptr() as *const i32);
         let (pst, pfl) = (STRETCH32.as_ptr(), FLAGS32.as_ptr());
+        let (prun, phb) = (s.run.as_ptr(), s.hb.as_ptr());
+        let (psmcx, prsmcx) = (sm.cx.as_mut_ptr(), rsm.cx.as_mut_ptr());
         let mut j = 0;
         while j < n {
             let m = (n - j).min(8);
             // lanes past n read context 0's entries (in range) and are dropped
             let mut wv = [0i32; 8];
-            let mut rr = [0i32; 8];
-            let mut hh = [0i32; 8];
             for l in 0..m {
                 // usize offset: slot tables can exceed 2 GB (i32 gather wrapped, exp 136)
-                wv[l] = (pslots as *const u8).add(s.slot[j + l] as usize * 16 + nib4 as usize).cast::<i32>().read_unaligned();
-                rr[l] = s.run[j + l] as i32;
-                hh[l] = s.hb[j + l] as i32;
+                wv[l] = (pslots as *const u8).add(s.slot[j + l] * 16 + nib4 as usize).cast::<i32>().read_unaligned();
             }
             let valid = _mm256_cmpgt_epi32(_mm256_set1_epi32(m as i32), lane);
             let iv = _mm256_and_si256(_mm256_add_epi32(_mm256_set1_epi32(j as i32), lane), valid);
@@ -133,9 +144,13 @@ pub(super) unsafe fn avx2(s: &Src, sm: &mut Map, rsm: &mut Map, bsm: &mut Map, x
             let w = _mm256_loadu_si256(wv.as_ptr() as *const __m256i);
             let st8 = _mm256_and_si256(_mm256_srl_epi32(w, shb), ff);
             let nz = _mm256_andnot_si256(_mm256_cmpeq_epi32(st8, zero), valid);
-            known += (_mm256_movemask_ps(_mm256_castsi256_ps(nz)) as u32).count_ones() as usize;
+            let nzmask = _mm256_movemask_ps(_mm256_castsi256_ps(nz)) as u32;
+            if j == 0 {
+                nz8 = nzmask as u8;
+            }
+            known += nzmask.count_ones() as usize;
             let a = _mm256_add_epi32(_mm256_mullo_epi32(iv, sms), st8);
-            _mm256_storeu_si256(sa.as_mut_ptr().add(j) as *mut __m256i, a);
+            _mm256_storeu_si256(psmcx.add(j) as *mut __m256i, a);
             let p = _mm256_srli_epi32::<20>(_mm256_i32gather_epi32::<4>(psm, a));
             let st = _mm256_i32gather_epi32::<4>(pst, p);
             let fl = _mm256_i32gather_epi32::<4>(pfl, st8);
@@ -149,8 +164,8 @@ pub(super) unsafe fn avx2(s: &Src, sm: &mut Map, rsm: &mut Map, bsm: &mut Map, x
             _mm256_storeu_si256(x0.as_mut_ptr().add(j) as *mut __m256i, v0);
             _mm256_storeu_si256(x1.as_mut_ptr().add(j) as *mut __m256i, v1);
             // run input
-            let r = _mm256_loadu_si256(rr.as_ptr() as *const __m256i);
-            let hb = _mm256_loadu_si256(hh.as_ptr() as *const __m256i);
+            let r = _mm256_and_si256(_mm256_loadu_si256(prun.add(j) as *const __m256i), valid);
+            let hb = _mm256_and_si256(_mm256_loadu_si256(phb.add(j) as *const __m256i), valid);
             let rnz = _mm256_xor_si256(_mm256_cmpeq_epi32(r, zero), _mm256_set1_epi32(-1));
             let hn = _mm256_srli_epi32::<16>(hb);
             let b2ok = _mm256_andnot_si256(_mm256_cmpeq_epi32(hn, zero), rnz);
@@ -171,29 +186,43 @@ pub(super) unsafe fn avx2(s: &Src, sm: &mut Map, rsm: &mut Map, bsm: &mut Map, x
             let i1 = _mm256_add_epi32(_mm256_add_epi32(one, _mm256_slli_epi32::<1>(_mm256_add_epi32(_mm256_slli_epi32::<1>(_mm256_add_epi32(_mm256_slli_epi32::<3>(q), bpv)), unc))), rbit);
             let i2 = _mm256_add_epi32(_mm256_set1_epi32(1025 + bp * 2), hbit);
             let idx = _mm256_blendv_epi8(_mm256_and_si256(i2, cond2), i1, cond1);
+            let idx0 = _mm256_cmpeq_epi32(idx, zero);
             let ri = _mm256_add_epi32(_mm256_mullo_epi32(iv, rss), idx);
-            _mm256_storeu_si256(ra.as_mut_ptr().add(j) as *mut __m256i, ri);
-            let rp = _mm256_srli_epi32::<20>(_mm256_i32gather_epi32::<4>(prs, ri));
-            let rst = _mm256_srav_epi32(_mm256_i32gather_epi32::<4>(pst, rp), unc);
-            let v2 = _mm256_andnot_si256(_mm256_cmpeq_epi32(idx, zero), rst);
+            // idx == 0 is unused (output is 0), so store u32::MAX to skip its update
+            _mm256_storeu_si256(prsmcx.add(j) as *mut __m256i, _mm256_or_si256(ri, idx0));
+            let v2 = if _mm256_movemask_ps(_mm256_castsi256_ps(idx0)) == 0xff {
+                zero
+            } else {
+                let rp = _mm256_srli_epi32::<20>(_mm256_i32gather_epi32::<4>(prs, ri));
+                let rst = _mm256_srav_epi32(_mm256_i32gather_epi32::<4>(pst, rp), unc);
+                _mm256_andnot_si256(idx0, rst)
+            };
             _mm256_storeu_si256(x2.as_mut_ptr().add(j) as *mut __m256i, v2);
             j += 8;
         }
     }
+    let nb = s.nb.min(n);
+    debug_assert!(xs.len() >= 3 * n + nb);
+    let xp = xs.as_mut_ptr();
     let mut k = 0;
-    for i in 0..n {
-        sm.cx[i] = sa[i] as u32;
-        rsm.cx[i] = ra[i] as u32;
-        xs[k] = x0[i];
-        xs[k + 1] = x1[i];
-        xs[k + 2] = x2[i];
-        k += 3;
-        if i < s.nb {
-            xs[k] = bh_input(i, s, bsm);
-            k += 1;
+    for i in 0..nb {
+        unsafe {
+            *xp.add(k) = *x0.get_unchecked(i);
+            *xp.add(k + 1) = *x1.get_unchecked(i);
+            *xp.add(k + 2) = *x2.get_unchecked(i);
+            *xp.add(k + 3) = bh_input(i, s, bsm);
         }
+        k += 4;
     }
-    known
+    for i in nb..n {
+        unsafe {
+            *xp.add(k) = *x0.get_unchecked(i);
+            *xp.add(k + 1) = *x1.get_unchecked(i);
+            *xp.add(k + 2) = *x2.get_unchecked(i);
+        }
+        k += 3;
+    }
+    (known, nz8)
 }
 
 #[cfg(test)]
@@ -227,22 +256,27 @@ mod tests {
                 let b = if r % 2 == 0 { ((cb << (8 - bp)) | (v & ((1 << (8 - bp)) - 1))) & 0xff } else { v & 0xff };
                 b
             };
-            let run: Vec<u32> = (0..n)
+            let mut run: Vec<u32> = (0..n)
                 .map(|_| {
                     let z = rnd();
                     if z % 5 == 0 { 0 } else { (z >> 8 >> (rnd() % 24)) << 8 | mk(rnd(), c0 & ((1 << bp) - 1), rnd()) }
                 })
                 .collect();
-            let hb: Vec<u32> = (0..n).map(|_| (rnd() % 3) << 16 | mk(rnd(), c0 & ((1 << bp) - 1), rnd()) << 8 | mk(rnd(), c0 & ((1 << bp) - 1), rnd())).collect();
+            run.resize(n + 8, 0);
+            let mut hb: Vec<u32> = (0..n).map(|_| (rnd() % 3) << 16 | mk(rnd(), c0 & ((1 << bp) - 1), rnd()) << 8 | mk(rnd(), c0 & ((1 << bp) - 1), rnd())).collect();
+            hb.resize(n + 8, 0);
             let src = Src { slots: &slots, slot: &slot, nib, run: &run, hb: &hb, n, nb, bp, c0 };
             let (sst, rst, bst) = (256, 1041, 512);
             let smt: Vec<u32> = (0..n * sst).map(|_| rnd()).collect();
             let rsmt: Vec<u32> = (0..n * rst).map(|_| rnd()).collect();
             let bsmt: Vec<u32> = (0..n * bst).map(|_| rnd()).collect();
-            let run_one = |f: fn(&Src, &mut Map, &mut Map, &mut Map, &mut [i32]) -> usize| {
-                let (mut c1, mut c2, mut c3) = (vec![0u32; n], vec![0u32; n], vec![0u32; n]);
+            let run_one = |f: fn(&Src, &mut Map, &mut Map, &mut Map, &mut [i32]) -> (usize, u8)| {
+                let (mut c1, mut c2, mut c3) = (vec![0u32; n + 8], vec![0u32; n + 8], vec![0u32; n + 8]);
                 let mut xs = vec![0i32; count(n, nb)];
                 let k = f(&src, &mut Map { t: &smt, stride: sst, cx: &mut c1 }, &mut Map { t: &rsmt, stride: rst, cx: &mut c2 }, &mut Map { t: &bsmt, stride: bst, cx: &mut c3 }, &mut xs);
+                c1.truncate(n);
+                c2.truncate(n);
+                c3.truncate(n);
                 (k, xs, c1, c2, c3)
             };
             assert_eq!(run_one(scalar), run_one(|a, b, c, d, e| unsafe { avx2(a, b, c, d, e) }), "trial {trial} n {n} bp {bp}");

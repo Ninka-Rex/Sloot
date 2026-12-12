@@ -1435,7 +1435,7 @@ fn list(inp: &Path, f: &Flags) -> Result<(), String> {
             }
             by.sort_by(|a, b| b.1.cmp(&a.1));
             // (the method names are text from the archive too)
-            let m = printable(&coders(by.iter().map(|&(blk, _)| ix.blocks[blk as usize].method.as_str())), &[]).into_owned();
+            let m = printable(&coders(by.iter().map(|&(blk, _)| crate::container::current_name(&ix.blocks[blk as usize].method)).collect::<Vec<_>>().iter().map(String::as_str)), &[]).into_owned();
             let m = match &e.link {
                 Some(l) if l.kind == super::fsx::JUNCTION => "junction".to_string(),
                 Some(l) if l.kind == super::fsx::HARD => "hard link".to_string(),

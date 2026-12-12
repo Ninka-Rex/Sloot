@@ -50,7 +50,7 @@ pub fn analyse(w: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
                 break;
             }
             _ => {
-                if plain.len() > MAX_PLAIN || !super::deflate::within_ratio(plain.len(), d.total_in() as usize) || (d.total_in() == i0 && plain.len() == o0 && plain.capacity() > plain.len()) {
+                if plain.len() > MAX_PLAIN || !super::deflate::within_ratio_so_far(plain.len(), d.total_in() as usize) || (d.total_in() == i0 && plain.len() == o0 && plain.capacity() > plain.len()) {
                     return None; // too large, or truncated
                 }
             }

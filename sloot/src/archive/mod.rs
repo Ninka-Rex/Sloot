@@ -81,7 +81,7 @@ mod unwrap;
 pub(crate) mod unreadable;
 mod read;
 use pool::*;
-pub(crate) use pool::{batch_share, block_mem, block_mem_for, set_batch_share, light_jobs, lease, light_budget, mem_budget, mem_cap, mem_cap_for, mem_half, pool_used, member_mem, gang_members, par_map, par_map_mem, set_lease, with_extra, with_model_mem, BASE_MEM};
+pub(crate) use pool::{as_held_part, hold_for, batch_share, block_mem, block_mem_for, set_batch_share, light_jobs, lease, light_budget, mem_budget, mem_cap, mem_cap_for, mem_half, pool_used, member_mem, gang_members, par_map, par_map_mem, set_lease, with_extra, with_model_mem, BASE_MEM};
 use unwrap::*;
 use read::*;
 pub(crate) use read::record_check;
@@ -1229,6 +1229,8 @@ pub fn prepare(list: &[Item], prior: Option<&Prior>, opt: &Options) -> Result<Pr
     // --- files computed from another file of the set: no data at all
     let cross = cross_derive(&entries, &data, &twin);
     dup += (0..data.len()).filter(|&i| cross[i].is_some()).map(|i| data[i].len() as u64).sum::<u64>();
+    // (whole files left out, in the files' bytes; the chunk duplicates below are counted in unwrapped bytes)
+    let dup_files = dup;
 
     // --- unwrap: every file becomes units
     let to_scan: u64 = data.iter().enumerate().filter(|(i, _)| twin[*i].is_none() && cross[*i].is_none()).map(|(_, d)| d.len() as u64).sum();
@@ -1358,7 +1360,8 @@ pub fn prepare(list: &[Item], prior: Option<&Prior>, opt: &Options) -> Result<Pr
     }
     let g = gear();
     // two passes over the units (cut points, then chunk hashes)
-    crate::progress::phase_total(2 * units.iter().map(|u| u.data.len() as u64).sum::<u64>(), false);
+    let unit_bytes: u64 = units.iter().map(|u| u.data.len() as u64).sum();
+    crate::progress::phase_total(2 * unit_bytes, false);
     let all_cuts: Vec<Vec<usize>> = par_map(units.len(), wide, |u| {
         let d = &units[u].data;
         crate::progress::phase_add(d.len() as u64);
@@ -1542,7 +1545,12 @@ pub fn prepare(list: &[Item], prior: Option<&Prior>, opt: &Options) -> Result<Pr
         let k = raw as f64 / counted;
         buser.iter_mut().for_each(|b| *b *= k);
     }
-    crate::progress::prepared(raw, dup);
+    // the share left to code, in the files' bytes: whole duplicate files in those bytes, repeated chunks as their
+    // share of the unwrapped bytes (adding the two scales made a folder of PSDs and Substance files, 0.9 GB that
+    // unwrap to 6.5 GB, read as all duplicates: a coding time of 0 put the bar at 100 % before coding began)
+    let chunk_share = if unit_bytes > 0 { (dup - dup_files).min(unit_bytes) as f64 / unit_bytes as f64 } else { 0.0 };
+    let unique = (raw.saturating_sub(dup_files) as f64 * (1.0 - chunk_share)) as u64;
+    crate::progress::prepared(raw, raw - unique.min(raw));
     Ok(Prep { entries, raws, buser, chunks, sds, raw, dup, next_rest: None })
 }
 

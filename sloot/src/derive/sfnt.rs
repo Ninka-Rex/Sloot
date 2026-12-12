@@ -107,7 +107,7 @@ pub fn run_ttc(f: &mut Fields) -> Option<()> {
     let mut found = false;
     let mut p = 0usize;
     while p + 16 <= n {
-        let cand = memchr::memmem::find(&f.data()[p..], b"ttcf").map(|k| p + k)?;
+        let Some(cand) = memchr::memmem::find(&f.data()[p..], b"ttcf").map(|k| p + k) else { break };
         p = cand + 4;
         let ok = {
             let d = f.data();
@@ -139,4 +139,48 @@ pub fn run_ttc(f: &mut Fields) -> Option<()> {
         }
     }
     found.then_some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::derive::{analyse, rebuild};
+
+    #[test]
+    fn ttc_with_trailing_bytes_still_derives() {
+        // Minimal 1-font TrueType Collection (`ttcf`) with 4 valid tables, followed by 32 trailing bytes.
+        let mut d = Vec::new();
+        d.extend_from_slice(b"ttcf");
+        d.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // ver
+        d.extend_from_slice(&1u32.to_be_bytes()); // numFonts = 1
+        d.extend_from_slice(&16u32.to_be_bytes()); // offset to font 0 directory
+        // Font directory at offset 16: 4 tables, searchRange = 64
+        d.extend_from_slice(&[0, 1, 0, 0]);
+        d.extend_from_slice(&4u16.to_be_bytes());
+        d.extend_from_slice(&64u16.to_be_bytes());
+        d.extend_from_slice(&2u16.to_be_bytes());
+        d.extend_from_slice(&0u16.to_be_bytes());
+        let data_off = 16 + 12 + 4 * 16;
+        let payloads: [(&[u8; 4], [u8; 12]); 4] = [
+            (b"head", [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            (b"hhea", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+            (b"maxp", [0x11; 12]),
+            (b"name", [0x22; 12]),
+        ];
+        for (i, (tag, body)) in payloads.iter().enumerate() {
+            let off = data_off + i * 12;
+            let chk = super::sum(body, 0, 12, usize::MAX);
+            d.extend_from_slice(*tag);
+            d.extend_from_slice(&chk.to_be_bytes());
+            d.extend_from_slice(&(off as u32).to_be_bytes());
+            d.extend_from_slice(&12u32.to_be_bytes());
+        }
+        for (_, body) in &payloads {
+            d.extend_from_slice(body);
+        }
+        // 32 trailing bytes (triggers a second loop iteration in run_ttc)
+        d.extend_from_slice(&[0x55; 32]);
+        let (plain, recon) = analyse(&d).expect("ttc deriver applied");
+        assert_eq!(rebuild(&plain, &recon).unwrap(), d);
+        assert!(plain != d);
+    }
 }

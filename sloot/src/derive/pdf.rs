@@ -15,16 +15,7 @@ fn find(d: &[u8], from: usize, pat: &[u8]) -> Option<usize> {
     if from >= d.len() {
         return None;
     }
-    let first = pat[0];
-    let mut i = from;
-    while let Some(k) = d[i..].iter().position(|&b| b == first) {
-        let p = i + k;
-        if d[p..].starts_with(pat) {
-            return Some(p);
-        }
-        i = p + 1;
-    }
-    None
+    memchr::memmem::find(&d[from..], pat).map(|k| from + k)
 }
 
 fn ws(b: u8) -> bool {
@@ -169,10 +160,7 @@ pub fn run(f: &mut Fields) -> Option<()> {
         // the section it points to: the last table before it, or the last object (a cross-reference stream)
         let t = tables.iter().rev().find(|&&t| t < pos).copied();
         let o = objs.iter().rev().find(|o| o.2 < pos).map(|o| o.2);
-        let prev_start = {
-            let d = f.data();
-            d[..pos].windows(9).rposition(|w| w == b"startxref")
-        };
+        let prev_start = memchr::memmem::rfind(&f.data()[..pos], b"startxref");
         let target = match (t, o) {
             (Some(t), _) if prev_start.is_none_or(|s| t > s) => Some(t),
             (_, Some(o)) => Some(o),

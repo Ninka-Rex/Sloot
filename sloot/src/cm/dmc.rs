@@ -73,6 +73,9 @@ impl Dmc {
         if self.nx.len() >= self.limit && self.cur < 256 && self.cur == 1 {
             self.reset();
         }
+        // Prefetch next bit's state counts and transitions so L3/DRAM latency overlaps with mixer updates
+        super::prefetch(self.n.as_ptr().wrapping_add(self.cur) as *const u8);
+        super::prefetch(self.nx.as_ptr().wrapping_add(self.cur) as *const u8);
     }
 }
 

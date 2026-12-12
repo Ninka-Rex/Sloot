@@ -252,7 +252,7 @@ thread_local! {
 
 impl Drop for Model {
     fn drop(&mut self) {
-        if self.o2.capacity() <= 512 && self.o1.capacity() <= 131_072 {
+        if self.o2.capacity() <= (256 << 16) && self.o1.capacity() <= 131_072 {
             let mut o1 = std::mem::take(&mut self.o1);
             let mut o2 = std::mem::take(&mut self.o2);
             o1.fill(HALF);
@@ -271,12 +271,12 @@ impl Model {
     fn new(o2b: u8) -> Model {
         let o2b = if o2b == 0 { 0 } else { (o2b as u32).clamp(8, 20) };
         let o2len = if o2b == 0 { 256 } else { 256 << o2b };
-        let (o1, o2) = if o2b == 0 {
+        let (o1, o2) = if o2len <= (256 << 16) {
             LZ_MODEL_POOL
                 .with(|p| p.borrow_mut().pop())
                 .map(|(mut a, mut b)| {
                     a.resize(256 * 256, HALF);
-                    b.resize(256, HALF);
+                    b.resize(o2len, HALF);
                     (a, b)
                 })
                 .unwrap_or_else(|| (vec![HALF; 256 * 256], vec![HALF; o2len]))
@@ -303,37 +303,68 @@ impl Model {
         }
     }
 
+    #[inline(always)]
+    fn prefetch_o2(&self, c1: usize, c2: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if self.o2b > 0 {
+            let b2 = (((c1 | c2 << 8) as u32).wrapping_mul(0x9E37_79B1) >> (32 - self.o2b)) as usize * 256;
+            unsafe {
+                std::arch::x86_64::_mm_prefetch(self.o2.as_ptr().add(b2 + 1) as *const i8, std::arch::x86_64::_MM_HINT_T0);
+            }
+        }
+    }
+
     /// One literal after the bytes `c1` (last) and `c2`; `exp` = the byte the last distance points at, if any.
     #[inline(always)]
     fn lit<R: Rc>(&mut self, rc: &mut R, c1: usize, c2: usize, exp: Option<u8>, sym: u32) -> u32 {
+        if self.o2b > 0 {
+            self.lit_k::<R, true>(rc, c1, c2, exp, sym)
+        } else {
+            self.lit_k::<R, false>(rc, c1, c2, exp, sym)
+        }
+    }
+
+    #[inline(always)]
+    fn lit_k<R: Rc, const TWO: bool>(&mut self, rc: &mut R, c1: usize, c2: usize, exp: Option<u8>, sym: u32) -> u32 {
         let mut live = exp.is_some();
         let exp = exp.unwrap_or(0) as u32;
-        let two = self.o2b > 0;
-        let b2 = if two { (((c1 | c2 << 8) as u32).wrapping_mul(0x9E37_79B1) >> (32 - self.o2b)) as usize * 256 } else { 0 };
-        // the three rows this literal walks (256 entries each; every index below is row + m with m < 256)
-        let o1 = &mut self.o1[c1 << 8..(c1 << 8) + 256];
-        let o2 = &mut self.o2[b2..b2 + 256];
-        let mb = &mut self.mb[(self.state & 1) * 768..(self.state & 1) * 768 + 768];
+        let b2 = if TWO { (((c1 | c2 << 8) as u32).wrapping_mul(0x9E37_79B1) >> (32 - self.o2b)) as usize * 256 } else { 0 };
+        let o1_base = c1 << 8;
+        let mb_base = (self.state & 1) * 768;
         let mut m = 1usize;
         for i in (0..8).rev() {
             let es = if live { 1 + ((exp >> i) & 1) as usize } else { 0 };
-            let ic = es * 256 + m;
-            let ws = &mut self.w[(es * 8 + i) * 3..(es * 8 + i) * 3 + 3];
-            let (sa, sc) = (stretch((o1[m] >> 4) as i32), stretch((mb[ic] >> 4) as i32));
-            let sb = if two { stretch((o2[m] >> 4) as i32) } else { 0 };
-            let p = squash((ws[0] * sa + ws[1] * sb + ws[2] * sc) >> 16).clamp(1, 4095);
-            let b = rc.bitp(p as u32, (sym >> i) & 1);
-            let err = ((b as i32) << 12) - p;
-            ws[0] = (ws[0] + ((sa * err) >> 10)).clamp(-300_000, 300_000);
-            ws[2] = (ws[2] + ((sc * err) >> 10)).clamp(-300_000, 300_000);
-            adapt(&mut o1[m], b, LRATE);
-            adapt(&mut mb[ic], b, LRATE);
-            if two {
-                ws[1] = (ws[1] + ((sb * err) >> 10)).clamp(-300_000, 300_000);
-                adapt(&mut o2[m], b, LRATE);
+            let ic = mb_base + es * 256 + m;
+            let wi = (es * 8 + i) * 3;
+            unsafe {
+                let p_o1 = self.o1.get_unchecked_mut(o1_base + m);
+                let p_mb = self.mb.get_unchecked_mut(ic);
+                let sa = stretch((*p_o1 >> 4) as i32);
+                let sc = stretch((*p_mb >> 4) as i32);
+                let w0 = *self.w.get_unchecked(wi);
+                let w2 = *self.w.get_unchecked(wi + 2);
+                let (sb, sum) = if TWO {
+                    let sb = stretch((*self.o2.get_unchecked(b2 + m) >> 4) as i32);
+                    let w1 = *self.w.get_unchecked(wi + 1);
+                    (sb, w0 * sa + w1 * sb + w2 * sc)
+                } else {
+                    (0, w0 * sa + w2 * sc)
+                };
+                let p = squash(sum >> 16).clamp(1, 4095);
+                let b = rc.bitp(p as u32, (sym >> i) & 1);
+                let err = ((b as i32) << 12) - p;
+                *self.w.get_unchecked_mut(wi) = (w0 + ((sa * err) >> 10)).clamp(-300_000, 300_000);
+                *self.w.get_unchecked_mut(wi + 2) = (w2 + ((sc * err) >> 10)).clamp(-300_000, 300_000);
+                adapt(p_o1, b, LRATE);
+                adapt(p_mb, b, LRATE);
+                if TWO {
+                    let w1 = *self.w.get_unchecked(wi + 1);
+                    *self.w.get_unchecked_mut(wi + 1) = (w1 + ((sb * err) >> 10)).clamp(-300_000, 300_000);
+                    adapt(self.o2.get_unchecked_mut(b2 + m), b, LRATE);
+                }
+                m = m << 1 | b as usize;
+                live &= b == (exp >> i) & 1;
             }
-            m = m << 1 | b as usize;
-            live &= b == (exp >> i) & 1;
         }
         self.state = (self.state << 1) & 3;
         m as u32 & 255
@@ -404,7 +435,7 @@ fn cfg(lvl: u8) -> Cfg {
         // this shape, level 1 before rev 59
         0 => Cfg { hbits: 18, depth: 4, lazy: false, nice: 32, o2b: 0 },
         1 => Cfg { hbits: 18, depth: 4, lazy: true, nice: 32, o2b: 0 },
-        2 => Cfg { hbits: 20, depth: 16, lazy: true, nice: 64, o2b: 14 },
+        2 => Cfg { hbits: 20, depth: 32, lazy: true, nice: 64, o2b: 16 },
         _ => Cfg { hbits: 20, depth: 64, lazy: true, nice: 128, o2b: 16 },
     }
 }
@@ -481,11 +512,26 @@ impl Far {
     }
 }
 
+#[inline(always)]
+fn match_gain(m: Found) -> i32 {
+    if m.len < MIN_LEN {
+        return 0;
+    }
+    if m.rep < 3 {
+        // rep0 costs ~3 bits, rep1/rep2 ~5 bits
+        (m.len as i32) * 8 - if m.rep == 0 { 3 } else { 5 }
+    } else {
+        let db = (32 - m.dist.saturating_sub(1).leading_zeros()) as i32;
+        (m.len as i32) * 8 - db - 6
+    }
+}
+
 struct Finder<'a> {
     d: &'a [u8],
     base: usize, // first position of the piece: the chain covers base..
     far: Option<&'a Far>,
     head: Vec<u32>,
+    head3: Vec<u32>, // 3-byte hash table (64K entries, lvl >= 2 only) for close 3-byte matches
     chain: Vec<u32>,
     c: Cfg,
     next: usize, // first position not yet in the table
@@ -519,9 +565,14 @@ impl Drop for Finder<'_> {
 }
 
 impl<'a> Finder<'a> {
-    fn new(d: &'a [u8], base: usize, end: usize, c: Cfg, far: Option<&'a Far>) -> Finder<'a> {
+    fn new(d: &'a [u8], base: usize, end: usize, mut c: Cfg, far: Option<&'a Far>) -> Finder<'a> {
+        let slen = end - base;
+        if c.hbits > 12 {
+            let need = (slen.max(1024).next_power_of_two().trailing_zeros() + 1).clamp(12, c.hbits);
+            c.hbits = need;
+        }
         let hlen = 1 << c.hbits;
-        let clen = if c.depth > 1 { end - base } else { 0 };
+        let clen = if c.depth > 1 { slen } else { 0 };
         let (head, chain) = if hlen <= (1 << 18) && clen <= (1 << 20) {
             LZ_FINDER_POOL
                 .with(|pool| pool.borrow_mut().pop())
@@ -537,14 +588,24 @@ impl<'a> Finder<'a> {
         } else {
             (vec![0; hlen], vec![0; clen])
         };
-        Finder { d, base, far, head, chain, c, next: base, miss: 0, lim: end }
+        let head3 = if c.depth >= 16 { vec![0; 1 << 16] } else { Vec::new() };
+        Finder { d, base, far, head, head3, chain, c, next: base, miss: 0, lim: end }
     }
     #[inline(always)]
     fn hash(&self, p: usize) -> usize {
         (u32::from_le_bytes(self.d[p..p + 4].try_into().unwrap()).wrapping_mul(0x9E37_79B1) >> (32 - self.c.hbits)) as usize
     }
     #[inline(always)]
+    fn hash3(&self, p: usize) -> usize {
+        let v = (self.d[p] as u32) | ((self.d[p + 1] as u32) << 8) | ((self.d[p + 2] as u32) << 16);
+        (v.wrapping_mul(0x9E37_79B1) >> 16) as usize
+    }
+    #[inline(always)]
     fn insert(&mut self, p: usize) -> u32 {
+        if !self.head3.is_empty() {
+            let h3 = self.hash3(p);
+            self.head3[h3] = p as u32 + 1;
+        }
         let h = self.hash(p);
         let old = self.head[h];
         self.head[h] = p as u32 + 1;
@@ -593,6 +654,24 @@ impl<'a> Finder<'a> {
         if p + 4 > n {
             return if r.len >= MIN_LEN && (r.len >= 3 || r.rep == 0) { r } else { Found::default() };
         }
+        // Check close 3-byte match before inserting `p` into head3
+        let mut m = Found::default();
+        let mut m_gain = 0i32;
+        if !self.head3.is_empty() && max >= 3 && self.next == p {
+            let c3 = self.head3[self.hash3(p)];
+            if c3 != 0 {
+                let c = c3 as usize - 1;
+                let dist = (p - c) as u32;
+                if dist < 4096 && d[c] == d[p] && d[c + 1] == d[p + 1] && d[c + 2] == d[p + 2] {
+                    let cand_m = Found { len: 3, dist, rep: 3 };
+                    let g = match_gain(cand_m);
+                    if g > 0 {
+                        m = cand_m;
+                        m_gain = g;
+                    }
+                }
+            }
+        }
         let mut cand = if self.next == p {
             self.next = p + 1;
             self.insert(p)
@@ -603,26 +682,36 @@ impl<'a> Finder<'a> {
         if r.len >= self.c.nice {
             return r;
         }
-        let mut m = Found::default();
         let mut best = 3usize;
         let mut depth = (self.c.depth >> (self.miss >> 5).min(8)).max(1);
-        while cand != 0 && depth > 0 {
-            let c = cand as usize - 1;
-            if best < max && d[c + best] == d[p + best] {
-                let l = match_len(d, p, c, max);
-                if l > best {
-                    best = l;
-                    m = Found { len: l, dist: (p - c) as u32, rep: 3 };
-                    if l >= self.c.nice || l == max {
-                        break;
+        if best < max {
+            let p4 = u32::from_ne_bytes(d[p..p + 4].try_into().unwrap());
+            let mut p_best = unsafe { *d.get_unchecked(p + best) };
+            let dp = d.as_ptr();
+            while cand != 0 && depth > 0 {
+                let c = cand as usize - 1;
+                if unsafe { *dp.add(c + best) == p_best && (dp.add(c) as *const u32).read_unaligned() == p4 } {
+                    let l = match_len(d, p, c, max);
+                    if l > best {
+                        let cm = Found { len: l, dist: (p - c) as u32, rep: 3 };
+                        let g = match_gain(cm);
+                        if g > m_gain {
+                            m = cm;
+                            m_gain = g;
+                        }
+                        best = l;
+                        if l >= self.c.nice || l == max {
+                            break;
+                        }
+                        p_best = unsafe { *dp.add(p + best) };
                     }
                 }
+                if self.c.depth <= 1 {
+                    break;
+                }
+                cand = unsafe { *self.chain.get_unchecked(c - self.base) };
+                depth -= 1;
             }
-            if self.c.depth <= 1 {
-                break;
-            }
-            cand = self.chain[c - self.base];
-            depth -= 1;
         }
         // the long-range index: a repeat of something anywhere earlier in the buffer
         if let Some(far) = self.far {
@@ -633,20 +722,22 @@ impl<'a> Finder<'a> {
                 let c = far.get(d, p);
                 if c < p && d[c] == d[p] && (m.len == 0 || p - c != m.dist as usize) {
                     let l = match_len(d, p, c, max.min(self.reach(p, c)));
-                    if l >= FAR_MIN && l > m.len + 3 {
-                        m = Found { len: l, dist: (p - c) as u32, rep: 3 };
+                    if l >= FAR_MIN {
+                        let cm = Found { len: l, dist: (p - c) as u32, rep: 3 };
+                        let g = match_gain(cm);
+                        if g > m_gain {
+                            m = cm;
+                            m_gain = g;
+                        }
                     }
                 }
             }
         }
-        // a short match far away costs more than its literals
-        if (m.len == 4 && m.dist >= 1 << 18) || (m.len == 5 && m.dist >= 1 << 23) {
+        if m_gain <= 0 {
             m = Found::default();
         }
-        if r.len >= MIN_LEN && (r.len + 1 >= m.len || (r.len + 2 >= m.len && m.dist >= 1 << 9) || (r.len + 3 >= m.len && m.dist >= 1 << 15)) {
-            if r.len >= 3 || r.rep == 0 {
-                return r;
-            }
+        if r.len >= MIN_LEN && (r.len >= 3 || r.rep == 0) && match_gain(r) >= m_gain {
+            return r;
         }
         m
     }
@@ -686,9 +777,19 @@ pub fn compress_at(data: &[u8], start: usize, end: usize, lvl: u8, far: Option<&
         out.extend_from_slice(&data[start..n]);
         out.extend_from_slice(&rc_tail);
         pg.out((n - start) as u64, out.len() as u64);
-        return (vec![LZ_REV, c.o2b], out);
+        return (vec![LZ_REV, 0], out);
     }
-    let mut m = Model::new(c.o2b);
+    let slen = n - start;
+    let o2b = if c.o2b == 0 {
+        0
+    } else if slen < (32 << 10) {
+        c.o2b.min(12)
+    } else if slen < (256 << 10) {
+        c.o2b.min(14)
+    } else {
+        c.o2b
+    };
+    let mut m = Model::new(o2b);
     let mut rc = Enc::new((n - start) / 3 + 64);
     let mut f = Finder::new(data, start, end, c, far);
     f.lim = start; // set at the first coded position
@@ -730,7 +831,7 @@ pub fn compress_at(data: &[u8], start: usize, end: usize, lvl: u8, far: Option<&
         };
         if cur.len >= MIN_LEN && c.lazy && cur.len < c.nice && pos + 1 < f.lim {
             let nx = f.find(pos + 1, &m.rep);
-            if nx.len > cur.len + (cur.rep < 3 && nx.rep == 3) as usize || (nx.len == cur.len && nx.rep < 3 && cur.rep == 3) {
+            if match_gain(nx) > match_gain(cur) + 4 {
                 m.flag(&mut rc, pos, 0);
                 lit(&mut m, &mut rc, pos);
                 pos += 1;
@@ -757,7 +858,7 @@ pub fn compress_at(data: &[u8], start: usize, end: usize, lvl: u8, far: Option<&
     out.extend_from_slice(&raws);
     out.extend_from_slice(&rc.finish());
     pg.out((n - start) as u64, out.len() as u64);
-    (vec![LZ_REV, c.o2b], out)
+    (vec![LZ_REV, o2b], out)
 }
 
 /// Order-0 entropy of `d` in millibits a byte.
@@ -918,9 +1019,10 @@ fn decode_piece(sh: &Shared, k: usize, o2b: u8, payload: &[u8]) -> Result<(), St
             pos += l;
             continue;
         }
+        let c1 = if pos > s { unsafe { *sh.p.add(pos - 1) as usize } } else { 0 };
+        let c2 = if pos > s + 1 { unsafe { *sh.p.add(pos - 2) as usize } } else { 0 };
+        m.prefetch_o2(c1, c2);
         if m.flag(&mut rc, pos, 0) == 0 {
-            let c1 = if pos > s { unsafe { *sh.p.add(pos - 1) as usize } } else { 0 };
-            let c2 = if pos > s + 1 { unsafe { *sh.p.add(pos - 2) as usize } } else { 0 };
             let d = m.rep[0] as usize;
             let exp = if d > 0 && d <= pos { Some(at(pos - d)?) } else { None };
             let b = m.lit(&mut rc, c1, c2, exp, 0);

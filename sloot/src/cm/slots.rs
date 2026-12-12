@@ -13,7 +13,7 @@ pub struct SlotTable {
     thin: Vec<u16>,
     tmask: usize,
     pend: Vec<Pend>,
-    run: [[u8; 17]; 2],
+    exp_lut: Box<[[[u8; 16]; 17]; 16]>,
     sbase: usize,
     /// Gang mode (exp 052): `t` is this member's private overlay, the real table is shared.
     gang: Option<Box<Gang>>,
@@ -76,9 +76,15 @@ impl SlotTable {
                 run[b][n] = next(run[b][n - 1], b as u32);
             }
         }
-let thin = vec![0u16; 1usize << (bucket_bits + THIN)];
+        let mut exp_lut = Box::new([[[0u8; 16]; 17]; 16]);
+        for nib in 0..16 {
+            for cnt in 0..17 {
+                exp_lut[nib][cnt] = expand(&run, nib as u8, cnt as u8);
+            }
+        }
+        let thin = vec![0u16; 1usize << (bucket_bits + THIN)];
         let tmask = thin.len().wrapping_sub(1);
-        SlotTable { t: vec![[0u8; 16]; (4 << bucket_bits) + NSCR], mask: (1 << bucket_bits) - 1, thin, tmask, pend: vec![Pend::default(); NSCR], run, sbase: 4 << bucket_bits, gang: None }
+        SlotTable { t: vec![[0u8; 16]; (4 << bucket_bits) + NSCR], mask: (1 << bucket_bits) - 1, thin, tmask, pend: vec![Pend::default(); NSCR], exp_lut, sbase: 4 << bucket_bits, gang: None }
     }
 
     /// A gang member's view of the shared table `sh` (2^bucket_bits buckets): `cap` overlay entries (the most
@@ -86,7 +92,7 @@ let thin = vec![0u16; 1usize << (bucket_bits + THIN)];
     pub fn gang_new(sh: *mut [u8; 16], bucket_bits: u32, cap: usize, regions: usize) -> Self {
         let mbits = (usize::BITS - (cap * 2).leading_zeros()).max(8);
         let g = Gang { sh: sh as usize, base: vec![[0u8; 16]; cap], key: vec![0; cap], map: vec![0; 1 << mbits], mpos: vec![0; cap], mbits, n: 0, bins: vec![Vec::new(); regions], bbits: bucket_bits };
-        SlotTable { t: vec![[0u8; 16]; cap], mask: (1 << bucket_bits) - 1, thin: Vec::new(), tmask: 0, pend: Vec::new(), run: [[0u8; 17]; 2], sbase: 0, gang: Some(Box::new(g)) }
+        SlotTable { t: vec![[0u8; 16]; cap], mask: (1 << bucket_bits) - 1, thin: Vec::new(), tmask: 0, pend: Vec::new(), exp_lut: Box::new([[[0u8; 16]; 17]; 16]), sbase: 0, gang: Some(Box::new(g)) }
     }
 
     #[inline(always)]
@@ -136,9 +142,15 @@ let thin = vec![0u16; 1usize << (bucket_bits + THIN)];
     pub fn gang_bin(&mut self) {
         let g = self.gang.as_mut().unwrap();
         let regions = g.bins.len();
+        let bbits = g.bbits;
+        let t = &self.t;
+        let base = &g.base;
+        let key = &g.key;
         for i in 0..g.n {
-            if self.t[i] != g.base[i] {
-                let r = (g.key[i] as usize * regions) >> g.bbits;
+            // SAFETY: i < g.n <= t.len() == base.len() == key.len()
+            let (ti, bi) = unsafe { (*t.get_unchecked(i), *base.get_unchecked(i)) };
+            if u128::from_ne_bytes(ti) != u128::from_ne_bytes(bi) {
+                let r = (unsafe { *key.get_unchecked(i) } as usize * regions) >> bbits;
                 g.bins[r].push(i as u32);
             }
         }
@@ -168,6 +180,18 @@ let thin = vec![0u16; 1usize << (bucket_bits + THIN)];
                 }
                 if at < 4 {
                     let d = &mut *p.add(at);
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        use std::arch::x86_64::*;
+                        let ve = _mm_loadu_si128(e.as_ptr() as *const __m128i);
+                        let vbs = _mm_loadu_si128(bs.as_ptr() as *const __m128i);
+                        let vd = _mm_loadu_si128(d.as_ptr() as *const __m128i);
+                        // keep byte 0 from d; for bytes 1..15 take e where e != bs else d
+                        let eq = _mm_or_si128(_mm_cmpeq_epi8(ve, vbs), _mm_setr_epi8(-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+                        let merged = _mm_or_si128(_mm_and_si128(eq, vd), _mm_andnot_si128(eq, ve));
+                        _mm_storeu_si128(d.as_mut_ptr() as *mut __m128i, merged);
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
                     for q in 1..16 {
                         if e[q] != bs[q] {
                             d[q] = e[q];
@@ -209,9 +233,20 @@ let thin = vec![0u16; 1usize << (bucket_bits + THIN)];
         self.commit(i);
         let chk = (h >> 24) as u8;
         let b = self.bucket(h, x);
-        for k in 0..4 {
-            if self.t[b + k][0] == chk {
-                return b + k;
+        // SAFETY: b + 3 < 4 << bucket_bits <= self.t.len()
+        unsafe {
+            let tp = self.t.as_ptr().add(b);
+            if (*tp)[0] == chk {
+                return b;
+            }
+            if (*tp.add(1))[0] == chk {
+                return b + 1;
+            }
+            if (*tp.add(2))[0] == chk {
+                return b + 2;
+            }
+            if (*tp.add(3))[0] == chk {
+                return b + 3;
             }
         }
         let th = hash3(h, x, 0x7f1);
@@ -219,6 +254,24 @@ let thin = vec![0u16; 1usize << (bucket_bits + THIN)];
         let tchk = (th >> 20) as u16 >> CB;
         let sidx = self.sbase + i;
         let mut p = Pend { active: true, known: false, tix: tb, tchk, nib: 0, cnt: 0, h, x, pre: [0u8; 16] };
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::*;
+            unsafe {
+                let v = _mm_loadu_si128(self.thin.as_ptr().add(tb) as *const __m128i);
+                let nz = _mm_andnot_si128(_mm_cmpeq_epi16(v, _mm_setzero_si128()), _mm_cmpeq_epi16(_mm_srli_epi16::<7>(v), _mm_set1_epi16(tchk as i16)));
+                let m = _mm_movemask_epi8(nz) as u32;
+                if m != 0 {
+                    let k = (m.trailing_zeros() >> 1) as usize;
+                    let e = *self.thin.get_unchecked(tb + k);
+                    p.known = true;
+                    p.tix = tb + k;
+                    p.nib = (e >> CB & 15) as u8;
+                    p.cnt = (e & CM) as u8;
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         for k in 0..8 {
             let e = self.thin[tb + k];
             if e != 0 && e >> (4 + CB) == tchk {
@@ -230,33 +283,36 @@ let thin = vec![0u16; 1usize << (bucket_bits + THIN)];
             }
         }
         if p.known {
-            p.pre = expand(&self.run, p.nib, p.cnt);
+            p.pre = self.exp_lut[p.nib as usize][p.cnt as usize];
         }
-        self.t[sidx] = p.pre;
-        self.pend[i] = p;
+        unsafe {
+            *self.t.get_unchecked_mut(sidx) = p.pre;
+            *self.pend.get_unchecked_mut(i) = p;
+        }
         sidx
     }
 
     /// Write context i's scratch slot back: bump the thin count, create a thin entry, or promote to a fat slot.
     #[inline(always)]
     fn commit(&mut self, i: usize) {
-        let p = self.pend[i];
+        let p = unsafe { *self.pend.get_unchecked(i) };
         if !p.active {
             return;
         }
-        self.pend[i].active = false;
-        let s = self.t[self.sbase + i];
-        if p.known && self.thin[p.tix] == (p.tchk << (4 + CB) | (p.nib as u16) << CB | p.cnt as u16) {
-            if s == expand(&self.run, p.nib, p.cnt) {
+        unsafe { self.pend.get_unchecked_mut(i).active = false };
+        let s = unsafe { *self.t.get_unchecked(self.sbase + i) };
+        let su = u128::from_ne_bytes(s);
+        if p.known && unsafe { *self.thin.get_unchecked(p.tix) } == (p.tchk << (4 + CB) | (p.nib as u16) << CB | p.cnt as u16) {
+            if su == u128::from_ne_bytes(p.pre) {
                 return;
             }
-            if s == expand(&self.run, p.nib, p.cnt + 1) {
+            if su == u128::from_ne_bytes(self.exp_lut[p.nib as usize][p.cnt as usize + 1]) {
                 if (p.cnt as u16) < CM {
-                    self.thin[p.tix] += 1;
+                    unsafe { *self.thin.get_unchecked_mut(p.tix) += 1 };
                 }
                 return;
             }
-            self.thin[p.tix] = 0;
+            unsafe { *self.thin.get_unchecked_mut(p.tix) = 0 };
         } else {
             if s[1] == 0 {
                 return;
@@ -268,18 +324,18 @@ let thin = vec![0u16; 1usize << (bucket_bits + THIN)];
                 nib = nib << 1 | b as u8;
                 idx = idx * 2 + b;
             }
-            if s == expand(&self.run, nib, 1) {
+            if su == u128::from_ne_bytes(self.exp_lut[nib as usize][1]) {
                 let tb = p.tix & !7;
                 let (mut best, mut bc) = (tb, 99u16);
                 for k in 0..8 {
-                    let e = self.thin[tb + k];
+                    let e = unsafe { *self.thin.get_unchecked(tb + k) };
                     let c = if e == 0 { 0 } else { e & CM };
                     if c < bc {
                         bc = c;
                         best = tb + k;
                     }
                 }
-                self.thin[best] = p.tchk << (4 + CB) | (nib as u16) << CB | 1;
+                unsafe { *self.thin.get_unchecked_mut(best) = p.tchk << (4 + CB) | (nib as u16) << CB | 1 };
                 return;
             }
         }
@@ -337,12 +393,27 @@ let thin = vec![0u16; 1usize << (bucket_bits + THIN)];
         }
     }
 
+    #[inline(always)]
+    pub fn prefetch_pend(&self, i: usize) {
+        if let Some(p) = self.pend.get(i) {
+            if p.active {
+                prefetch(self.thin[p.tix..].as_ptr() as *const u8);
+            }
+        }
+    }
+
     /// The slots as bytes (slot k at 16 k), for gathers.
     #[inline(always)]
     pub fn bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.t.as_ptr() as *const u8, self.t.len() * 16) }
     }
 
+    #[inline(always)]
+    pub fn raw_mut(&mut self) -> &mut [[u8; 16]] {
+        &mut self.t
+    }
+
+    #[allow(dead_code)]
     #[inline(always)]
     pub fn get(&mut self, slot: usize, i: usize) -> &mut u8 {
         &mut self.t[slot][i]

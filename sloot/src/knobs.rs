@@ -174,7 +174,7 @@ impl Settings {
             split: false,
             pieces: 6,
             mixer_layer: false,
-            ppm_mixer: false,
+            ppm_mixer: true,
         };
         // fast and normal
         let lz = Settings {

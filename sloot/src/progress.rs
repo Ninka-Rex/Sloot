@@ -460,6 +460,9 @@ fn code_secs_guess(bytes: u64) -> f64 {
 /// their time against the time coding is assumed to take (`code_secs_guess`), so a folder that takes minutes to
 /// unwrap shows real progress and a time left. Once coding starts, the coded share fills what is left of the bar
 /// from where the stages stopped: it never fills up and then starts again at 0, and never moves back.
+/// The most of the bar the stages before coding may take.
+const PREP_BAR_MAX: f64 = 0.9;
+
 #[derive(Default)]
 struct Overall {
     bar: f64,
@@ -484,7 +487,8 @@ impl Overall {
             return (self.bar, None);
         }
         let total = el / self.prep_max + code_secs;
-        self.bar = self.bar.max(el / total);
+        // (never full before coding: a guess of no coding left would hold it at 100 % for the whole coding)
+        self.bar = self.bar.max((el / total).min(PREP_BAR_MAX));
         (self.bar, Some(total - el))
     }
 }
@@ -542,30 +546,35 @@ pub fn start(verb: &'static str, name: String) -> Reporter {
         let mut k = 0;
         let term = std::io::stderr().is_terminal();
         let (file, tty) = (status_file(), term || std::env::var("SLOOT_PROGRESS").is_ok_and(|v| v != "0"));
-        // (seconds, bytes done) of the last ~10 s: the speed shown is the recent one, the ETA uses the average
+        // (seconds, bytes done) of the last ~10 s: the speed shown is the recent one
         let mut hist: std::collections::VecDeque<(f64, u64, f64, u64)> = std::collections::VecDeque::new();
-        // ETA (exp 179): from the average speed since coding began (not since the start: unwrapping and
-        // deduplicating a big folder take minutes at 0 bytes coded), shown after 30 s of coding, then moved
-        // gradually (cruise mode and duplicate-heavy blocks run 10x faster for a while and threw it around)
+        // 30 s sliding window + per-task live rate tracker for straggler-aware adaptive ETA
+        let mut hist30: std::collections::VecDeque<(f64, u64)> = std::collections::VecDeque::new();
+        let mut task_rate: std::collections::HashMap<usize, (f64, u64, f64)> = std::collections::HashMap::new();
         let mut code_t0: Option<f64> = None;
         let mut eta_s: Option<f64> = None;
         let mut last_el = 0f64;
         let mut overall = Overall::default();
         let mut emit = |k: usize| {
             let st = ST.lock().unwrap();
+            let el = t0.elapsed().as_secs_f64();
+            let dt = el - last_el;
+            last_el = el;
             let (mut tot, mut done, mut outb) = (0u64, 0u64, 0u64);
             // input coded so far: in the user's bytes (tasks of a known block) and in coded bytes (the rest)
             let (mut inb_user, mut inb_raw) = (0f64, 0u64);
             let mut act = Vec::new();
             // the whole line says "warming up" while nothing else is coding (a folder's other blocks keep the stage)
             let (mut warm_n, mut other_live) = (0u32, false);
+            let mut straggler_eta = 0f64;
             // a block's size as its coders count it: its bytes, or its tasks' sizes if larger (JPEG coefficients ...)
             let mut btot = vec![0u64; st.blocks.len()];
             for t in st.tasks.iter().filter(|t| t.counted && t.block > 0) {
                 btot[t.block as usize - 1] += t.total;
             }
-            for t in &st.tasks {
-                let d = if t.live.load(Relaxed) { t.done.load(Relaxed).min(t.total) } else { t.total };
+            for (ti, t) in st.tasks.iter().enumerate() {
+                let is_live = t.live.load(Relaxed);
+                let d = if is_live { t.done.load(Relaxed).min(t.total) } else { t.total };
                 if t.counted {
                     tot += t.total;
                     done += d;
@@ -579,8 +588,26 @@ pub fn start(verb: &'static str, name: String) -> Reporter {
                         }
                         outb += o;
                     }
+                    if is_live {
+                        let entry = task_rate.entry(ti).or_insert((el, d, 0.0));
+                        if dt > 0.05 && d >= entry.1 {
+                            let inst = (d - entry.1) as f64 / dt;
+                            entry.2 = if entry.2 <= 0.0 { inst } else { 0.7 * entry.2 + 0.3 * inst };
+                            entry.1 = d;
+                        }
+                        let age = el - entry.0;
+                        if age >= 2.0 && d > 0 && t.total > d {
+                            let avg_r = d as f64 / age;
+                            let r = if entry.2 > 0.0 { 0.5 * avg_r + 0.5 * entry.2 } else { avg_r };
+                            if r > 1.0 {
+                                straggler_eta = straggler_eta.max((t.total - d) as f64 / r);
+                            }
+                        }
+                    } else {
+                        task_rate.remove(&ti);
+                    }
                 }
-                if t.live.load(Relaxed) {
+                if is_live {
                     let w = t.warm.load(Relaxed);
                     if w > 0 {
                         warm_n = w;
@@ -592,7 +619,6 @@ pub fn start(verb: &'static str, name: String) -> Reporter {
                 }
             }
             let tot = tot.max(EXPECT.load(Relaxed));
-            let el = t0.elapsed().as_secs_f64();
             let pct = if tot > 0 { done as f64 * 100.0 / tot as f64 } else { 0.0 };
             let shown = SHOWN.load(Relaxed);
             // ratio and bpb use user-scaled input bytes (blocks track resize deltas; unblocked streams use shown/tot)
@@ -609,8 +635,10 @@ pub fn start(verb: &'static str, name: String) -> Reporter {
             }
             let ce = code_t0.map_or(0.0, |c| el - c);
             let speed = done as f64 / ce.max(1e-3);
-            let dt = el - last_el;
-            last_el = el;
+            hist30.push_back((el, done));
+            while hist30.len() > 2 && hist30[0].0 < el - 30.0 {
+                hist30.pop_front();
+            }
             let coding = code_t0.is_some();
             let prep = if coding { None } else { prep_done(&st.phase) };
             let (bar, prep_eta) = overall.step(prep, pct / 100.0, coding, el, code_secs_guess(tot));
@@ -623,22 +651,31 @@ pub fn start(verb: &'static str, name: String) -> Reporter {
                         o + (e - o) * (0.1 * dt).min(1.0)
                     }
                 });
-            } else if done > 0 && tot > done && ce >= 30.0 {
-                let raw = (tot - done) as f64 / speed;
+            } else if done > 0 && tot > done && ce >= 3.0 && (pct >= 0.2 || done >= (256 << 10)) {
+                let (t30, d30) = hist30[0];
+                let v_win = if el - t30 >= 4.0 && done > d30 { (done - d30) as f64 / (el - t30) } else { speed };
+                let f = (done as f64 / tot as f64).clamp(0.0, 1.0);
+                let w_win = if ce < 10.0 { 0.25 } else { 0.35 + 0.35 * f };
+                let v_eff = ((1.0 - w_win) * speed + w_win * v_win).max(1.0);
+                let mut est = (tot - done) as f64 / v_eff;
+                // Early Bayesian shrinkage toward profile prior so a brief burst does not overshoot
+                if ce < 15.0 {
+                    let g = code_secs_guess(tot - done);
+                    let w_obs = (ce / 15.0).clamp(0.0, 1.0);
+                    est = w_obs * est + (1.0 - w_obs) * g;
+                }
+                let raw = est.max(straggler_eta);
                 eta_s = Some(match eta_s {
                     None => raw,
-                    // count down, and close 2 % of the gap to the fresh estimate per second (8 % in the first
-                    // minute of coding: the estimate carried over from before coding was a guess)
                     Some(e) => {
                         let e = (e - dt).max(0.0);
-                        e + (raw - e) * ((if ce < 90.0 { 0.08 } else { 0.02 }) * dt).min(1.0)
+                        let rate = if raw < e { 0.15 } else if raw > 1.3 * e { 0.18 } else { 0.06 };
+                        e + (raw - e) * (rate * dt).min(1.0)
                     }
                 });
             } else if tot <= done {
                 eta_s = None;
             } else if let Some(e) = eta_s {
-                // the first 30 s of coding: the estimate made before it counts down until coding has its own,
-                // moving towards the guess for what is left (it now knows the share of duplicates)
                 let e = (e - dt).max(0.0);
                 let g = code_secs_guess(tot.saturating_sub(done));
                 eta_s = Some(e + (g - e) * (0.1 * dt).min(1.0));
@@ -766,6 +803,18 @@ mod tests {
             last = b;
         }
         assert!((last - 1.0).abs() < 1e-9);
+    }
+
+    /// A guess of no coding time left (everything taken for duplicates) does not fill the bar before coding.
+    #[test]
+    fn stages_never_fill_the_bar() {
+        let mut o = Overall::default();
+        for k in 1..=10 {
+            let b = o.step(Some(k as f64 / 10.0), 0.0, false, 2.0 + k as f64, 0.0).0;
+            assert!(b <= super::PREP_BAR_MAX + 1e-9, "{k}: {b}");
+        }
+        assert!(o.step(None, 0.0, true, 20.0, 0.0).0 < 0.95);
+        assert!((o.step(None, 1.0, true, 30.0, 0.0).0 - 1.0).abs() < 1e-9);
     }
 
     /// A job with no stages before coding (one file) reads the coded share, as before.

@@ -25,15 +25,18 @@
 use crate::container::{put_var, Rd};
 
 mod cdrom;
+mod elf;
 mod fbx;
 pub(crate) mod git;
 mod mcheight;
 pub(crate) mod mcr;
 mod misc;
+mod ogg;
 mod pcap;
 mod pdf;
 mod pe;
 mod sfnt;
+mod zip;
 
 pub struct Deriver {
     /// Stored in archives: never reuse or renumber.
@@ -55,6 +58,9 @@ pub const DERIVERS: &[Deriver] = &[
     Deriver { id: 11, run: mcheight::run },
     Deriver { id: 12, run: fbx::run },
     Deriver { id: 13, run: sfnt::run_ttc },
+    Deriver { id: 14, run: ogg::run },
+    Deriver { id: 15, run: zip::run },
+    Deriver { id: 16, run: elf::run },
 ];
 
 pub struct Fields<'a> {

@@ -126,7 +126,7 @@ fn be(d: &[u8], p: usize, n: usize) -> Option<usize> {
 
 /// One RLE block at `p` (after its compression code): `rows` row sizes of `cw` bytes, then the rows. Returns the
 /// segment when the rows unpack to one width and the encoder reproduces enough of them.
-fn block(d: &[u8], p: usize, rows: usize, cw: usize, left: usize, end: usize, planes: usize) -> Option<Seg> {
+fn block(d: &[u8], p: usize, rows: usize, cw: usize, left: usize, end: usize, planes: usize, is_8bit: bool) -> Option<Seg> {
     if rows == 0 || rows > 1 << 24 {
         return None;
     }
@@ -194,7 +194,14 @@ fn block(d: &[u8], p: usize, rows: usize, cw: usize, left: usize, end: usize, pl
         put_var(&mut recon, (b - a) as u64);
         recon.extend_from_slice(&d[a..b]);
     }
-    Some(Seg { pos: p, clen: q - p, plain, recon, hint: None })
+    let hint = if planes > 1 && w * planes <= u32::MAX as usize {
+        Some(((w * planes) as u32, planes as u8))
+    } else if is_8bit && rows >= 2 && w >= 2 && plain.len() >= 4096 && w <= u32::MAX as usize {
+        Some((w as u32, 1))
+    } else {
+        None
+    };
+    Some(Seg { pos: p, clen: q - p, plain, recon, hint })
 }
 
 /// Every RLE channel block of a PSD / PSB starting at `d[0]`, in file order.
@@ -212,7 +219,7 @@ fn walk(d: &[u8]) -> Option<Vec<Seg>> {
         2 => (8, 4),
         _ => return None,
     };
-    let (ch, h, depth) = (be(d, 12, 2)?, be(d, 14, 4)?, be(d, 22, 2)?);
+    let (ch, h, w_doc, depth) = (be(d, 12, 2)?, be(d, 14, 4)?, be(d, 18, 4)?, be(d, 22, 2)?);
     if depth != 8 && depth != 16 {
         return None;
     }
@@ -233,7 +240,7 @@ fn walk(d: &[u8]) -> Option<Vec<Seg>> {
         let mut layers = Vec::with_capacity(n);
         for _ in 0..n {
             let r = |k: usize| be(d, q + 4 * k, 4).map(|v| v as u32 as i32);
-            let (t, l, b) = (r(0)?, r(1)?, r(2)?);
+            let (t, l, b, rt) = (r(0)?, r(1)?, r(2)?, r(3)?);
             q += 16;
             let nc = be(d, q, 2)?;
             q += 2;
@@ -250,22 +257,40 @@ fn walk(d: &[u8]) -> Option<Vec<Seg>> {
             let mlen = be(d, q + 4, 4)?;
             let mrect = if mlen >= 20 {
                 let r = |k: usize| be(d, q + 8 + 4 * k, 4).map(|v| v as u32 as i32);
-                Some((r(0)?, r(1)?, r(2)?))
+                Some((r(0)?, r(1)?, r(2)?, r(3)?))
             } else {
                 None
             };
             q = q.checked_add(4 + extra)?;
-            layers.push(((t, l, b), cl, mrect));
+            layers.push(((t, l, b, rt), cl, mrect));
         }
-        for ((t, l, b), cl, mrect) in layers {
+        for ((t, l, b, rt), cl, mrect) in layers {
             for (id, len) in cl {
                 let end = q.checked_add(len)?.min(li_end).min(d.len());
-                if len > 2 && be(d, q, 2)? == 1 {
-                    let (tt, ll, bb) = if id <= -2 { mrect.unwrap_or((t, l, b)) } else { (t, l, b) };
+                if len > 2 {
+                    let comp = be(d, q, 2)?;
+                    let (tt, ll, bb, rr) = if id <= -2 { mrect.unwrap_or((t, l, b, rt)) } else { (t, l, b, rt) };
                     let rows = (bb - tt).max(0) as usize;
-                    if let Some(s) = block(d, q + 2, rows, cw, ll.rem_euclid(TILE as i32) as usize, end, 1) {
-                        if s.pos + s.clen == end {
-                            out.push(s);
+                    if comp == 1 {
+                        if let Some(s) = block(d, q + 2, rows, cw, ll.rem_euclid(TILE as i32) as usize, end, 1, depth == 8) {
+                            if s.pos + s.clen == end {
+                                out.push(s);
+                            }
+                        }
+                    } else if comp == 0 && depth == 8 {
+                        let cols = (rr - ll).max(0) as usize;
+                        if rows >= 2 && cols >= 2 && cols <= u32::MAX as usize {
+                            if let Some(raw_len) = rows.checked_mul(cols) {
+                                if raw_len >= 4096 && q + 2 + raw_len == end {
+                                    out.push(Seg {
+                                        pos: q + 2,
+                                        clen: raw_len,
+                                        plain: d[q + 2..end].to_vec(),
+                                        recon: vec![3],
+                                        hint: Some((cols as u32, 1)),
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -274,9 +299,25 @@ fn walk(d: &[u8]) -> Option<Vec<Seg>> {
         }
     }
     // merged image: one block for all channels
-    if be(d, img, 2)? == 1 {
-        if let Some(s) = block(d, img + 2, ch.checked_mul(h)?, cw, 0, d.len(), if depth == 8 { ch } else { 1 }) {
+    let mcomp = be(d, img, 2)?;
+    if mcomp == 1 {
+        if let Some(s) = block(d, img + 2, ch.checked_mul(h)?, cw, 0, d.len(), if depth == 8 { ch } else { 1 }, depth == 8) {
             out.push(s);
+        }
+    } else if mcomp == 0 && depth == 8 && w_doc >= 2 && h >= 2 && ch >= 1 && w_doc <= u32::MAX as usize {
+        if let Some(plane_len) = w_doc.checked_mul(h) {
+            if plane_len >= 4096 && ch.checked_mul(plane_len).is_some_and(|tot| img + 2 + tot <= d.len()) {
+                for c in 0..ch {
+                    let pos = img + 2 + c * plane_len;
+                    out.push(Seg {
+                        pos,
+                        clen: plane_len,
+                        plain: d[pos..pos + plane_len].to_vec(),
+                        recon: vec![3],
+                        hint: Some((w_doc as u32, 1)),
+                    });
+                }
+            }
         }
     }
     Some(out)
@@ -361,7 +402,7 @@ mod tests {
         for p in &packed {
             d.extend_from_slice(p);
         }
-        let s = block(&d, 0, 3, 2, 0, d.len(), 3).unwrap();
+        let s = block(&d, 0, 3, 2, 0, d.len(), 3, true).unwrap();
         assert_eq!(s.clen, d.len());
         assert_eq!(rebuild(&s.plain, &s.recon).unwrap(), d);
     }

@@ -18,7 +18,7 @@ impl Predictor {
     }
 
     #[inline(always)]
-    fn update_body(&mut self, y: u32) {
+    fn update_body<const V: bool>(&mut self, y: u32) {
         let pa = if y == 1 { self.pr } else { 65536 - self.pr };
         self.byte_ok &= pa >= 65536 - CR_THR;
         if self.bp == 7 {
@@ -30,23 +30,28 @@ impl Predictor {
         if self.cruise {
             self.cruise_update(y);
         } else {
-            self.update_full(y);
+            self.update_full::<V>(y);
         }
-        self.advance(y);
+        self.advance::<V>(y);
     }
 
     #[inline(always)]
-    pub(super) fn update_full(&mut self, y: u32) {
+    pub(super) fn update_full<const V: bool>(&mut self, y: u32) {
         let nseq = self.ctxs.len();
-        for i in 0..nseq {
-            let s = self.ht.get(self.slot[i], self.nib);
-            *s = next(*s, y);
-            self.sm.update(i, y);
-            self.rsm.update(i, y);
-            if i < self.bhn {
-                self.bsm.update(i, y);
+        let nib = self.nib;
+        {
+            let ht = self.ht.raw_mut();
+            let slots = &self.slot[..nseq];
+            debug_assert!(nib < 16);
+            for &sl in slots {
+                debug_assert!(sl < ht.len());
+                let s = unsafe { ht.get_unchecked_mut(sl).get_unchecked_mut(nib) };
+                *s = next(*s, y);
             }
         }
+        self.sm.update_all(nseq, y);
+        self.rsm.update_all_opt(nseq, y);
+        self.bsm.update_all(self.bhn.min(nseq), y);
         self.o0.update(y);
         self.d1f.update(y);
         self.d1s.update(y);
@@ -74,12 +79,12 @@ impl Predictor {
         if let Some(x) = &mut self.orc {
             x.update(y);
         }
-        self.m1.update(y);
+        self.m1.update_k::<V>(y);
         if self.mx3 {
-            self.mid.update(y);
-            self.comb.update(y);
+            self.mid.update_k::<V>(y);
+            self.comb.update_k::<V>(y);
         } else {
-            self.m2.update(y);
+            self.m2.update_k::<V>(y);
         }
         self.a1.update(y);
         self.a2.update(y);
@@ -92,17 +97,35 @@ impl Predictor {
         if let Some(a) = &mut self.a10 {
             a.update(y);
         }
-        self.fm.update(y);
+        self.fm.update_k::<V>(y);
     }
 
     #[inline(always)]
-    pub(super) fn advance(&mut self, y: u32) {
+    pub(super) fn advance<const V: bool>(&mut self, y: u32) {
         self.c0 = (self.c0 << 1) | y;
         self.bp += 1;
         self.nib = (self.nib << 1) | y as usize;
         if self.bp == 8 {
             let b = (self.c0 & 255) as u8;
             self.buf.push(b);
+            {
+                let n = self.buf.len();
+                if b.is_ascii_punctuation() {
+                    self.punc_pos[1] = self.punc_pos[0];
+                    self.punc_byte[1] = self.punc_byte[0];
+                    self.punc_pos[0] = n;
+                    self.punc_byte[0] = b;
+                }
+                if matches!(b, b'.' | b'!' | b'?' | b'\n') {
+                    self.sent_pos = n;
+                    self.sent_sp = 0;
+                } else if b == b' ' {
+                    self.sent_sp += 1;
+                }
+                if matches!(b, b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'\'') {
+                    self.wiki_pos = n;
+                }
+            }
             if self.rsw > 0 {
                 // recency of (the word before this byte, this byte): word0 is updated later in this byte step
                 let n = self.buf.len() as u32;
@@ -312,6 +335,7 @@ impl Predictor {
             for i in 0..nc {
                 (nh[i], nx[i]) = self.nib_hash(i, self.c0);
                 self.ht.prefetch(nh[i], nx[i]);
+                self.ht.prefetch_pend(i);
             }
             for i in 0..nc {
                 self.slot[i] = self.ht.find_i(nh[i], nx[i], i);
@@ -320,7 +344,7 @@ impl Predictor {
         if self.cruise {
             self.cruise_predict();
         } else {
-            self.predict();
+            self.predict_k::<V>();
         }
     }
 
@@ -334,5 +358,5 @@ impl Predictor {
 v3fn!(fn update_d(p: &mut Predictor, y: u32) => update_f);
 #[inline(always)]
 fn update_f<const V: bool>(p: &mut Predictor, y: u32) {
-    p.update_body(y)
+    p.update_body::<V>(y)
 }

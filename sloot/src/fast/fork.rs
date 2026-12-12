@@ -407,7 +407,11 @@ pub fn stag_mem_params(params: &[u8], len: usize) -> u64 {
 }
 
 pub(super) fn stag_model(lvl: u8, tb: u8, kind: Option<(usize, usize)>, len: usize, cr: (u8, u8, u8)) -> Model {
-    let mut m = Model::new(lvl, tb, kind, len);
+    stag_model_rev(FAST_REV, lvl, tb, kind, len, cr)
+}
+
+pub(super) fn stag_model_rev(rev: u8, lvl: u8, tb: u8, kind: Option<(usize, usize)>, len: usize, cr: (u8, u8, u8)) -> Model {
+    let mut m = Model::new_rev(rev, lvl, tb, kind, len);
     m.contexts();
     m.find_slots();
     m.cr_len = cr.0 as usize;
@@ -480,7 +484,7 @@ pub(super) fn cons_avg(p: &SyncPtrs, part: usize) {
         }
         v
     };
-    let u16s = |m: *mut Model| -> Vec<(*mut u16, usize)> {
+    let u32s = |m: *mut Model| -> Vec<(*mut u32, usize)> {
         let m = unsafe { &mut *m };
         vec![(m.a1.t.as_mut_ptr(), m.a1.t.len()), (m.a2.t.as_mut_ptr(), m.a2.t.len())]
     };
@@ -498,17 +502,20 @@ pub(super) fn cons_avg(p: &SyncPtrs, part: usize) {
             }
         }
     }
-    let vu: Vec<Vec<(*mut u16, usize)>> = ms.iter().map(|&m| u16s(m)).collect();
+    let vu: Vec<Vec<(*mut u32, usize)>> = ms.iter().map(|&m| u32s(m)).collect();
     for a in 0..vu[0].len() {
         let len = vu[0][a].1;
         for i in len * part / n..len * (part + 1) / n {
             let mut sum = 0u64;
             for v in &vu {
-                sum += unsafe { *v[a].0.add(i) } as u64;
+                sum += (unsafe { *v[a].0.add(i) } >> 8) as u64;
             }
-            let avg = (sum / n as u64) as u16;
+            let avg = ((sum / n as u64) as u32) << 8;
             for v in &vu {
-                unsafe { *v[a].0.add(i) = avg };
+                unsafe {
+                    let p = v[a].0.add(i);
+                    *p = avg | (*p & 0xFF);
+                }
             }
         }
     }
@@ -777,9 +784,10 @@ pub fn stag_compress(data: &[u8], lvl: u8, kind: u8, n: usize, shape: f64) -> (V
 
 pub fn stag_decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<u8>, String> {
     const BAD: &str = "unknown fast staggered parameters";
-    if params.len() < 8 || params[0] != FAST_REV {
+    if params.len() < 8 || !(MIN_FAST_REV..=FAST_REV).contains(&params[0]) {
         return Err(BAD.into());
     }
+    let rev = params[0];
     let (lvl, tb, kind, n) = (params[1], params[2], params[3], params[7] as usize);
     let base = 8 + 4 * (n.max(1) - 1) + 4 * n;
     // a merged copy-on-write fork has one more byte: its overlay bits
@@ -814,7 +822,7 @@ pub fn stag_decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<
         }
     }
     let img = if kind > 0 { Some((0usize, kind as usize)) } else { None };
-    let mut m = stag_model(lvl, tb, img, len, (params[4], params[5], params[6]));
+    let mut m = stag_model_rev(rev, lvl, tb, img, len, (params[4], params[5], params[6]));
     let pg = crate::progress::task(format!("text {}", crate::progress::short(len as u64)), len as u64);
     let done = std::sync::atomic::AtomicU64::new(0);
     let tick = |b: usize| pg.set(done.fetch_add(b as u64, std::sync::atomic::Ordering::Relaxed) + b as u64);

@@ -30,7 +30,9 @@ use crate::cm::logistic::{squash16, stretch};
 use crate::cm::state::next;
 
 /// Bumped whenever the model's predictions change (archives record it; mismatches are refused).
-pub const MODEL_REV: u8 = 33;
+pub const MODEL_REV: u8 = 34;
+/// Oldest CM model revision this build still decodes (rev 33 = 0.1.5 without `ppmx` bit).
+pub const MIN_MODEL_REV: u8 = 33;
 
 /// Searched feature contexts (exp 043): contexts 187-198, each a hash of the features whose bits are set (`fctx`):
 /// class string x last punctuation; high nibbles x open bracket; first byte of line x last punctuation x high nibbles;
@@ -64,6 +66,7 @@ pub struct Params {
     pub num: bool,              // numeric model (model/num.rs; bit 7 of the match-table size byte)
     pub wd: bool,               // class-coded word dictionary stream (precomp kind 19, marker 0xB8)
     pub code: bool,             // code structure model (text that is not prose; marker 0xB5)
+    pub ppmx: bool,             // PPM-II byte model inside the mixer (bit 6 of params[2], rev 34+)
     pub lite: bool,             // small fast model for estimates (never used for archives)
 }
 
@@ -75,7 +78,7 @@ fn sel_sizes(nc: usize) -> [usize; 19] {
 impl Params {
     pub fn for_len(len: usize) -> Self {
         let lg = (usize::BITS - len.max(1).leading_zeros()) as u8; // ~log2(len)+1
-        Params { tbits: (lg as i64 + 1).clamp(12, crate::knobs::cfg().model_table_bits()) as u8, mmbits: lg.clamp(12, 24), img: None, x86: None, arm: false, jpeg: false, mp3: false, ttf: false, audio: None, text: false, code: false, net: false, pyc: false, wd: false, num: false, lite: false }
+        Params { tbits: (lg as i64 + 1).clamp(12, crate::knobs::cfg().model_table_bits()) as u8, mmbits: lg.clamp(12, 24), img: None, x86: None, arm: false, jpeg: false, mp3: false, ttf: false, audio: None, text: false, code: false, net: false, pyc: false, wd: false, num: false, ppmx: false, lite: false }
     }
 }
 
@@ -115,6 +118,12 @@ pub struct Predictor {
     prev_end: u32, // position of the previous line's newline
     opened: [u8; 16], // stack of unmatched ( [ { <
     nopen: usize,
+    // O(1) incremental trackers for searched feature contexts (f16, f21, f23, wiki_state): bit-exact
+    punc_pos: [usize; 2],
+    punc_byte: [u8; 2],
+    sent_pos: usize,
+    sent_sp: u32,
+    wiki_pos: usize,
     x86: Option<(crate::model::x86::X86, bool)>,
     arm: Option<[u32; 4]>, // ARM64: last four complete instruction words (newest first; they arrive big-endian)
     jp: Option<Box<JState>>,
@@ -134,19 +143,19 @@ pub struct Predictor {
     ahist: [[u32; 4]; 16],
     ht: SlotTable,
     ctxs: Vec<usize>, // enabled context kinds
+    ord_mask: u8,     // bit i (i < 8): i < ctxs.len() && ctxs[i] <= 6
     hctx: [u32; NCMAX],
     hx: [u32; NCMAX], // second hash word per context (tables over 2^24 buckets), else 0
     big: bool,
     slot: [usize; NCMAX],
     sm: crate::cm::statemap::FlatMaps,  // per context: bit-history state -> probability
-    runs: Vec<u32>, // per-context last byte seen + repeat count: chk16 | count8 | byte8
+    // interleaved per-context run (low 32: chk16 | count8 | byte8) and byte history (high 32: n | b3 | b2):
+    // one cache line and one TLB entry per context instead of two separate tables
+    rh: Vec<u64>,
     rmask: usize,
-    run: [u32; NCMAX], // (count << 8 | byte) for the current byte's contexts, 0 = none
+    run: [u32; NCMAX + 8], // (count << 8 | byte) for the current byte's contexts, 0 = none (padded for AVX2 loads)
     rsm: crate::cm::statemap::FlatMaps, // per context: run / previous-byte input
-    // byte history per context: the two bytes seen before the last one (b2, b3) + how many are known, in a table
-    // parallel to `runs`; one input per context (the first `bhn`) from [state of b1, b2, b3 vs the partial byte][bit pos]
-    hist: Vec<u32>,
-    hb: [u32; NCMAX],
+    hb: [u32; NCMAX + 8],
     bsm: crate::cm::statemap::FlatMaps,
     bhn: usize,
     a4: Apm,
@@ -244,12 +253,12 @@ impl crate::cm::snap::Snap for Predictor {
         s.check(self.snappable() as usize);
         crate::snap_fields!(self, s, buf, c0, bp, nib, c4, c8, word0, word1, word2, c12, indent, in_indent, depth, mask, misses, fletter, para0, gap0, gcur,
             groups, tok, gap, in_tok, ltok, ltok_set, para, keyword, word3, wnext, wpred, fcur, nfcur, fprev, nfprev,
-            prev_end, opened, nopen, x86, net_il, pyc, tpm, num, wdm, leads, lead0, tx, cx, arm, aud, aavg, ahist, ht, ctxs,
+            prev_end, opened, nopen, punc_pos, punc_byte, sent_pos, sent_sp, wiki_pos, x86, net_il, pyc, tpm, num, wdm, leads, lead0, tx, cx, arm, aud, aavg, ahist, ht, ctxs, ord_mask,
             hctx, hx, big, slot);
         crate::snap_fields!(self, s, sm);
-        crate::snap_fields!(self, s, runs, rmask, run);
+        crate::snap_fields!(self, s, rh, rmask, run);
         crate::snap_fields!(self, s, rsm);
-        crate::snap_fields!(self, s, hist, hb, bhn, bsm);
+        crate::snap_fields!(self, s, hb, bhn, bsm);
         crate::snap_fields!(self, s, a4, imt, im_pos, im_len, il_w, il_x, il_pred, il_c, il_pending, il_err, a5, a9, a10, fm, img, cpos, rlen, rcand, rcount,
             line0, line1, ind2, ind1, sxr, m2_inputs, rsw, wpos, wdist, isel, ipred, o0, d1f, d1s, d2f, d2s, mm, mm2);
         snap_each(&mut self.dmc, s);

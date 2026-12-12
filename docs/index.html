@@ -59,20 +59,20 @@ were run on an Intel i7-12700KF (12 cores, 20 threads) with 2666 MHz DDR4 RAM, W
 
 <h2>How it compares</h2>
 
-<pre>                    sloot   paq8px  cmix   7-Zip  zpaq   RAR    FreeArc  zip
-Windows / Linux      W L     W L    W L    W L    W L    W L    W L      W L
-Folders, updates      U                     U      U      U      U        U
-Incremental           I                            I      I               I
+<pre>                    sloot   paq8px  cmix   7-Zip  zpaq   RAR  FreeArc  zip
+Windows / Linux      W L     W L    W L    W L    W L    W L    W L    W L
+Folders, updates      U                     U      U      U      U      U
+Incremental           I                            I      I             I
 Deduplication         D                            D
-Encryption            E                     E      E      E      E        E
+Encryption            E                     E      E      E      E      E
 Recovery record       R                                   R      R
 Multithreading        C                     C      C      C      C
 GUI                   G                     G             G      G
 Unpacks zip/PDF/PNG   P
 Neural network (LSTM)        N      N
-Free / open source    F O    F O    F O    F O    F O           F O      F O
+Free / open source    F O    F O    F O    F O    F O           F O    F O
 </pre>
-<p class="centered"><img src="sizes.svg" alt="Size on disk of each compressor's command line program: xz is the smallest and sloot, at 5.2 MB, the largest" width="800"></p>
+<p class="centered"><img src="sizes.svg" alt="Size on disk of each compressor's command line program: xz is the smallest and sloot, at 6.2 MB, the largest" width="800"></p>
 <p class="small centered">The program itself, Windows 64-bit, command line only (sloot-gui not included).</p>
 <Br>
 <h2>Benchmarks</h2>
@@ -84,12 +84,12 @@ original files.</p>
 <p><b>Mixed files</b>: 311 MB of text, source code, programs, photos, audio, PDFs and office documents.</p>
 <div class="wrap"><table>
 <tr><th></th><th class="n">size</th><th class="n">compress</th><th class="n">decompress</th></tr>
-<tr class="me"><td>sloot ultra</td><td class="n">41.2 %</td><td class="n">21 min</td><td class="n">21 min</td></tr>
-<tr class="me"><td>sloot high</td><td class="n">42.8 %</td><td class="n">148 s</td><td class="n">137 s</td></tr>
-<tr class="me"><td>sloot medium</td><td class="n">44.9 %</td><td class="n">73 s</td><td class="n">59 s</td></tr>
-<tr class="me"><td>sloot normal</td><td class="n">47.3 %</td><td class="n">46 s</td><td class="n">39 s</td></tr>
-<tr class="me"><td>sloot fast</td><td class="n">49.9 %</td><td class="n">28 s</td><td class="n">17 s</td></tr>
-<tr class="me"><td>sloot fastest</td><td class="n">52.5 %</td><td class="n">9.5 s</td><td class="n">3.1 s</td></tr>
+<tr class="me"><td>sloot ultra</td><td class="n">40.7 %</td><td class="n">19 min</td><td class="n">19 min</td></tr>
+<tr class="me"><td>sloot high</td><td class="n">42.1 %</td><td class="n">163 s</td><td class="n">150 s</td></tr>
+<tr class="me"><td>sloot medium</td><td class="n">44.0 %</td><td class="n">74 s</td><td class="n">67 s</td></tr>
+<tr class="me"><td>sloot normal</td><td class="n">46.8 %</td><td class="n">45 s</td><td class="n">34 s</td></tr>
+<tr class="me"><td>sloot fast</td><td class="n">49.5 %</td><td class="n">29 s</td><td class="n">18 s</td></tr>
+<tr class="me"><td>sloot fastest</td><td class="n">52.2 %</td><td class="n">10 s</td><td class="n">3.2 s</td></tr>
 <tr><td>zpaq -m5</td><td class="n">57.4 %</td><td class="n">187 s</td><td class="n">188 s</td></tr>
 <tr><td>7-Zip -mx9</td><td class="n">59.8 %</td><td class="n">28 s</td><td class="n">2.7 s</td></tr>
 <tr><td>xz -9e</td><td class="n">60.1 %</td><td class="n">65 s</td><td class="n">2.4 s</td></tr>
@@ -102,12 +102,12 @@ original files.</p>
 <p><b>Linux 7.3.4 source</b>: one 1.72 GB tarball.</p>
 <div class="wrap"><table>
 <tr><th></th><th class="n">size</th><th class="n">compress</th><th class="n">decompress</th></tr>
-<tr class="me"><td>sloot ultra</td><td class="n">4.85 %</td><td class="n">1.5 h</td><td class="n">1.5 h</td></tr>
-<tr class="me"><td>sloot high</td><td class="n">5.79 %</td><td class="n">387 s</td><td class="n">406 s</td></tr>
-<tr class="me"><td>sloot medium</td><td class="n">6.63 %</td><td class="n">172 s</td><td class="n">146 s</td></tr>
+<tr class="me"><td>sloot ultra</td><td class="n">4.85 %</td><td class="n">1.4 h</td><td class="n">1.4 h</td></tr>
+<tr class="me"><td>sloot high</td><td class="n">5.46 %</td><td class="n">418 s</td><td class="n">382 s</td></tr>
+<tr class="me"><td>sloot medium</td><td class="n">6.30 %</td><td class="n">176 s</td><td class="n">155 s</td></tr>
 <tr><td>zpaq -m5</td><td class="n">6.68 %</td><td class="n">406 s</td><td class="n">409 s</td></tr>
 <tr><td>xz -9e</td><td class="n">8.94 %</td><td class="n">106 s</td><td class="n">2.8 s</td></tr>
-<tr class="me"><td>sloot normal</td><td class="n">9.00 %</td><td class="n">43 s</td><td class="n">16 s</td></tr>
+<tr class="me"><td>sloot normal</td><td class="n">9.00 %</td><td class="n">36 s</td><td class="n">16 s</td></tr>
 <tr><td>7-Zip -mx9</td><td class="n">9.09 %</td><td class="n">85 s</td><td class="n">1.9 s</td></tr>
 <tr><td>rar -m5 -md1g</td><td class="n">9.83 %</td><td class="n">35 s</td><td class="n">2.1 s</td></tr>
 <tr><td>zip -mx9</td><td class="n">14.66 %</td><td class="n">946 s</td><td class="n">3.9 s</td></tr>
@@ -119,8 +119,8 @@ original files.</p>
 <tr><th></th><th class="n">size</th><th class="n">compress</th><th class="n">decompress</th></tr>
 <tr><td>cmix v21</td><td class="n">14.62 MB</td><td class="n">days</td><td class="n">days</td></tr>
 <tr><td>paq8px</td><td class="n">15.85 MB</td><td class="n">days</td><td class="n">days</td></tr>
-<tr class="me"><td>sloot ultra</td><td class="n">16.50 MB</td><td class="n">374 s</td><td class="n">377 s</td></tr>
-<tr class="me"><td>sloot high</td><td class="n">17.06 MB</td><td class="n">111 s</td><td class="n">104 s</td></tr>
+<tr class="me"><td>sloot ultra</td><td class="n">16.50 MB</td><td class="n">284 s</td><td class="n">282 s</td></tr>
+<tr class="me"><td>sloot high</td><td class="n">17.01 MB</td><td class="n">96 s</td><td class="n">92 s</td></tr>
 <tr><td>zpaq -m5</td><td class="n">19.6 MB</td><td class="n">104 s</td><td class="n">105 s</td></tr>
 <tr><td>7-Zip PPMd</td><td class="n">23.2 MB</td><td class="n">14 s</td><td class="n">15 s</td></tr>
 <tr><td>xz -9e</td><td class="n">24.8 MB</td><td class="n">57 s</td><td class="n">0.7 s</td></tr>
@@ -132,8 +132,8 @@ original files.</p>
 <tr><th></th><th class="n">size</th><th class="n">compress</th><th class="n">decompress</th></tr>
 <tr><td>cmix v21</td><td class="n">107.96 MB</td><td class="n">1 week</td><td class="n">1 week</td></tr>
 <tr><td>paq8px</td><td class="n">124.70 MB</td><td class="n">3 days</td><td class="n">3 days</td></tr>
-<tr class="me"><td>sloot ultra</td><td class="n">134.36 MB</td><td class="n">50 min</td><td class="n">50 min</td></tr>
-<tr class="me"><td>sloot high</td><td class="n">137.27 MB</td><td class="n">781 s</td><td class="n">769 s</td></tr>
+<tr class="me"><td>sloot ultra</td><td class="n">134.36 MB</td><td class="n">45 min</td><td class="n">45 min</td></tr>
+<tr class="me"><td>sloot high</td><td class="n">136.98 MB</td><td class="n">793 s</td><td class="n">783 s</td></tr>
 <tr><td>zpaq (max)</td><td class="n">142.25 MB</td><td class="n">-</td><td class="n">-</td></tr>
 <tr><td>7-Zip PPMd</td><td class="n">200.35 MB</td><td class="n">122 s</td><td class="n">130 s</td></tr>
 </table></div>

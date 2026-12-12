@@ -117,6 +117,8 @@ pub struct Settings {
     /// Windows: the minimize button hides the windows to the notification area (tray) instead of the taskbar. Off
     /// unless chosen (key `tray_min`; the old `tray` key was on by default without the user picking it, so it is ignored).
     pub tray: bool,
+    /// Windows: show the "sloot-gui is still running" notification the first time minimized to the tray (key `tray_notify`, on by default).
+    pub tray_notify: bool,
     /// Use large memory pages when Windows allows it (key `large_pages`, on by default). Off: every sloot job starts
     /// with `SLOOT_NOLARGE=1`.
     pub large_pages: bool,
@@ -133,6 +135,8 @@ pub struct Settings {
     pub recent: Vec<String>,
     /// Columns shown in the file list, in order (names from `app::Col::key`).
     pub columns: String,
+    /// Time zone for Modified timestamps & Properties: `"local"` (default), `"utc"`, or `±HH:MM`.
+    pub time_zone: String,
 }
 
 impl Default for Settings {
@@ -147,6 +151,7 @@ impl Default for Settings {
             low_priority: true,
             at_once: 1,
             tray: false,
+            tray_notify: true,
             large_pages: true,
             cipher: p.cipher,
             hide_names: p.hide_names,
@@ -157,6 +162,7 @@ impl Default for Settings {
             last_dir: String::new(),
             recent: Vec::new(),
             columns: "name,size,packed,method,crc,modified".into(),
+            time_zone: "local".into(),
         }
     }
 }
@@ -224,6 +230,9 @@ impl Settings {
         if let Some(x) = st("columns") {
             self.columns = x;
         }
+        if let Some(x) = st("time_zone") {
+            self.time_zone = x;
+        }
         if let Some(b) = v.get("low_priority").and_then(Value::bool) {
             self.low_priority = b;
         }
@@ -232,6 +241,9 @@ impl Settings {
         }
         if let Some(b) = v.get("tray_min").and_then(Value::bool) {
             self.tray = b;
+        }
+        if let Some(b) = v.get("tray_notify").and_then(Value::bool) {
+            self.tray_notify = b;
         }
         if let Some(b) = v.get("large_pages").and_then(Value::bool) {
             self.large_pages = b;
@@ -275,9 +287,11 @@ impl Settings {
             ("low_priority".into(), Value::Bool(self.low_priority)),
             ("jobs_at_once".into(), Value::Num(self.at_once as f64)),
             ("tray_min".into(), Value::Bool(self.tray)),
+            ("tray_notify".into(), Value::Bool(self.tray_notify)),
             ("large_pages".into(), Value::Bool(self.large_pages)),
             ("last_dir".into(), Value::s(&self.last_dir)),
             ("columns".into(), Value::s(&self.columns)),
+            ("time_zone".into(), Value::s(&self.time_zone)),
             ("recent".into(), Value::Arr(self.recent.iter().map(|r| Value::s(r)).collect())),
             ("last".into(), self.last().to_json(false)),
             ("presets".into(), Value::Arr(self.presets.iter().map(|p| p.to_json(true)).collect())),

@@ -578,14 +578,20 @@ pub struct Stats {
 /// Describe parsed stream `p` (whose plain data the decoder will have) as reconstruction bytes.
 pub fn describe(p: &Parsed, wbits: u8) -> (Vec<u8>, Stats) {
     let lim = p.toks.len().min(3000);
-    let mut cands = vec![Cfg { level: 6, mem: 8, wbits, strat: 0 }, Cfg { level: 9, mem: 8, wbits, strat: 0 }, Cfg { level: 6, mem: 8, wbits, strat: 1 }];
+    let mut cands = Vec::with_capacity(35);
+    cands.push(Cfg { level: 6, mem: 8, wbits, strat: 0 });
+    cands.push(Cfg { level: 9, mem: 8, wbits, strat: 0 });
+    cands.push(Cfg { level: 6, mem: 8, wbits, strat: 1 });
     for strat in 0..2u8 {
         for mem in [8u8, 9] {
             for level in 1..=9u8 {
                 if strat == 1 && level <= 3 {
                     continue; // Z_FILTERED only changes deflate_slow
                 }
-                cands.push(Cfg { level, mem, wbits, strat });
+                let c = Cfg { level, mem, wbits, strat };
+                if !cands[..3].contains(&c) {
+                    cands.push(c);
+                }
             }
         }
     }

@@ -3,8 +3,8 @@
 The design of the compressor. Change it in the same commit as a design change. Where each part lives is in
 [`sloot/README.md`](../sloot/README.md).
 
-Format numbers: archive `BUILD_REV` 96 · CM model `MODEL_REV` 33 · deflate layer 3 · fast engine 12 · LZ 2 ·
-PPMd 2 · BWT 1 · sample coder 1.
+Format numbers: archive `BUILD_REV` 97 · CM model `MODEL_REV` 33 · deflate layer 3 · fast engine 13 · LZ 2 ·
+PPMd 2 · BWT 1 · sample coder 2.
 
 ## 1. Pipeline
 
@@ -176,7 +176,7 @@ parser mistake costs compression, not data.
 |---|---|
 | Deflate and images | `deflate`, `redeflate`, `png`, `gif`, `psd`, `raster`, `planes` |
 | Sound, video, photos | `jpeg`, `mp3`, `wav`, `flac`, `lms`, `mp4` |
-| Other packers and containers | `bz2`, `lz4`, `qtlz4`, `relzma`, `xzenc`, `sevenz`, `tar` |
+| Other packers and containers | `bz2`, `lz4`, `qtlz4`, `relzma`, `xzenc`, `sevenz`, `zstd`, `tar` |
 | Programs and system files | `exe`, `net`, `nls`, `pym`, `bitcode`, `mcbits` |
 | Text | `wiki`, `wdict`, `eol`, `utf16`, `b64`, `csvcol`, `pdfpath` |
 | Databases, model files, fonts | `sqlite`, `hdf5`, `gguf`, `type1` |
@@ -202,6 +202,10 @@ own threads give the same bytes, except once the match cut value runs out in the
 byte trees) then lists other matches, which the flag models. Not matched: a 3 byte tree with threads and a small cut
 value (the stream is then left as it is). Tested against 7-Zip's C code (`tools/sevenenc`) on thousands of mixed cases, and on real archives.
 
+`zstd` is a pure-Rust RFC 8878 Zstandard decoder and bit-exact re-encoder (`recon` kind 43). It unwraps standard
+Zstandard frames (and contiguous multi-frame seekable Zstandard files such as Blender `.blend` saves) into their
+uncompressed data plus a compact columnar recipe driven by a deterministic `doubleFast` sequence predictor.
+
 Typed parts carry a hint so the right model is picked: image rows, x86 or ARM64 code, JPEG coefficients, MP3
 values, audio residuals.
 
@@ -210,7 +214,7 @@ values, audio residuals.
 Many formats repeat themselves: a checksum of the contents, a table of offsets that follows from where things are.
 A *deriver* walks one format and predicts such fields. A field holding exactly the predicted value is zeroed and
 comes back on decoding, where the same walk makes the same prediction. The stream keeps its length, so later
-stages see the same layout. There is one file per format (PE, PDF, fonts, packet captures, disc images, FBX,
+stages see the same layout. There is one file per format (PE, ELF, PDF, ZIP/EPUB/DOCX/XLSX, fonts, Ogg containers, packet captures, disc images, FBX,
 Minecraft, git and others).
 
 ## 4. Engines
@@ -253,9 +257,9 @@ their index (they are labels only; nothing reads them).
 
 ### Fast engine (`sloot/src/fast/`)
 
-A small context-mixing coder: hashed contexts in 16-byte buckets (one bucket serves 4 bits), an order-1 table, a
-match model, one to three mixers and two probability adjustment stages. Levels add contexts. It has special
-contexts for images, JPEG, MP3 and machine code. In `high`:
+A small context-mixing coder: hashed contexts in 16-byte buckets (one bucket serves 4 bits), direct order-1 and
+order-2 tables, a match model, one to three mixers and two or three probability adjustment stages blended in the
+logistic domain. Levels add contexts. It has special contexts for images, JPEG, MP3 and machine code. In `high`:
 
 - a second, word-centred model runs one bit ahead on its own thread and feeds the final mixer;
 - big text is forked: one model codes the start, copies of it carry on with further pieces. For very large text the

@@ -34,7 +34,7 @@ const MIN_LIST_W: f32 = 340.0;
 /// The width of Save and Delete.
 const PRESET_BUTTON: f32 = 58.0;
 /// Its height. The list of files is as high as the page; the settings beside it scroll if needed.
-const WINDOW_H: f32 = 466.0;
+const WINDOW_H: f32 = 500.0;
 /// The list is never lower than this (a window made small scrolls instead).
 const MIN_LIST_H: f32 = 200.0;
 
@@ -335,6 +335,8 @@ pub struct NewArchive {
     row_w: f32,
     /// The archives to make, worked out when Create was clicked
     pub planned: Vec<Target>,
+    /// Test the created archive automatically once compressing finishes.
+    pub test_after: bool,
 }
 
 impl NewArchive {
@@ -385,6 +387,7 @@ impl NewArchive {
             more: More::default(),
             each_was: false,
             tab: Tab::General,
+            test_after: false,
             page_h: WINDOW_H - 104.0,
             used: 0.0,
             settings_w: 280.0,
@@ -924,8 +927,7 @@ impl NewArchive {
         self.cpu_w = cpu_w;
         self.cores_w = full - cpu_prefix_w;
         ui.spacing_mut().item_spacing.y = 3.0;
-        // (the context-mixing profiles have a row more, Table memory: their groups sit closer to make room)
-        let group_gap = if self.uses_tables() { 0.0 } else { 3.0 };
+        let group_gap = 3.0;
 
         let row = |ui: &mut egui::Ui, name: &str, add: &mut dyn FnMut(&mut egui::Ui, f32)| {
             let lw = text_w(name);
@@ -1070,6 +1072,8 @@ impl NewArchive {
         if !self.uses_tables() {
             under(ui, style::note("The most these settings may use at once."));
         }
+        ui.add_space(3.0);
+        ui.checkbox(&mut self.test_after, "Test archive when done").on_hover_text("Verify the archive right after compressing finishes");
     }
 
     /// Browse for the archive (or, one archive per item, the folder for them).

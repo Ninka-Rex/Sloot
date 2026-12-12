@@ -2,10 +2,9 @@
 
 use super::*;
 
-/// Exp 221: the PPM model inside the mixer (knob `ppm_mixer`, off by default). Not in gang members:
-/// each would see only its own piece (-0.13 % for +11 % time), and it is not cloneable.
-fn pmx_on(no_image: bool) -> bool {
-    no_image && crate::knobs::cfg().ppm_mixer && !GANG_BUILD.with(|g| g.get())
+/// Exp 221 / 294: the PPM-II byte model inside the mixer (enabled on text/code single streams in rev 34+).
+fn pmx_on(prm: &Params, no_image: bool) -> bool {
+    no_image && prm.ppmx && !prm.lite && !GANG_BUILD.with(|g| g.get())
 }
 
 thread_local!(static GANG_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
@@ -124,7 +123,7 @@ impl Predictor {
         let bhn = nc.min(12);
 // rules for wiki-style text: not for pixels
         let orc = img.is_none();
-        let pmx = pmx_on(img.is_none());
+        let pmx = pmx_on(&prm, img.is_none());
         // first-layer mixer inputs
         let nin = 1 // order-0
             + 3 * nc + bhn
@@ -144,6 +143,7 @@ impl Predictor {
         // 64 << tbits bytes plus tiers (exp 184: 10 GB per member at tbits 27, all members at once)
         let member = GANG_BUILD.with(|g| g.get());
         let hist_len = 1 << (prm.tbits + 2).min(28);
+        let ord_mask = (0..ctxs.len().min(8)).fold(0u8, |m, i| m | (((ctxs[i] <= 6) as u8) << i));
         let mut p = Predictor {
             buf: Vec::with_capacity(len),
             c0: 1,
@@ -177,6 +177,11 @@ impl Predictor {
             prev_end: 0,
             opened: [0; 16],
             nopen: 0,
+            punc_pos: [0; 2],
+            punc_byte: [0; 2],
+            sent_pos: 0,
+            sent_sp: 0,
+            wiki_pos: 0,
             x86: prm.x86.map(|x64| (crate::model::x86::X86::default(), x64)),
             arm: if prm.arm { Some([0; 4]) } else { None },
             jp: if prm.jpeg { Some(Box::default()) } else { None },
@@ -200,14 +205,14 @@ impl Predictor {
             big: prm.tbits > 24,
             slot: [0; NCMAX],
             sm: crate::cm::statemap::FlatMaps::new(nc, 256, 1023, crate::cm::statemap::state_init),
-            runs: vec![0; hist_len],
+            rh: vec![0; hist_len],
             rmask: hist_len - 1,
-            run: [0; NCMAX],
+            run: [0; NCMAX + 8],
             rsm: crate::cm::statemap::FlatMaps::new(nc, 1041, 1023, |_| 1 << 31),
-            hist: vec![0; hist_len],
-            hb: [0; NCMAX],
+            hb: [0; NCMAX + 8],
             bsm: crate::cm::statemap::FlatMaps::new(bhn, 512, 1023, |_| 1 << 31),
             bhn,
+            ord_mask,
             ctxs,
             img,
             cpos: vec![[0u32; 4]; 256],

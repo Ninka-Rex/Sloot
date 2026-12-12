@@ -75,7 +75,7 @@ cd sloot     && cargo build --release
 cd sloot-gui && cargo build --release
 ```
 
-On Linux the app also needs the X11, Wayland and OpenGL development packages (see `.github/workflows/ci.yml`).
+On Linux the app also needs the X11, Wayland and OpenGL development packages (see `.github/workflows/build.yml`).
 
 ## License
 
