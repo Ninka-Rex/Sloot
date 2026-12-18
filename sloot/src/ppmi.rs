@@ -8,6 +8,66 @@ const NONE: u32 = u32::MAX;
 const LEAF_BIT: u32 = 0x8000_0000;
 const PPM_BASE_SCALE: u32 = 1 << 18; // 262144: floor=1 wastes <0.1% total mass
 
+/// Precomputed `floor(2^32 / d)` for `d in 1..2048`: bit-exact reciprocal for `num < 2^32`.
+static INV32: [u64; 2048] = {
+    let mut t = [0u64; 2048];
+    let mut d = 1usize;
+    while d < 2048 {
+        t[d] = (1u64 << 32) / d as u64;
+        d += 1;
+    }
+    t
+};
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn ord0_scale_avx2(ord0_freq: &[u32; 256], k0: u32, probs: &mut [u32; 256]) -> u32 {
+    use std::arch::x86_64::*;
+    let k0v = _mm256_set1_epi32(k0 as i32);
+    let one = _mm256_set1_epi32(1);
+    let mut totv = _mm256_setzero_si256();
+    let mut i = 0usize;
+    while i < 256 {
+        let f = _mm256_loadu_si256(ord0_freq.as_ptr().add(i) as *const __m256i);
+        let pe = _mm256_srli_epi64::<12>(_mm256_mul_epu32(f, k0v));
+        let fo = _mm256_srli_epi64::<32>(f);
+        let po = _mm256_srli_epi64::<12>(_mm256_mul_epu32(fo, k0v));
+        let v = _mm256_max_epu32(_mm256_blend_epi32::<0xAA>(pe, _mm256_slli_epi64::<32>(po)), one);
+        _mm256_storeu_si256(probs.as_mut_ptr().add(i) as *mut __m256i, v);
+        totv = _mm256_add_epi32(totv, v);
+        i += 8;
+    }
+    let hi = _mm256_extracti128_si256::<1>(totv);
+    let lo = _mm256_castsi256_si128(totv);
+    let s4 = _mm_add_epi32(lo, hi);
+    let s2 = _mm_add_epi32(s4, _mm_srli_si128::<8>(s4));
+    let s1 = _mm_add_epi32(s2, _mm_srli_si128::<4>(s2));
+    _mm_cvtsi128_si32(s1) as u32
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn prefix_sum_avx2(probs: &[u32; 256], cum: &mut [u32; 257]) {
+    use std::arch::x86_64::*;
+    cum[0] = 0;
+    let mut carry = _mm256_setzero_si256();
+    let zero128 = _mm_setzero_si128();
+    let mut i = 0usize;
+    while i < 256 {
+        let v = _mm256_loadu_si256(probs.as_ptr().add(i) as *const __m256i);
+        let s1 = _mm256_add_epi32(v, _mm256_slli_si256::<4>(v));
+        let s2 = _mm256_add_epi32(s1, _mm256_slli_si256::<8>(s1));
+        let lo_sum = _mm_shuffle_epi32::<0xFF>(_mm256_castsi256_si128(s2));
+        let hi_add = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(zero128), lo_sum);
+        let p = _mm256_add_epi32(_mm256_add_epi32(s2, hi_add), carry);
+        _mm256_storeu_si256(cum.as_mut_ptr().add(i + 1) as *mut __m256i, p);
+        let p_hi = _mm256_extracti128_si256::<1>(p);
+        let last = _mm_shuffle_epi32::<0xFF>(p_hi);
+        carry = _mm256_broadcastd_epi32(last);
+        i += 8;
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // Q8 Fixed-Point Log/Exp LUTs for 100% Deterministic Log-Linear Mixing
@@ -20,7 +80,7 @@ fn init_exp2_lut() -> &'static [u32] {
     LUT.get_or_init(|| {
         (0..=2560)
             .map(|i| {
-                let d = (i as i32 - 1024) as f64 / 256.0;
+                let d = (i - 1024) as f64 / 256.0;
                 (2.0f64.powf(d) * 1024.0).round().clamp(1.0, 65536.0) as u32
             })
             .collect()
@@ -293,23 +353,28 @@ impl PpmTrie {
         let mut c_id = min_ctx;
 
         while c_id != NONE && rem > 16 {
-            let c = self.ctxs[c_id as usize];
+            let c = unsafe { *self.ctxs.get_unchecked(c_id as usize) };
+            if c.suffix != NONE {
+                crate::cm::prefetch(unsafe { self.ctxs.as_ptr().add(c.suffix as usize) } as *const u8);
+            }
             if c.num_m1 == 0 {
                 if c.one_freq == 0 {
                     c_id = c.suffix;
                     continue;
                 }
                 let sym = c.one_sym as usize;
-                if self.seen[sym] != tick {
+                if unsafe { *self.seen.get_unchecked(sym) } != tick {
                     if top_ord == 0 {
                         top_ord = c.ord;
                     }
                     let (fb, cb) = Self::bin_idx(&c, prev_sym);
-                    let p_hit = self.bin_summ[fb][cb] as u32;
+                    let p_hit = unsafe { *self.bin_summ.get_unchecked(fb).get_unchecked(cb) } as u32;
                     let mass = ((rem as u64 * p_hit as u64) >> 14) as u32;
-                    self.seen[sym] = tick;
-                    self.vals[sym] = mass;
-                    self.touched[self.ntouched] = sym as u8;
+                    unsafe {
+                        *self.seen.get_unchecked_mut(sym) = tick;
+                        *self.vals.get_unchecked_mut(sym) = mass;
+                        *self.touched.get_unchecked_mut(self.ntouched) = sym as u8;
+                    }
                     self.ntouched += 1;
                     rem = rem.saturating_sub(mass);
                 }
@@ -318,9 +383,9 @@ impl PpmTrie {
                 let off = c.stats_or_succ as usize;
                 let mut unmasked_sum = 0u32;
                 let mut unmasked_cnt = 0u32;
-                let states = &self.slab[off..off + n];
+                let states = unsafe { self.slab.get_unchecked(off..off + n) };
                 for st in states {
-                    if self.seen[st.sym as usize] != tick {
+                    if unsafe { *self.seen.get_unchecked(st.sym as usize) } != tick {
                         unmasked_sum += st.freq as u32;
                         unmasked_cnt += 1;
                     }
@@ -330,7 +395,7 @@ impl PpmTrie {
                         top_ord = c.ord;
                     }
                     let si = Self::see_idx(&c, prev_sym);
-                    let mult = self.see_mult[si] as u32; // Q8 (384 = 1.5 out of +3 hit => 0.5 hit per new symbol)
+                    let mult = unsafe { *self.see_mult.get_unchecked(si) } as u32; // Q8 (384 = 1.5 out of +3 hit => 0.5 hit per new symbol)
                     let esc_num = (unmasked_cnt * mult).max(32);
                     let denom = (unmasked_sum << 8) + esc_num;
                     let esc_share = ((rem as u64 * esc_num as u64) / denom as u64) as u32;
@@ -339,10 +404,12 @@ impl PpmTrie {
                     if unmasked_cnt == 1 {
                         for st in states {
                             let s = st.sym as usize;
-                            if self.seen[s] != tick {
-                                self.seen[s] = tick;
-                                self.vals[s] = sym_budget;
-                                self.touched[self.ntouched] = s as u8;
+                            if unsafe { *self.seen.get_unchecked(s) } != tick {
+                                unsafe {
+                                    *self.seen.get_unchecked_mut(s) = tick;
+                                    *self.vals.get_unchecked_mut(s) = sym_budget;
+                                    *self.touched.get_unchecked_mut(self.ntouched) = s as u8;
+                                }
                                 self.ntouched += 1;
                                 allocated = sym_budget;
                                 break;
@@ -350,16 +417,22 @@ impl PpmTrie {
                         }
                     } else {
                         let d = unmasked_sum as u64;
-                        let inv = ((1u128 << 64) / d as u128) as u64;
+                        let inv = if d < INV32.len() as u64 {
+                            unsafe { *INV32.get_unchecked(d as usize) }
+                        } else {
+                            (1u64 << 32) / d
+                        };
                         for st in states {
                             let s = st.sym as usize;
-                            if self.seen[s] != tick {
+                            if unsafe { *self.seen.get_unchecked(s) } != tick {
                                 let num = sym_budget as u64 * st.freq as u64;
-                                let q = ((num as u128 * inv as u128) >> 64) as u64;
+                                let q = (num * inv) >> 32;
                                 let m = (q + u64::from(num.wrapping_sub(q.wrapping_mul(d)) >= d)) as u32;
-                                self.seen[s] = tick;
-                                self.vals[s] = m;
-                                self.touched[self.ntouched] = s as u8;
+                                unsafe {
+                                    *self.seen.get_unchecked_mut(s) = tick;
+                                    *self.vals.get_unchecked_mut(s) = m;
+                                    *self.touched.get_unchecked_mut(self.ntouched) = s as u8;
+                                }
                                 self.ntouched += 1;
                                 allocated += m;
                             }
@@ -374,25 +447,44 @@ impl PpmTrie {
         // Order 0 distribution over remaining mass `rem`
         let mut unseen_ord0_sum = self.ord0_total;
         for idx in 0..self.ntouched {
-            unseen_ord0_sum -= self.ord0_freq[self.touched[idx] as usize];
+            unseen_ord0_sum -= unsafe { *self.ord0_freq.get_unchecked(*self.touched.get_unchecked(idx) as usize) };
         }
         let k0 = if unseen_ord0_sum > 0 {
             ((rem as u64) << 12) / (unseen_ord0_sum as u64)
         } else {
             0
         };
-        let mut total = 0u32;
-        for i in 0..256 {
-            let v = (((self.ord0_freq[i] as u64 * k0) >> 12) as u32).max(1);
-            probs[i] = v;
-            total += v;
-        }
+        #[cfg(target_arch = "x86_64")]
+        let mut total = if crate::isa::v3() {
+            unsafe { ord0_scale_avx2(&self.ord0_freq, k0 as u32, probs) }
+        } else {
+            let mut t = 0u32;
+            for i in 0..256 {
+                let v = (((self.ord0_freq[i] as u64 * k0) >> 12) as u32).max(1);
+                probs[i] = v;
+                t += v;
+            }
+            t
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let mut total = {
+            let mut t = 0u32;
+            for i in 0..256 {
+                let v = (((self.ord0_freq[i] as u64 * k0) >> 12) as u32).max(1);
+                probs[i] = v;
+                t += v;
+            }
+            t
+        };
         for idx in 0..self.ntouched {
-            let s = self.touched[idx] as usize;
-            let nv = self.vals[s].max(1);
-            total = total - probs[s] + nv;
-            probs[s] = nv;
-            self.vals[s] = 0;
+            let s = unsafe { *self.touched.get_unchecked(idx) } as usize;
+            let nv = unsafe { *self.vals.get_unchecked(s) }.max(1);
+            unsafe {
+                let ps = probs.get_unchecked_mut(s);
+                total = total - *ps + nv;
+                *ps = nv;
+                *self.vals.get_unchecked_mut(s) = 0;
+            }
         }
         (top_ord, total)
     }
@@ -434,7 +526,10 @@ impl PpmTrie {
         let mut found_succ = NONE;
 
         while cur != NONE {
-            let c = self.ctxs[cur as usize];
+            let c = unsafe { *self.ctxs.get_unchecked(cur as usize) };
+            if c.suffix != NONE {
+                crate::cm::prefetch(unsafe { self.ctxs.as_ptr().add(c.suffix as usize) } as *const u8);
+            }
             if c.num_m1 == 0 {
                 if c.one_freq > 0 && c.one_sym == sym {
                     found_id = cur;
@@ -597,6 +692,11 @@ impl Hash2Tab {
     }
 
     #[inline(always)]
+    fn prefetch(&self, h: u64) {
+        crate::cm::prefetch(unsafe { self.slots.as_ptr().add((h as usize) & self.mask) } as *const u8);
+    }
+
+    #[inline(always)]
     fn query(&self, h: u64) -> Option<(u8, u8, u8, u8)> {
         let sl = self.slots[(h as usize) & self.mask];
         let tag = ((h >> 32) as u32) | 1;
@@ -748,7 +848,7 @@ impl Engine {
         }
     }
 
-    fn update_all(&mut self, sym: u8, sym_p_q14: u32, total: u32, ctx_row: usize, cands: &[(u8, [i32; N_AUX]); 14], nc: usize) {
+    fn update_all(&mut self, sym: u8, sym_p_q14: u32, total: u32, ctx_row: usize, cands: &[(u8, [i32; N_AUX]); 14], nc: usize, aux_keys: (u64, u64, u64, u32)) {
         // 1. Deterministic integer SGD update for Q8 log-linear weights: lr * sum f * (y - p)
         let tot = (total as i64).max(1);
         let w = &mut self.weights[ctx_row];
@@ -765,13 +865,9 @@ impl Engine {
             }
         }
 
-        // 2. Aux tables update BEFORE rolling c4/word state
+        // 2. Aux tables update BEFORE rolling c4/word state (keys reused from predict_with_cached_probs)
         let prev = (self.c4 & 0xFF) as u8;
-        let step_tag = if self.in_wdict { (self.w_len as u64).min(7) } else { 0 };
-        let k_wbi = mix64((self.w1 as u64) | (step_tag << 32) | ((self.wcur as u64 & 0xFFFF) << 40));
-        let k_wtri = mix64(((self.w2 as u64) << 32) ^ (self.w1 as u64) ^ (step_tag << 48) ^ ((self.wcur as u64 & 0xFF) << 56));
-        let k_wskip = mix64((self.w2 as u64) ^ ((step_tag + 17) << 32) ^ ((prev as u64) << 40));
-        let k_doc = (self.w1 ^ ((prev as u32) << 24)) as u32;
+        let (k_wbi, k_wtri, k_wskip, k_doc) = aux_keys;
 
         self.wbi.update(k_wbi, sym);
         self.wtri.update(k_wtri, sym);
@@ -791,15 +887,27 @@ impl Engine {
             self.mlen = 0;
             self.mpos = NONE as usize;
         }
-        if pos >= 5 {
-            let h5 = {
-                let s = &self.buf[pos - 4..=pos];
-                let v = (s[0] as u64) | ((s[1] as u64) << 8) | ((s[2] as u64) << 16) | ((s[3] as u64) << 24) | ((s[4] as u64) << 32);
-                mix64(v) as usize & self.ht_mask
-            };
+        let h5_opt = if pos >= 5 {
+            let s = &self.buf[pos - 4..=pos];
+            let v = (s[0] as u64) | ((s[1] as u64) << 8) | ((s[2] as u64) << 16) | ((s[3] as u64) << 24) | ((s[4] as u64) << 32);
+            let h5 = mix64(v) as usize & self.ht_mask;
+            crate::cm::prefetch(unsafe { self.ht5.as_ptr().add(h5) } as *const u8);
+            Some(h5)
+        } else {
+            None
+        };
+        let h9_opt = if pos >= 9 {
+            let a = u64::from_le_bytes(self.buf[pos - 8..pos].try_into().unwrap());
+            let h9 = mix64(a ^ ((sym as u64) * 0x9E37_79B9)) as usize & self.ht_mask;
+            crate::cm::prefetch(unsafe { self.ht9.as_ptr().add(h9) } as *const u8);
+            Some(h9)
+        } else {
+            None
+        };
+        if let Some(h5) = h5_opt {
             if self.mlen < 5 {
                 let cand = self.ht5[h5];
-                if cand != NONE && (cand as usize) + 1 <= pos && pos - (cand as usize) >= 5 {
+                if cand != NONE && (cand as usize) < pos && pos - (cand as usize) >= 5 {
                     let cp = cand as usize;
                     if cp >= 4 && self.buf[cp - 4..=cp] == self.buf[pos - 4..=pos] {
                         self.mpos = cp + 1;
@@ -809,11 +917,7 @@ impl Engine {
             }
             self.ht5[h5] = pos as u32;
         }
-        if pos >= 9 {
-            let h9 = {
-                let a = u64::from_le_bytes(self.buf[pos - 8..pos].try_into().unwrap());
-                mix64(a ^ ((sym as u64) * 0x9E37_79B9)) as usize & self.ht_mask
-            };
+        if let Some(h9) = h9_opt {
             if self.mlen < 9 {
                 let cand = self.ht9[h9];
                 if cand != NONE && (cand as usize) >= 8 && (cand as usize) < pos {
@@ -828,7 +932,7 @@ impl Engine {
         }
 
         // 5. Update rolling word token tracker (aware of `wdict` codes 0x80..0xFF and ASCII words)
-        if sym >= 0x80 && sym <= 0xBF {
+        if (0x80..=0xBF).contains(&sym) {
             // New wdict word starts! Flush previous partial word if any
             if self.w_len > 0 {
                 self.w2 = self.w1;
@@ -887,8 +991,20 @@ impl Engine {
 }
 
 impl Engine {
-    fn predict_with_cached_probs(&mut self, sk_key: u64, mut total: u32) -> (u32, usize, [(u8, [i32; N_AUX]); 14], usize) {
+    fn predict_with_cached_probs(&mut self, sk_key: u64, mut total: u32) -> (u32, usize, [(u8, [i32; N_AUX]); 14], usize, (u64, u64, u64, u32)) {
         let prev = (self.c4 & 0xFF) as u8;
+        let step_tag = if self.in_wdict { (self.w_len as u64).min(7) } else { 0 };
+        let k_wbi = mix64((self.w1 as u64) | (step_tag << 32) | ((self.wcur as u64 & 0xFFFF) << 40));
+        let k_wtri = mix64(((self.w2 as u64) << 32) ^ (self.w1 as u64) ^ (step_tag << 48) ^ ((self.wcur as u64 & 0xFF) << 56));
+        let k_wskip = mix64((self.w2 as u64) ^ ((step_tag + 17) << 32) ^ ((prev as u64) << 40));
+        let k_doc = self.w1 ^ ((prev as u32) << 24);
+        // Prefetch all 5 auxiliary hash tables in parallel before querying them
+        self.wbi.prefetch(k_wbi);
+        self.wtri.prefetch(k_wtri);
+        self.wskip.prefetch(k_wskip);
+        self.skip1.prefetch(sk_key);
+        crate::cm::prefetch(unsafe { self.doc_tab.as_ptr().add((k_doc as usize) & 0xFFFF) } as *const u8);
+
         let after_ws = matches!(prev, b' ' | b'\n' | b'\t' | b'.' | b',' | b'[' | b']' | b'{' | b'}' | 0x80..=0xFF);
         let ctx_row = ((self.in_wdict as usize) << 2) | ((after_ws as usize) << 1) | ((self.mlen >= 6) as usize);
 
@@ -917,12 +1033,6 @@ impl Engine {
             let s = if self.mlen >= 24 { 512 } else { 102 + (self.mlen.min(24) as i32) * 17 };
             push_feat(mb, 0, s);
         }
-
-        let step_tag = if self.in_wdict { (self.w_len as u64).min(7) } else { 0 };
-        let k_wbi = mix64((self.w1 as u64) | (step_tag << 32) | ((self.wcur as u64 & 0xFFFF) << 40));
-        let k_wtri = mix64(((self.w2 as u64) << 32) ^ (self.w1 as u64) ^ (step_tag << 48) ^ ((self.wcur as u64 & 0xFF) << 56));
-        let k_wskip = mix64((self.w2 as u64) ^ ((step_tag + 17) << 32) ^ ((prev as u64) << 40));
-        let k_doc = (self.w1 ^ ((prev as u32) << 24)) as u32;
 
         let mut add_slot2 = |q: Option<(u8, u8, u8, u8)>, fidx: usize| {
             if let Some((s0, c0, s1, c1)) = q {
@@ -974,7 +1084,7 @@ impl Engine {
                 total += *p;
             }
         }
-        (total, ctx_row, cands, nc)
+        (total, ctx_row, cands, nc, (k_wbi, k_wtri, k_wskip, k_doc))
     }
 }
 
@@ -985,6 +1095,7 @@ pub struct PpmIn {
     eng: Engine,
     cum: [u32; 257],
     sk_key: u64,
+    aux_keys: (u64, u64, u64, u32),
     total: u32,
     ctx_row: usize,
     cands: [(u8, [i32; N_AUX]); 14],
@@ -995,7 +1106,7 @@ pub struct PpmIn {
 
 impl PpmIn {
     pub fn new(len: usize) -> Self {
-        Self { eng: Engine::new(len), cum: [0; 257], sk_key: 0, total: 1, ctx_row: 0, cands: [(0, [0; N_AUX]); 14], nc: 0, top_ord: 0, ready: false }
+        Self { eng: Engine::new(len), cum: [0; 257], sk_key: 0, aux_keys: (0, 0, 0, 0), total: 1, ctx_row: 0, cands: [(0, [0; N_AUX]); 14], nc: 0, top_ord: 0, ready: false }
     }
 
     fn begin_byte(&mut self) {
@@ -1003,11 +1114,18 @@ impl PpmIn {
         let (top_ord, base_total) = self.eng.ppm.collect(self.eng.min_ctx, prev, &mut self.eng.probs);
         self.top_ord = top_ord;
         self.sk_key = self.eng.skip_key(self.top_ord);
-        let (total, ctx_row, cands, nc) = self.eng.predict_with_cached_probs(self.sk_key, base_total);
+        let (total, ctx_row, cands, nc, aux_keys) = self.eng.predict_with_cached_probs(self.sk_key, base_total);
         self.total = total;
         self.ctx_row = ctx_row;
         self.cands = cands;
         self.nc = nc;
+        self.aux_keys = aux_keys;
+        #[cfg(target_arch = "x86_64")]
+        if crate::isa::v3() {
+            unsafe { prefix_sum_avx2(&self.eng.probs, &mut self.cum) };
+            self.ready = true;
+            return;
+        }
         let mut a = 0u32;
         for i in 0..256 {
             self.cum[i] = a;
@@ -1018,6 +1136,7 @@ impl PpmIn {
     }
 
     /// 12-bit probability that the next bit is a 1: `c0` is the partial byte with its leading 1, `bp` the bit position.
+    #[inline(always)]
     pub fn p12(&mut self, c0: u32, bp: u32) -> i32 {
         if !self.ready {
             self.begin_byte();
@@ -1025,9 +1144,17 @@ impl PpmIn {
         let w = 256usize >> bp;
         let lo = ((c0 as usize) & ((1usize << bp) - 1)) * w;
         let half = w >> 1;
-        let m1 = (self.cum[lo + w] - self.cum[lo + half]) as u64;
-        let tot = (self.cum[lo + w] - self.cum[lo]) as u64;
-        ((m1 * 4096 / tot.max(1)) as i32).clamp(1, 4095)
+        let (c_hi, c_mid, c_lo) = unsafe {
+            (*self.cum.get_unchecked(lo + w), *self.cum.get_unchecked(lo + half), *self.cum.get_unchecked(lo))
+        };
+        let m1 = c_hi - c_mid;
+        let tot = c_hi - c_lo;
+        let q = if tot < (1u32 << 20) {
+            (m1 << 12) / tot.max(1)
+        } else {
+            ((m1 as u64 * 4096) / tot as u64) as u32
+        };
+        (q as i32).clamp(1, 4095)
     }
 
     /// Order of the highest context that had symbols for this byte (0 if none): large = a long, usually deterministic match.
@@ -1041,7 +1168,7 @@ impl PpmIn {
         }
         let sym_p_q14 = (self.eng.probs[sym as usize] >> 4).clamp(1, 16383);
         self.eng.step_skip_update(self.sk_key, sym);
-        self.eng.update_all(sym, sym_p_q14, self.total, self.ctx_row, &self.cands, self.nc);
+        self.eng.update_all(sym, sym_p_q14, self.total, self.ctx_row, &self.cands, self.nc, self.aux_keys);
         self.ready = false;
     }
 }

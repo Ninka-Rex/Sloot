@@ -41,6 +41,9 @@ pub mod type1;
 pub mod wav;
 pub mod flac;
 pub mod zstd;
+pub mod jbig2;
+pub mod palmdoc;
+pub mod gitdelta;
 
 pub use exe::{arm64_bl, x86_rel};
 use exe::{pe_code_ranges, swap_words};
@@ -158,32 +161,56 @@ let m = crate::knobs::cfg().unpack_limit;
 // what it holds, across all its workers, and past `scan_cap` it stops opening streams: the rest of the data stays
 // packed, which is always correct. (A file that comes near the cap is not a normal one; with it, which streams are
 // opened can depend on how the workers happened to run. The archive is valid either way.)
+//
+// The count belongs to one outermost scan (one file, with the scans of the files found inside it): files unwrapped
+// side by side each have their own. (It was one count for the whole process, cleared only when no scan was running:
+// with four files always in progress it added up over the whole batch, and 30 PDFs of 20 MB of text each kept 9 MB
+// packed under threads=1, +4.9 %.)
 
-/// Unpacked bytes the scan in progress holds, over all its workers.
-static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// How many scans are running inside each other (a scan of the contents of a file found in a file).
-static SCAN_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Unpacked bytes held by the scan this thread works for, over all its workers (`ScanGuard`).
+type Held = std::sync::Arc<std::sync::atomic::AtomicU64>;
+
+thread_local! {
+    static HELD: std::cell::RefCell<Option<Held>> = const { std::cell::RefCell::new(None) };
+}
+/// The cap's message is given once per run.
 static CAP_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Counts the scans in progress, and clears `HELD` when the outermost one is done.
-struct ScanGuard;
+/// A scan in progress on this thread: the outermost one starts a count of its own; a scan inside it (of the contents
+/// of a file found in the file) adds to the same count.
+struct ScanGuard {
+    held: Held,
+    outer: bool,
+}
 
 impl ScanGuard {
     fn enter() -> Self {
-        use std::sync::atomic::Ordering::SeqCst;
-        if SCAN_DEPTH.fetch_add(1, SeqCst) == 0 {
-            HELD.store(0, SeqCst);
-            CAP_TOLD.store(false, SeqCst);
-        }
-        ScanGuard
+        HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            match &*h {
+                Some(held) => ScanGuard { held: held.clone(), outer: false },
+                None => {
+                    let held = Held::default();
+                    *h = Some(held.clone());
+                    ScanGuard { held, outer: true }
+                }
+            }
+        })
+    }
+
+    /// Run `f` (on a worker thread) as part of this scan: what it finds counts here.
+    fn work<R>(&self, f: impl FnOnce() -> R) -> R {
+        let before = HELD.with(|h| h.borrow_mut().replace(self.held.clone()));
+        let r = f();
+        HELD.with(|h| *h.borrow_mut() = before);
+        r
     }
 }
 
 impl Drop for ScanGuard {
     fn drop(&mut self) {
-        use std::sync::atomic::Ordering::SeqCst;
-        if SCAN_DEPTH.fetch_sub(1, SeqCst) == 1 {
-            HELD.store(0, SeqCst);
+        if self.outer {
+            HELD.with(|h| *h.borrow_mut() = None);
         }
     }
 }
@@ -201,14 +228,14 @@ fn scan_cap(len: usize) -> u64 {
 /// (`scan_cap`, taken once per scan: this runs at every byte, on every worker). Nothing found since: the shared
 /// figure is only read. (Each call took the live memory budget's lock and added to the shared figure: 20 workers
 /// scanning 47 MB took 9 s where one took 2.)
-fn held_too_much(out: &[Seg], counted: &mut usize, cap: u64) -> bool {
+fn held_too_much(held: &Held, out: &[Seg], counted: &mut usize, cap: u64) -> bool {
     use std::sync::atomic::Ordering::{Relaxed, SeqCst};
     let held = if *counted == out.len() {
-        HELD.load(Relaxed)
+        held.load(Relaxed)
     } else {
         let new: u64 = out[*counted..].iter().map(|s| s.plain.len() as u64).sum();
         *counted = out.len();
-        HELD.fetch_add(new, SeqCst) + new
+        held.fetch_add(new, SeqCst) + new
     };
     let over = held > cap;
     if over && !CAP_TOLD.swap(true, SeqCst) {
@@ -445,6 +472,15 @@ fn rebuild_once(plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
         // kind inside, so a crafted chain cannot recurse until the stack runs out)
         35 if recon.get(1) == Some(&35) => Err(()),
         35 => rebuild(&crate::precomp::pdfpath::unwrap(plain).ok_or(())?, &recon[1..]),
+        // git pack delta (exp 332): the delta from its instructions and inserted bytes, then the zlib or deflate
+        // stream it wraps (only those: never another wrapper)
+        45 => {
+            let (delta, inner) = crate::precomp::gitdelta::unwrap(plain, &recon[1..]).ok_or(())?;
+            if !matches!(inner.first(), Some(0) | Some(1)) {
+                return Err(());
+            }
+            rebuild(&delta, inner)
+        }
         0 => redeflate::rebuild(plain, &recon[1..]),
         1 => rebuild_zlib(plain, &recon[1..]),
         2 => {
@@ -473,6 +509,7 @@ fn rebuild_once(plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
         40 => crate::precomp::relzma::rebuild(plain, recon),
         41 => crate::precomp::csvcol::rebuild(plain, recon).ok_or(()),
         43 => crate::precomp::zstd::rebuild(plain, recon),
+        44 => crate::precomp::palmdoc::rebuild(plain, recon).ok_or(()),
         25 => crate::precomp::raster::aiff_rebuild(plain, recon).ok_or(()),
         26 => crate::precomp::gif::rebuild(plain, recon).ok_or(()),
         28 => crate::precomp::mcbits::rebuild(plain, recon).ok_or(()),
@@ -721,7 +758,12 @@ fn worth_expanding_est(raw: &[u8], plain: &[u8], recon: &[u8], hint: Option<(u32
         p.lite = true;
         crate::cm::code_length(d, p)
     };
-    let c = |d: &[u8], img: Option<(u32, u8)>| -> f64 { crate::progress::quiet(|| c_est(d, img)) };
+    // preparing a batch, the trials do not wait for the coders' slots either (`archive::unslotted`); the flag is per
+    // thread, so the trials run on a second thread below take it from here. Inside a block's coding they count with
+    // the coders as before
+    let un = crate::archive::in_unslotted();
+    let free = |g: &dyn Fn() -> f64| -> f64 { if un { crate::archive::unslotted(g) } else { g() } };
+    let c = |d: &[u8], img: Option<(u32, u8)>| -> f64 { crate::progress::quiet(|| free(&|| c_est(d, img))) };
     // Fast prefilter for the main model: only invoke the expensive single-threaded lite CM estimator in the
     // 0.85..=1.15 borderline ratio band so large PDF/compressed expansions do not stall at 1 core.
     if fast == 0 && lz == 0 && plain.len() >= (16 << 10) {
@@ -730,7 +772,7 @@ fn worth_expanding_est(raw: &[u8], plain: &[u8], recon: &[u8], hint: Option<(u32
                 return 0;
             }
             let im = img.filter(|&(st, ch)| st > 0 && (1..=4).contains(&ch)).map(|(st, ch)| (st as usize, ch as usize));
-            crate::progress::quiet(|| crate::fast::compress(d, 1, im).1.len())
+            crate::progress::quiet(|| free(&|| crate::fast::compress(d, 1, im).1.len() as f64)) as usize
         };
         let (fa, fb) = std::thread::scope(|sc| {
             let h = crate::knobs::paced(sc.spawn(|| f_est(&raw[..rw], None)));
@@ -814,6 +856,13 @@ pub fn find_r(data: &[u8], report: bool) -> Vec<Seg> {
             }
         }
     }
+    // git pack deltas: instructions to the recipe, inserted bytes to the plain (kind 45 wraps the segment, exp 332)
+    for s in segs.iter_mut().filter(|s| s.hint.is_none()) {
+        if let Some((p, r)) = crate::precomp::gitdelta::wrap(&s.plain, &s.recon) {
+            s.plain = p;
+            s.recon = r;
+        }
+    }
     segs
 }
 
@@ -833,7 +882,7 @@ fn scan_all(data: &[u8], code: &[(usize, usize, u32, u8)], report: bool) -> Vec<
 /// `scan_all` with the chunk size given.
 #[allow(non_snake_case)]
 fn scan_chunks(data: &[u8], code: &[(usize, usize, u32, u8)], report: bool, CH: usize) -> Vec<Seg> {
-    let _guard = ScanGuard::enter();
+    let guard = ScanGuard::enter();
     let n = data.len();
     let threads = crate::knobs::threads();
     let mut out = Vec::new();
@@ -846,7 +895,7 @@ fn scan_chunks(data: &[u8], code: &[(usize, usize, u32, u8)], report: bool, CH: 
     let chunks = n.div_ceil(CH);
     let mut res: Vec<(Vec<Seg>, usize)> = crate::archive::par_map(chunks, threads, |k| {
         let mut o = Vec::new();
-        let e = scan(data, code, k * CH, ((k + 1) * CH).min(n), &mut o, report, (nocap, xz));
+        let e = guard.work(|| scan(data, code, k * CH, ((k + 1) * CH).min(n), &mut o, report, (nocap, xz)));
         (o, e)
     });
     let mut i = 0;
@@ -932,13 +981,15 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
     let mut pending_lzma: Vec<crate::precomp::sevenz::LzmaSeg> = Vec::new();
     let mut counted = out.len();
     let cap = scan_cap(n);
+    // (a scan without a `ScanGuard` around it, which `scan_chunks` always puts there, counts for itself)
+    let held = HELD.with(|h| h.borrow().clone()).unwrap_or_default();
     let mut b64_rejected = crate::precomp::b64::Rejected::default();
     let mut mp3_rejected = crate::precomp::mp3::Rejected::default();
     let mut jpeg_rejected = crate::precomp::jpeg::Rejected::default();
     let mut pym_rejected = crate::precomp::pym::Rejected::default();
     let mut zlib_rejected = ZlibRejected::default();
     while i + 8 <= n && (i < stop || !pending_lzma.is_empty()) {
-        if held_too_much(out, &mut counted, cap) {
+        if held_too_much(&held, out, &mut counted, cap) {
             return n;
         }
         if i >= stop {
@@ -1074,6 +1125,15 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
                 continue;
             }
         }
+        // JBIG2 generic region (exp 316): a unit of its own (copied as it is), for the bilevel coder
+        // (not under the LZ profiles: decoding and checking a page costs ~0.1 s per 10 Mpx)
+        if crate::precomp::jbig2::maybe(w) && crate::knobs::cfg().lz.is_none() {
+            if let Some(used) = crate::precomp::jbig2::region_len(w) {
+                out.push(Seg { pos: i, clen: used, plain: w[..used].to_vec(), recon: vec![3], hint: Some((0, crate::bilevel::JBIG2)) });
+                i += used;
+                continue;
+            }
+        }
         // Zstandard frame(s) (kind 43): bit-exact decode + columnar sequence recon
         if w[0] == 0x28 && w[1] == 0xB5 && w[2] == 0x2F && w[3] == 0xFD {
             if let Some((used, plain, recon)) = crate::precomp::zstd::analyse(w, i == 0) {
@@ -1112,6 +1172,16 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
                 out.push(Seg { pos: i + off, clen: len, plain, recon, hint: None });
                 i += off + len;
                 continue;
+            }
+        }
+        // Mobipocket / PalmDOC e-book: its text records as their text (kind 44, exp 317)
+        if w.len() > 86 && (w[60..68] == *b"BOOKMOBI" || w[60..68] == *b"TEXtREAd") {
+            if let Some((off, len, plain, recon)) = crate::precomp::palmdoc::analyse(w) {
+                if len >= MIN_CLEN {
+                    out.push(Seg { pos: i + off, clen: len, plain, recon, hint: None });
+                    i += off + len;
+                    continue;
+                }
             }
         }
         // Photoshop: PackBits channels -> raw rows (kind 31), one segment per channel block
@@ -1422,15 +1492,35 @@ mod bomb_tests {
 
     #[test]
     fn the_guard_counts_what_workers_found_once() {
+        use std::sync::atomic::Ordering::SeqCst;
         let seg = |n: usize| Seg { pos: 0, clen: 30, plain: vec![0; n], recon: Vec::new(), hint: None };
-        let _g = ScanGuard::enter();
+        let g = ScanGuard::enter();
         let out = vec![seg(1000), seg(2000)];
         let mut counted = 0;
-        assert!(!held_too_much(&out, &mut counted, scan_cap(1 << 20)));
+        assert!(!held_too_much(&g.held, &out, &mut counted, scan_cap(1 << 20)));
         assert_eq!(counted, 2);
-        let before = HELD.load(std::sync::atomic::Ordering::SeqCst);
-        assert!(!held_too_much(&out, &mut counted, scan_cap(1 << 20)));
-        assert_eq!(HELD.load(std::sync::atomic::Ordering::SeqCst), before, "nothing new, nothing added");
+        assert_eq!(g.held.load(SeqCst), 3000);
+        assert!(!held_too_much(&g.held, &out, &mut counted, scan_cap(1 << 20)));
+        assert_eq!(g.held.load(SeqCst), 3000, "nothing new, nothing added");
+        // a scan inside it, and a worker of it on another thread, add to the same count
+        {
+            let inner = ScanGuard::enter();
+            assert!(!inner.outer && std::sync::Arc::ptr_eq(&inner.held, &g.held));
+        }
+        let worker = std::thread::scope(|s| s.spawn(|| g.work(|| HELD.with(|h| h.borrow().clone()))).join().unwrap());
+        assert!(worker.is_some_and(|h| std::sync::Arc::ptr_eq(&h, &g.held)));
+    }
+
+    /// Scans side by side (files unwrapped at the same time) do not add to each other's count.
+    #[test]
+    fn scans_on_other_threads_have_their_own_count() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let g = ScanGuard::enter();
+        g.held.store(1 << 40, SeqCst);
+        let other = std::thread::scope(|s| s.spawn(|| ScanGuard::enter().held.load(SeqCst)).join().unwrap());
+        assert_eq!(other, 0);
+        drop(g);
+        assert!(HELD.with(|h| h.borrow().is_none()), "the outermost guard leaves nothing behind");
     }
 }
 

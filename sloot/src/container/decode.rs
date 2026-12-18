@@ -70,10 +70,11 @@ pub(super) fn decode_defl(s: &Stream) -> Result<Vec<u8>, String> {
     crate::progress::resized(s.raw_len, a.raw_len.saturating_add(b.raw_len).saturating_add(c.raw_len).saturating_add(ist.iter().fold(0u64, |t, s| t.saturating_add(s.raw_len))));
     let d = depth();
     let (main, plains, recons, imgs) = std::thread::scope(|sc| {
-        let ha = crate::knobs::paced(sc.spawn(crate::progress::carry(|| at_depth(d, || decode_stream(&a)))));
-        let hc = crate::knobs::paced(sc.spawn(crate::progress::carry(|| at_depth(d, || decode_stream(&c)))));
-        let hi: Vec<_> = ist.iter().map(|s| crate::knobs::paced(sc.spawn(crate::progress::carry(move || at_depth(d, || decode_stream(s)))))).collect();
+        let ha = crate::knobs::paced(sc.spawn(crate::progress::carry(part(|| at_depth(d, || decode_stream(&a))))));
+        let hc = crate::knobs::paced(sc.spawn(crate::progress::carry(part(|| at_depth(d, || decode_stream(&c))))));
+        let hi: Vec<_> = ist.iter().map(|s| crate::knobs::paced(sc.spawn(crate::progress::carry(part(move || at_depth(d, || decode_stream(s))))))).collect();
         let b = decode_stream(&b);
+        let _lent = crate::archive::lend_work_slot();
         (ha.join().unwrap(), b, hc.join().unwrap(), hi.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>())
     });
     let (main, plains, recons) = (main?, plains?, recons?);
@@ -157,6 +158,7 @@ fn fast_name(params: &[u8]) -> String {
         Some(0xF0) => "-font",
         Some(0x43) => "-text",
         Some(0x4E) => "-numbers",
+        Some(0x50) => "-pdftext",
         Some(0x57) => "-worddict",
         _ => "",
     };
@@ -237,6 +239,7 @@ pub fn leaves(s: &Stream, role: &str, out: &mut Vec<(String, String, u64, usize)
         M_BROT => out.push((role.into(), "brotli".into(), s.raw_len, s.payload.len())),
         M_LZMA => out.push((role.into(), "lzma".into(), s.raw_len, s.payload.len())),
         M_PIX => out.push((role.into(), "samples".into(), s.raw_len, s.payload.len())),
+        M_BILEVEL => out.push((role.into(), "bilevel".into(), s.raw_len, s.payload.len())),
         M_FSTAG => out.push((role.into(), format!("{}x{}", fast_name(&s.params), s.params.get(7).copied().unwrap_or(0)), s.raw_len, s.payload.len())),
         M_PPM => out.push((role.into(), "ppm".into(), s.raw_len, s.payload.len())),
         M_BWT => out.push((role.into(), "bwt".into(), s.raw_len, s.payload.len())),
@@ -269,7 +272,7 @@ pub fn decode_stream(s: &Stream) -> Result<Vec<u8>, String> {
     // past the end of the data (a coder reads zeros there) until the memory ran out. The big-text fork uses the same
     // coder, and the BWT codes at least one decision a byte with one, so the bound holds for them too; before, their
     // decoders reserved what the header claimed (`Vec::with_capacity`, `vec![0; n]`) and a damaged size aborted.
-    if matches!(s.method, M_CM | M_GANG | M_FAST | M_FSTAG | M_BWT) && s.raw_len > (s.payload.len() as u64 + 64) << 22 {
+    if matches!(s.method, M_CM | M_GANG | M_FAST | M_FSTAG | M_BWT | M_BILEVEL) && s.raw_len > (s.payload.len() as u64 + 64) << 22 {
         return Err("damaged stream: its size does not fit its data".into());
     }
     let out = match s.method {
@@ -293,6 +296,7 @@ pub fn decode_stream(s: &Stream) -> Result<Vec<u8>, String> {
         M_BROT => super::brotli_unpack(&s.payload, s.raw_len as usize)?,
         M_LZMA => super::lzma_unpack(&s.params, &s.payload, s.raw_len as usize)?,
         M_PIX => crate::pix::decompress(&s.params, &s.payload, s.raw_len as usize)?,
+        M_BILEVEL => crate::bilevel::decompress(&s.params, &s.payload, s.raw_len as usize)?,
         M_FSTAG => {
             crate::archive::with_extra(crate::fast::stag_mem_params(&s.params, s.raw_len as usize), || crate::fast::stag_decompress(&s.params, &s.payload, s.raw_len as usize))?
         }
@@ -372,6 +376,12 @@ pub(super) fn cm_params(params: &[u8]) -> Result<Params, String> {
             crate::model::MIN_MODEL_REV,
             MODEL_REV
         ));
+    }
+    // rev 33 (sloot 0.1.5 and 0.1.6) ran the PPM input in the mixer when the archive's knob `ppm_mixer` was set (the
+    // app's "Extra text predictor"). Rev 34 made that model integer only, so such a stream can no longer be decoded
+    // exactly: refused, rather than unpacked wrong
+    if params[0] == 33 && crate::header::parse(&crate::knobs::config_now().knobs).is_ok_and(|v| v.iter().any(|(k, v)| k == "ppm_mixer" && *v != 0)) {
+        return Err("this stream was made by sloot 0.1.5 or 0.1.6 with ppm_mixer=1 (Extra text predictor); unpack it with sloot 0.1.6".into());
     }
     let img = if params.len() >= 8 {
         Some((u32::from_le_bytes(params[4..8].try_into().unwrap()), params[3]))

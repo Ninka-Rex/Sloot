@@ -546,11 +546,7 @@ impl More {
         ui.end_row();
         ui.label("Split into parts:");
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("new-split").selected_text(SPLITS[self.split.min(SPLITS.len() - 1)].0).width(W_SPLIT).show_ui(ui, |ui| {
-                for (i, (label, _)) in SPLITS.iter().enumerate() {
-                    ui.selectable_value(&mut self.split, i, *label);
-                }
-            });
+            style::index_combo(ui, "new-split", SPLITS[self.split.min(SPLITS.len() - 1)].0, W_SPLIT, &mut self.split, SPLITS.iter().map(|s| s.0));
             if SPLITS.get(self.split).is_some_and(|s| s.1 == CUSTOM) {
                 ui.add(egui::DragValue::new(&mut self.split_mb).range(1..=16_000_000).suffix(" MB"));
             }

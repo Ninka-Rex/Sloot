@@ -44,6 +44,7 @@ src/
 ├── container/         mod.rs picks methods and checks them; decode.rs reverses them
 ├── lz.rs ppm.rs bwt.rs   engines of the lighter profiles
 ├── pix.rs             sample coder: pixels and audio under fastest
+├── bilevel.rs         black-and-white pages: the JBIG2 regions of scanned PDFs (precomp/jbig2.rs)
 ├── fast/              the light and medium context mixers (medium, high)
 │   ├── mod.rs         stream format and entry points
 │   ├── model.rs contexts.rs predict.rs mixer.rs   the model

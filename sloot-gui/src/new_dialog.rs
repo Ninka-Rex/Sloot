@@ -403,7 +403,7 @@ impl NewArchive {
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
         };
-        n.apply(&s.last());
+        n.apply(&s.last);
         n.add(inputs);
         if n.output.is_empty() && !s.last_dir.is_empty() {
             n.output = PathBuf::from(&s.last_dir).join(format!("archive.{}", archive::EXT)).display().to_string();
@@ -806,10 +806,7 @@ impl NewArchive {
                 let gap = ui.spacing().item_spacing.x;
                 let row_h = ui.spacing().interact_size.y;
                 let field_w = (ui.available_width() - btn_w - gap).max(120.0);
-                let r = ui.add_sized([field_w, row_h], egui::TextEdit::singleline(&mut self.output));
-                if r.changed() {
-                    self.out_touched = true;
-                }
+                self.out_touched |= ui.add_sized([field_w, row_h], egui::TextEdit::singleline(&mut self.output)).changed();
                 if ui.add_sized([btn_w, row_h], egui::Button::new(btn_label)).on_hover_text(tip).clicked() {
                     self.browse_output();
                 }
@@ -933,9 +930,7 @@ impl NewArchive {
             let lw = text_w(name);
             let rest = full - lw - gap;
             ui.horizontal(|ui| {
-                ui.allocate_ui_with_layout(egui::vec2(lw, ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.label(name);
-                });
+                style::row_cell(ui, lw, |ui| ui.label(name));
                 add(ui, rest);
             });
         };
@@ -954,18 +949,7 @@ impl NewArchive {
         row(ui, "Compression:", &mut |ui, w| {
             let full_label = cli::PROFILES[self.profile].1;
             let current = Self::profile_short(full_label);
-            egui::ComboBox::from_id_salt("new-profile")
-                .selected_text(current)
-                .width(w)
-                .show_ui(ui, |ui| {
-                    for (i, p) in cli::PROFILES.iter().enumerate() {
-                        if ui.selectable_label(i == self.profile, p.1).clicked() {
-                            self.profile = i;
-                        }
-                    }
-                })
-                .response
-                .on_hover_text(full_label);
+            style::index_combo(ui, "new-profile", current, w, &mut self.profile, cli::PROFILES.iter().map(|p| p.1)).on_hover_text(full_label);
         });
 
         let mut what = "";
@@ -1001,13 +985,7 @@ impl NewArchive {
         let has_pw = !self.password.is_empty();
         row(ui, "Encryption:", &mut |ui, w| {
             ui.add_enabled_ui(has_pw, |ui| {
-                egui::ComboBox::from_id_salt("new-cipher").selected_text(CIPHERS[self.cipher].0).width(w).show_ui(ui, |ui| {
-                    for (i, c) in CIPHERS.iter().enumerate() {
-                        if ui.selectable_label(i == self.cipher, c.0).clicked() {
-                            self.cipher = i;
-                        }
-                    }
-                });
+                style::index_combo(ui, "new-cipher", CIPHERS[self.cipher].0, w, &mut self.cipher, CIPHERS.iter().map(|c| c.0));
             });
         });
         ui.horizontal(|ui| {
@@ -1017,26 +995,14 @@ impl NewArchive {
         });
 
         row(ui, "Recovery:", &mut |ui, w| {
-            egui::ComboBox::from_id_salt("new-rr")
-                .selected_text(RECOVERY[self.recovery].0)
-                .width(rw)
-                .show_ui(ui, |ui| {
-                    for (i, r) in RECOVERY.iter().enumerate() {
-                        if ui.selectable_label(i == self.recovery, r.0).clicked() {
-                            self.recovery = i;
-                        }
-                    }
-                })
-                .response
+            style::index_combo(ui, "new-rr", RECOVERY[self.recovery].0, rw, &mut self.recovery, RECOVERY.iter().map(|r| r.0))
                 .on_hover_text("Recovery record: extra parity bytes to repair a damaged archive");
             self.comment_button(ui, w - rw - gap);
         });
         ui.add_space(group_gap);
 
         ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(egui::vec2(text_w("CPU:"), ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label("CPU:").on_hover_text("CPU priority for packing");
-            });
+            style::row_cell(ui, text_w("CPU:"), |ui| ui.label("CPU:").on_hover_text("CPU priority for packing"));
             let &(shown, _, tip) = PRIORITIES.iter().find(|p| p.1 == self.priority).unwrap_or(&PRIORITIES[0]);
             let resp = egui::ComboBox::from_id_salt("new-priority")
                 .selected_text(shown)
@@ -1057,9 +1023,7 @@ impl NewArchive {
             if !tip.is_empty() {
                 resp.on_hover_text(tip);
             }
-            ui.allocate_ui_with_layout(egui::vec2(text_w("Cores:"), ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label("Cores:");
-            });
+            style::row_cell(ui, text_w("Cores:"), |ui| ui.label("Cores:"));
             self.cores_combo(ui, self.cores_w);
         });
 
@@ -1275,14 +1239,14 @@ impl NewArchive {
                 self.excluded.push(p);
             }
         }
-        if let Some(p) = act.open {
-            if !self.open.remove(&p) {
-                if !self.kids.contains_key(&p) {
-                    let list = read_folder(&p);
-                    self.kids.insert(p.clone(), list);
-                }
-                self.open.insert(p);
+        if let Some(p) = act.open
+            && !self.open.remove(&p)
+        {
+            if !self.kids.contains_key(&p) {
+                let list = read_folder(&p);
+                self.kids.insert(p.clone(), list);
             }
+            self.open.insert(p);
         }
     }
 
@@ -1597,16 +1561,17 @@ impl NewArchive {
             kn += &format!("threads={}", self.threads);
         }
         let key = format!("{pname}|{kn}|{}", self.cores);
-        if key != self.mem_key && self.mem_rx.is_none() {
-            if let Some(exe) = self.exe.clone() {
-                let (tx, rx) = channel();
-                let (k2, p, cores) = (key.clone(), pname.to_string(), self.cores.clone());
-                std::thread::spawn(move || {
-                    let _ = tx.send((k2, mem_estimate(&exe, &p, &kn, &cores)));
-                });
-                self.mem_rx = Some(rx);
-                self.mem_key = key;
-            }
+        if key != self.mem_key
+            && self.mem_rx.is_none()
+            && let Some(exe) = self.exe.clone()
+        {
+            let (tx, rx) = channel();
+            let (k2, p, cores) = (key.clone(), pname.to_string(), self.cores.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send((k2, mem_estimate(&exe, &p, &kn, &cores)));
+            });
+            self.mem_rx = Some(rx);
+            self.mem_key = key;
         }
         if self.mem_rx.is_some() || self.count_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
@@ -1690,13 +1655,12 @@ impl NewArchive {
                     let mut on = user.is_some();
                     let mut val = user.unwrap_or(base);
                     let used = d.profiles.contains(&pname);
-                    let tick = ui
-                        .allocate_ui_with_layout(egui::vec2(name_w, ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.set_min_width(name_w);
-                            ui.checkbox(&mut on, d.label).on_hover_text(format!("{}\n\nKnob: {}", d.help, d.name)).changed()
-                        })
-                        .inner;
-                    ui.allocate_ui_with_layout(egui::vec2(value_w, ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let tick = style::row_cell(ui, name_w, |ui| {
+                        ui.set_min_width(name_w);
+                        ui.checkbox(&mut on, d.label).on_hover_text(format!("{}\n\nKnob: {}", d.help, d.name)).changed()
+                    })
+                    .inner;
+                    style::row_cell(ui, value_w, |ui| {
                         ui.set_min_width(value_w);
                         ui.add_enabled_ui(on, |ui| match d.kind {
                             Kind::Flag => {
@@ -1760,7 +1724,15 @@ mod layout_tests {
         })
     }
 
-    fn inputs(tag: &str, n: usize) -> (PathBuf, Vec<PathBuf>) {
+    /// A test's folder, removed when the test ends (a failed assert too: they piled up in the temp folder).
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn inputs(tag: &str, n: usize) -> (TempDir, Vec<PathBuf>) {
         let d = std::env::temp_dir().join(format!("sloot-gui-layout-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("a folder with a longer name")).unwrap();
@@ -1770,7 +1742,7 @@ mod layout_tests {
             std::fs::write(&f, b"x").unwrap();
             v.push(f);
         }
-        (d, v)
+        (TempDir(d), v)
     }
 
     const TABS: [Tab; 4] = [Tab::General, Tab::Files, Tab::Archive, Tab::Advanced];
@@ -1778,7 +1750,7 @@ mod layout_tests {
     #[test]
     fn every_tab_fits_the_window_width() {
         let ctx = testing::ctx();
-        let (dir, list) = inputs("wide", 4);
+        let (_dir, list) = inputs("wide", 4);
         let mut n = NewArchive::new(&Settings::default(), list, None);
         // every row that can show: passwords that differ, the memory row, the one-kind-of-core note, a bad date,
         // versions, separate archives, a part size typed, files deleted, the computer shut down, every knob
@@ -1799,7 +1771,6 @@ mod layout_tests {
             let s = page(&ctx, &mut n, tab);
             assert!(s.x <= PAGE_W + 0.5, "the empty {tab:?} tab is {:.0} wide", s.x);
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The window less its tab bar, its buttons and the panels' margins (measured on screen: 100).
@@ -1813,7 +1784,7 @@ mod layout_tests {
         use crate::new_more::DateName;
         let ctx = testing::ctx();
         let room = WINDOW_H - CHROME;
-        let (dir, list) = inputs("tall", 12);
+        let (_dir, list) = inputs("tall", 12);
         for k in 0..30 {
             std::fs::write(list[0].join(format!("inside {k}.txt")), b"x").unwrap();
         }
@@ -1848,7 +1819,6 @@ mod layout_tests {
                 }
             }
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The Archive tab, with every row it can show, needs no scrolling.
@@ -1935,14 +1905,13 @@ mod layout_tests {
     fn bottom_bar_keeps_its_own_height() {
         let ctx = testing::ctx();
         let mut settings = Settings::default();
-        let (dir, list) = inputs("bar", 2);
+        let (_dir, list) = inputs("bar", 2);
         let mut n = NewArchive::new(&settings, list, None);
         n.mem = Some(MemEstimate { run: 64 << 20, run_unpack: 64 << 20, least: 16 << 20, cores: 8 });
         testing::frames(&ctx, WINDOW_W, WINDOW_H, |ui| {
             let mut outcome = Outcome::Open;
             n.panels(ui, &mut settings, &mut outcome);
         });
-        std::fs::remove_dir_all(&dir).unwrap();
         assert!(n.page_h >= WINDOW_H - CHROME - 20.0, "central page got squeezed to {:.0}", n.page_h);
     }
 }

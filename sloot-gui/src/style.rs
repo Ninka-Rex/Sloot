@@ -211,6 +211,34 @@ pub fn choice_width<'a>(ui: &egui::Ui, texts: impl IntoIterator<Item = &'a str>)
     (widest + 2.0 * s.button_padding.x + s.icon_width + s.icon_spacing).ceil()
 }
 
+/// A combo box of `labels` that sets `value` to the index of the one picked; `shown` is what the closed box says.
+pub fn index_combo<'a>(ui: &mut egui::Ui, id: &str, shown: &str, width: f32, value: &mut usize, labels: impl IntoIterator<Item = &'a str>) -> egui::Response {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(shown)
+        .width(width)
+        .show_ui(ui, |ui| {
+            for (i, label) in labels.into_iter().enumerate() {
+                ui.selectable_value(value, i, label);
+            }
+        })
+        .response
+}
+
+/// A `width` wide slot of one row's height, its content centred vertically and left to right.
+pub fn row_cell<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    ui.allocate_ui_with_layout(egui::vec2(width, ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Center), add)
+}
+
+/// Cut a long text to `max` characters with "..." at the end.
+pub fn shorten(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut t: String = s.chars().take(max.saturating_sub(3)).collect();
+    t.push_str("...");
+    t
+}
+
 pub fn note(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text).weak().size(12.0)
 }

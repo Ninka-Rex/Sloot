@@ -37,6 +37,53 @@ impl std::ops::Deref for Pad {
 unsafe impl Sync for HelperSh {}
 unsafe impl Send for HelperSh {}
 
+impl HelperSh {
+    /// Shared state of a model at bit `t` whose published prediction is `pbit` (in `HelperSh::pbit`'s layout).
+    fn new(m: WordModel, t: u64, pbit: u64) -> std::sync::Arc<HelperSh> {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        std::sync::Arc::new(HelperSh { model: std::cell::UnsafeCell::new(m), ybit: Pad(AtomicU64::new(t << 1)), pbit: Pad(AtomicU64::new(pbit)), stop: AtomicBool::new(false) })
+    }
+}
+
+/// Spin, then yield, until `ready` holds.
+#[inline(always)]
+fn wait_for(mut ready: impl FnMut() -> bool) {
+    let mut spins = 0u32;
+    while !ready() {
+        spins += 1;
+        if spins < 4096 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// The helper thread: from bit `t` on, wait for each coded bit, learn it and publish the prediction of the next one.
+fn spawn_helper(sh: std::sync::Arc<HelperSh>, t: u64) -> std::thread::JoinHandle<()> {
+    use std::sync::atomic::Ordering::*;
+    std::thread::spawn(move || {
+        let mut seen = t;
+        loop {
+            // wait for the next bit (or for the owner to stop us)
+            let mut y = 0;
+            wait_for(|| {
+                y = sh.ybit.load(Acquire);
+                y >> 1 > seen || sh.stop.load(Relaxed)
+            });
+            if y >> 1 <= seen {
+                HELPERS.fetch_sub(1, Relaxed);
+                return;
+            }
+            seen = y >> 1;
+            // SAFETY: the owner waits for pbit before touching the model again
+            let m = unsafe { &mut *sh.model.get() };
+            let p = helper_step(m, (y & 1) as u32) as u64;
+            sh.pbit.store(seen << 17 | 1 << 16 | p, Release);
+        }
+    })
+}
+
 impl Helper {
     pub(super) fn new(m: WordModel) -> Helper {
         let th = crate::knobs::threads() > 1;
@@ -44,62 +91,30 @@ impl Helper {
     }
 
     pub(super) fn start(mut m: WordModel, t: u64, th: bool) -> Helper {
-        use std::sync::atomic::Ordering::*;
         let th = th && helper_slot();
         let p0 = m.p() as u64;
-        let sh = std::sync::Arc::new(HelperSh { model: std::cell::UnsafeCell::new(m), ybit: Pad(std::sync::atomic::AtomicU64::new(t << 1)), pbit: Pad(std::sync::atomic::AtomicU64::new(t << 17 | 1 << 16 | p0)), stop: std::sync::atomic::AtomicBool::new(false) });
-        let mut jh = None;
-        if th {
-            let s2 = sh.clone();
-            jh = Some(std::thread::spawn(move || {
-                let mut seen = t;
-                loop {
-                    // wait for the next bit
-                    let mut spins = 0u32;
-                    let y = loop {
-                        let v = s2.ybit.load(Acquire);
-                        if v >> 1 > seen {
-                            break v;
-                        }
-                        if s2.stop.load(Relaxed) {
-                            HELPERS.fetch_sub(1, Relaxed);
-                            return;
-                        }
-                        spins += 1;
-                        if spins < 4096 {
-                            std::hint::spin_loop();
-                        } else {
-                            std::thread::yield_now();
-                        }
-                    };
-                    seen = y >> 1;
-                    // SAFETY: the owner waits for pbit before touching the model again
-                    let m = unsafe { &mut *s2.model.get() };
-                    let p = helper_step(m, (y & 1) as u32) as u64;
-                    s2.pbit.store(seen << 17 | 1 << 16 | p, Release);
-                }
-            }));
-        }
+        let sh = HelperSh::new(m, t, t << 17 | 1 << 16 | p0);
+        let jh = th.then(|| spawn_helper(sh.clone(), t));
         Helper { sh, th, t, jh }
+    }
+
+    /// A thread for a copied model whose prediction for bit t is already known (`p` as published).
+    pub(super) fn start_parked(m: WordModel, t: u64, p: u64) -> Helper {
+        let sh = HelperSh::new(m, t, p);
+        let jh = Some(spawn_helper(sh.clone(), t));
+        Helper { sh, th: true, t, jh }
     }
 
     /// The helper's probability for the current bit.
     #[inline(always)]
     pub(crate) fn p(&mut self) -> u32 {
         use std::sync::atomic::Ordering::*;
-        let mut spins = 0u32;
-        loop {
-            let v = self.sh.pbit.load(Acquire);
-            if v >> 17 == self.t && v >> 16 & 1 == 1 {
-                return (v & 0xFFFF) as u32;
-            }
-            spins += 1;
-            if spins < 4096 {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
-        }
+        let mut v = 0;
+        wait_for(|| {
+            v = self.sh.pbit.load(Acquire);
+            v >> 17 == self.t && v >> 16 & 1 == 1
+        });
+        (v & 0xFFFF) as u32
     }
 
     /// The current bit was y.
@@ -117,10 +132,8 @@ impl Helper {
             self.sh.pbit.store(self.t << 17 | 1 << 16 | p, Relaxed);
         }
     }
-}
 
-impl Helper {
-    /// Exp 184: wait until the helper is parked on the current bit.
+    /// Exp 184: wait until the helper is parked on the current bit (it published its p and waits for the bit).
     pub(super) fn settle(&self) {
         use std::sync::atomic::Ordering::*;
         while self.sh.pbit.load(Acquire) >> 17 != self.t {
@@ -128,7 +141,7 @@ impl Helper {
         }
     }
 
-    /// Exp 184 / 198: sort the helper's overlay changes by region (it is parked: `settle` first).
+    /// Exp 184 / 198: sort the helper's overlay changes by region.
     pub(super) fn collect(&self, parts: usize) {
         self.settle();
         // SAFETY: parked until the next bit is published
@@ -148,78 +161,27 @@ impl Helper {
         unsafe { (*self.sh.model.get()).cow_clear() };
     }
 
-    /// Exp 184: freeze the helper's table too (copy-on-write fork), while it is parked on the current bit.
+    /// Exp 184: freeze the helper's table too (copy-on-write fork).
     pub(super) fn freeze(&mut self, pb: u8) {
-        use std::sync::atomic::Ordering::*;
-        loop {
-            let v = self.sh.pbit.load(Acquire);
-            if v >> 17 == self.t {
-                break;
-            }
-            std::hint::spin_loop();
-        }
+        self.settle();
         // SAFETY: the helper is parked until the next bit is published
         unsafe { (*self.sh.model.get()).freeze(pb) };
     }
 }
 
 impl Clone for Helper {
-    /// A copy (staggered fork): wait until the helper has published its prediction for the current bit (then it is
-    /// parked), copy its model, and start the copy's own thread at the same point.
+    /// A copy (staggered fork): wait until the helper is parked on the current bit, copy its model, and start the
+    /// copy's own thread at the same point.
     fn clone(&self) -> Helper {
-        use std::sync::atomic::Ordering::*;
-        loop {
-            let v = self.sh.pbit.load(Acquire);
-            if v >> 17 == self.t {
-                break;
-            }
-            std::hint::spin_loop();
-        }
+        self.settle();
         // SAFETY: the helper is parked until the next bit is published
         let m = unsafe { (*self.sh.model.get()).clone() };
-        let p = self.sh.pbit.load(Acquire);
+        let p = self.sh.pbit.load(std::sync::atomic::Ordering::Acquire);
         if self.th && helper_slot() {
             // start a thread on the copy (one copy of the model, not two)
             return Helper::start_parked(m, self.t, p);
         }
-        let sh = std::sync::Arc::new(HelperSh { model: std::cell::UnsafeCell::new(m), ybit: Pad(std::sync::atomic::AtomicU64::new(self.t << 1)), pbit: Pad(std::sync::atomic::AtomicU64::new(p)), stop: std::sync::atomic::AtomicBool::new(false) });
-        Helper { sh, th: false, t: self.t, jh: None }
-    }
-}
-
-impl Helper {
-    /// A thread for a copied model whose prediction for bit t is already known (`p` as published).
-    pub(super) fn start_parked(m: WordModel, t: u64, p: u64) -> Helper {
-        use std::sync::atomic::Ordering::*;
-        let sh = std::sync::Arc::new(HelperSh { model: std::cell::UnsafeCell::new(m), ybit: Pad(std::sync::atomic::AtomicU64::new(t << 1)), pbit: Pad(std::sync::atomic::AtomicU64::new(p)), stop: std::sync::atomic::AtomicBool::new(false) });
-        let s2 = sh.clone();
-        let jh = Some(std::thread::spawn(move || {
-            let mut seen = t;
-            loop {
-                let mut spins = 0u32;
-                let y = loop {
-                    let v = s2.ybit.load(Acquire);
-                    if v >> 1 > seen {
-                        break v;
-                    }
-                    if s2.stop.load(Relaxed) {
-                        HELPERS.fetch_sub(1, Relaxed);
-                        return;
-                    }
-                    spins += 1;
-                    if spins < 4096 {
-                        std::hint::spin_loop();
-                    } else {
-                        std::thread::yield_now();
-                    }
-                };
-                seen = y >> 1;
-                let m = unsafe { &mut *s2.model.get() };
-                let p = helper_step(m, (y & 1) as u32) as u64;
-                s2.pbit.store(seen << 17 | 1 << 16 | p, Release);
-            }
-        }));
-        Helper { sh, th: true, t, jh }
+        Helper { sh: HelperSh::new(m, self.t, p), th: false, t: self.t, jh: None }
     }
 }
 
@@ -252,7 +214,11 @@ pub fn ens_tbits(len: usize) -> u32 {
 pub(super) fn helper_cap() -> usize {
     match crate::cpu::thread_limit() {
         Some(n) => n.saturating_sub(super::coders()),
-        None => (crate::cpu::physical().unwrap_or(4) / 2).max(1),
+        None => {
+            let t = crate::knobs::threads();
+            let p = crate::cpu::physical().unwrap_or(4);
+            (t / 2).max(p / 2).min(t.saturating_sub(super::coders())).max(1)
+        }
     }
 }
 

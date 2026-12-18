@@ -13,7 +13,7 @@ const fn build_dt() -> [u32; 1024] {
     t
 }
 
-static DT: [u32; 1024] = build_dt();
+pub(crate) static DT: [u32; 1024] = build_dt();
 
 /// Context -> adaptive probability. Entry = 22-bit probability << 10 | 10-bit count.
 #[derive(Clone)]
@@ -46,7 +46,7 @@ impl StateMap {
         let e = unsafe { self.t.get_unchecked_mut(self.cx) };
         let n = *e & 1023;
         let p = (*e >> 10) as i64;
-        let np = p + ((((y as i64) << 22) - p) * DT[n as usize] as i64 >> 16);
+        let np = p + ((((y as i64) << 22) - p) * unsafe { *DT.get_unchecked(n as usize) } as i64 >> 16);
         *e = ((np as u32) << 10) | (n + (n < self.limit) as u32);
     }
 }
@@ -91,7 +91,7 @@ impl FlatMaps {
         let e = &mut self.t[self.cx[i] as usize];
         let n = *e & 1023;
         let p = (*e >> 10) as i64;
-        let np = p + ((((y as i64) << 22) - p) * DT[n as usize] as i64 >> 16);
+        let np = p + ((((y as i64) << 22) - p) * unsafe { *DT.get_unchecked(n as usize) } as i64 >> 16);
         *e = ((np.clamp(0, (1 << 22) - 1) as u32) << 10) | (n + (n < self.limit) as u32);
     }
 
@@ -107,7 +107,7 @@ impl FlatMaps {
             let e = unsafe { t.get_unchecked_mut(ci) };
             let cnt = *e & 1023;
             let p = (*e >> 10) as i64;
-            let np = p + ((y22 - p) * DT[cnt as usize] as i64 >> 16);
+            let np = p + ((y22 - p) * unsafe { *DT.get_unchecked(cnt as usize) } as i64 >> 16);
             *e = ((np as u32) << 10) | (cnt + (cnt < lim) as u32);
         }
     }
@@ -128,7 +128,7 @@ impl FlatMaps {
             let e = unsafe { t.get_unchecked_mut(ci) };
             let cnt = *e & 1023;
             let p = (*e >> 10) as i64;
-            let np = p + ((y22 - p) * DT[cnt as usize] as i64 >> 16);
+            let np = p + ((y22 - p) * unsafe { *DT.get_unchecked(cnt as usize) } as i64 >> 16);
             *e = ((np as u32) << 10) | (cnt + (cnt < lim) as u32);
         }
     }

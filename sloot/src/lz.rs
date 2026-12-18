@@ -442,16 +442,21 @@ fn cfg(lvl: u8) -> Cfg {
 
 #[inline(always)]
 fn match_len(d: &[u8], a: usize, b: usize, max: usize) -> usize {
+    debug_assert!(a + max <= d.len() && b + max <= d.len());
+    let pa = unsafe { d.as_ptr().add(a) };
+    let pb = unsafe { d.as_ptr().add(b) };
     let mut l = 0;
-    while l + 8 <= max {
-        let x = u64::from_le_bytes(d[a + l..a + l + 8].try_into().unwrap()) ^ u64::from_le_bytes(d[b + l..b + l + 8].try_into().unwrap());
-        if x != 0 {
-            return l + (x.trailing_zeros() / 8) as usize;
+    unsafe {
+        while l + 8 <= max {
+            let x = (pa.add(l) as *const u64).read_unaligned() ^ (pb.add(l) as *const u64).read_unaligned();
+            if x != 0 {
+                return l + (x.trailing_zeros() >> 3) as usize;
+            }
+            l += 8;
         }
-        l += 8;
-    }
-    while l < max && d[a + l] == d[b + l] {
-        l += 1;
+        while l < max && *pa.add(l) == *pb.add(l) {
+            l += 1;
+        }
     }
     l
 }
@@ -499,7 +504,7 @@ impl Far {
         let f = Far { t: (0..1usize << bits).map(|_| AtomicU32::new(u32::MAX)).collect(), bits, step: 0 };
         let slots = d.len().saturating_sub(7).div_ceil(FAR_STEP);
         let per = slots.div_ceil(threads.max(1)).max(1);
-        crate::archive::par_map(slots.div_ceil(per), threads.max(1), |k| {
+        crate::archive::par_map_work(slots.div_ceil(per), threads.max(1), |k| {
             for q in (k * per..((k + 1) * per).min(slots)).map(|x| x * FAR_STEP) {
                 f.t[f.hash(d, q)].fetch_min(q as u32, Relaxed);
             }
@@ -593,24 +598,27 @@ impl<'a> Finder<'a> {
     }
     #[inline(always)]
     fn hash(&self, p: usize) -> usize {
-        (u32::from_le_bytes(self.d[p..p + 4].try_into().unwrap()).wrapping_mul(0x9E37_79B1) >> (32 - self.c.hbits)) as usize
+        debug_assert!(p + 4 <= self.d.len());
+        let v = unsafe { (self.d.as_ptr().add(p) as *const u32).read_unaligned() };
+        (v.wrapping_mul(0x9E37_79B1) >> (32 - self.c.hbits)) as usize
     }
     #[inline(always)]
     fn hash3(&self, p: usize) -> usize {
-        let v = (self.d[p] as u32) | ((self.d[p + 1] as u32) << 8) | ((self.d[p + 2] as u32) << 16);
+        debug_assert!(p + 4 <= self.d.len());
+        let v = unsafe { (self.d.as_ptr().add(p) as *const u32).read_unaligned() } & 0x00FF_FFFF;
         (v.wrapping_mul(0x9E37_79B1) >> 16) as usize
     }
     #[inline(always)]
     fn insert(&mut self, p: usize) -> u32 {
         if !self.head3.is_empty() {
             let h3 = self.hash3(p);
-            self.head3[h3] = p as u32 + 1;
+            unsafe { *self.head3.get_unchecked_mut(h3) = p as u32 + 1 };
         }
         let h = self.hash(p);
-        let old = self.head[h];
-        self.head[h] = p as u32 + 1;
+        let old = unsafe { *self.head.get_unchecked(h) };
+        unsafe { *self.head.get_unchecked_mut(h) = p as u32 + 1 };
         if self.c.depth > 1 {
-            self.chain[p - self.base] = old;
+            unsafe { *self.chain.get_unchecked_mut(p - self.base) = old };
         }
         old
     }
@@ -688,8 +696,15 @@ impl<'a> Finder<'a> {
             let p4 = u32::from_ne_bytes(d[p..p + 4].try_into().unwrap());
             let mut p_best = unsafe { *d.get_unchecked(p + best) };
             let dp = d.as_ptr();
+            let base = self.base;
+            let chain_on = self.c.depth > 1;
             while cand != 0 && depth > 0 {
                 let c = cand as usize - 1;
+                let next_cand = if chain_on { unsafe { *self.chain.get_unchecked(c - base) } } else { 0 };
+                if next_cand != 0 {
+                    let nc = next_cand as usize - 1;
+                    crate::cm::prefetch(unsafe { dp.add(nc) });
+                }
                 if unsafe { *dp.add(c + best) == p_best && (dp.add(c) as *const u32).read_unaligned() == p4 } {
                     let l = match_len(d, p, c, max);
                     if l > best {
@@ -706,10 +721,7 @@ impl<'a> Finder<'a> {
                         p_best = unsafe { *dp.add(p + best) };
                     }
                 }
-                if self.c.depth <= 1 {
-                    break;
-                }
-                cand = unsafe { *self.chain.get_unchecked(c - self.base) };
+                cand = next_cand;
                 depth -= 1;
             }
         }
@@ -925,7 +937,7 @@ pub fn decompress_pieces(pieces: &[(usize, &[u8], &[u8])]) -> Result<Vec<u8>, St
     buf.try_reserve_exact(total).map_err(|_| "damaged LZ stream: its size does not fit the memory")?;
     buf.resize(total, 0);
     let sh = Shared { p: buf.as_mut_ptr(), done: starts[..pieces.len()].iter().map(|&s| AtomicUsize::new(s)).collect(), starts, bad: AtomicBool::new(false) };
-    let res = crate::archive::par_map(pieces.len(), crate::knobs::threads(), |k| {
+    let res = crate::archive::par_map_work(pieces.len(), crate::knobs::threads(), |k| {
         let r = decode_piece(&sh, k, pieces[k].1[1], pieces[k].2);
         if r.is_err() {
             sh.bad.store(true, Ordering::Release);
@@ -1061,7 +1073,7 @@ pub fn compress_far(data: &[u8], lvl: u8, piece: usize, threads: usize) -> Vec<(
         far.step = piece.max(1);
     }
     let n = data.len().div_ceil(piece.max(1));
-    crate::archive::par_map(n, threads.max(1), |k| {
+    crate::archive::par_map_work(n, threads.max(1), |k| {
         let (a, b) = (k * piece, ((k + 1) * piece).min(data.len()));
         let (p, c) = compress_at(data, a, b, lvl, Some(&far));
         (b - a, p, c)

@@ -2,6 +2,345 @@
 
 use super::*;
 
+/// Global CPU worker-slot semaphore: caps total active coder workers across nested `par_map_work` / `par_map_mem`
+/// calls to `threads()` so nested piece splits (LZMA2, LZ, BWT, container) do not oversubscribe cores.
+static WORK_USED: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static WORK_FREED: std::sync::Condvar = std::sync::Condvar::new();
+
+thread_local! {
+    static IN_WORK_SLOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Active worker cap for `WorkSlot`: physical cores for memory-bound CM profiles (`light_jobs`), all allowed
+/// threads for LZ profiles or explicit `threads=N`.
+fn work_cap() -> usize {
+    light_jobs().max(1)
+}
+
+/// Whether the current thread holds a `WorkSlot`.
+pub(crate) fn in_work_slot() -> bool {
+    IN_WORK_SLOT.with(|b| b.get())
+}
+
+/// Extra CPU worker slots claimed (non-blocking) by a gang (`cm::gang_run`) so multiple concurrent gangs
+/// never oversubscribe physical cores and convoy on barriers.
+pub(crate) struct GangSlots(usize);
+
+impl GangSlots {
+    pub(crate) fn try_acquire(want: usize) -> Self {
+        if want == 0 || in_unslotted() {
+            return GangSlots(0);
+        }
+        let cap = work_cap();
+        let mut g = WORK_USED.lock().unwrap();
+        let free = cap.saturating_sub(*g);
+        let take = free.min(want);
+        *g += take;
+        GangSlots(take)
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.0
+    }
+
+    /// Try to claim more free worker slots up to `want_total` without blocking.
+    pub(crate) fn try_grow(&mut self, want_total: usize) {
+        if self.0 >= want_total || in_unslotted() {
+            return;
+        }
+        let cap = work_cap();
+        let mut g = WORK_USED.lock().unwrap();
+        let free = cap.saturating_sub(*g);
+        let take = free.min(want_total - self.0);
+        *g += take;
+        self.0 += take;
+    }
+}
+
+impl Drop for GangSlots {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            let mut g = WORK_USED.lock().unwrap();
+            *g -= self.0;
+            WORK_FREED.notify_all();
+        }
+    }
+}
+
+struct WorkSlot(bool);
+
+impl WorkSlot {
+    fn acquire_while(mut keep_waiting: impl FnMut() -> bool) -> Option<Self> {
+        // preparing a batch: no slot is waited for (`unslotted`), none is counted
+        if in_unslotted() {
+            return keep_waiting().then_some(WorkSlot(false));
+        }
+        let cap = work_cap();
+        let mut g = WORK_USED.lock().unwrap();
+        while *g >= cap {
+            if !keep_waiting() {
+                return None;
+            }
+            g = WORK_FREED.wait(g).unwrap();
+        }
+        if !keep_waiting() {
+            return None;
+        }
+        *g += 1;
+        drop(g);
+        IN_WORK_SLOT.with(|b| b.set(true));
+        Some(WorkSlot(true))
+    }
+
+    fn acquire() -> Self {
+        Self::acquire_while(|| true).unwrap()
+    }
+
+    /// A slot if one is free now.
+    fn try_acquire() -> Option<Self> {
+        let mut g = WORK_USED.lock().unwrap();
+        if *g >= work_cap() {
+            return None;
+        }
+        *g += 1;
+        drop(g);
+        IN_WORK_SLOT.with(|b| b.set(true));
+        Some(WorkSlot(true))
+    }
+
+    /// A slot for an archive block of `rank` (its expected time; None: nothing left to start), granted only when no
+    /// other block waiting for one ranks higher (exp 331): batches are coded side by side, and a free core goes to the
+    /// longest block waiting in any of them, not to whichever thread wakes first (a long block of a late batch that
+    /// started last ran alone at the end). Unranked waiters (work inside a running block) are not held back.
+    fn acquire_ranked(mut rank: impl FnMut() -> Option<u64>) -> Option<Self> {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let cap = work_cap();
+        let mut g = WORK_USED.lock().unwrap();
+        let leave = |granted: bool, used: usize| {
+            BLOCKS_WAITING.lock().unwrap().retain(|w| w.0 != id);
+            // the next waiter in rank may take a slot still free
+            if used < cap || !granted {
+                WORK_FREED.notify_all();
+            }
+        };
+        loop {
+            let Some(r) = rank() else {
+                leave(false, *g);
+                return None;
+            };
+            let top = {
+                let mut w = BLOCKS_WAITING.lock().unwrap();
+                match w.iter_mut().find(|w| w.0 == id) {
+                    Some(me) => me.1 = r,
+                    None => w.push((id, r)),
+                }
+                w.iter().map(|w| w.1).max().unwrap_or(r)
+            };
+            if *g < cap && r >= top {
+                *g += 1;
+                leave(true, *g);
+                drop(g);
+                IN_WORK_SLOT.with(|b| b.set(true));
+                return Some(WorkSlot(true));
+            }
+            // a slot is free but another block ranks higher: wake the others, so the one that ranks highest takes it.
+            // Without this a slot could stay free: that waiter may have woken already and gone back to sleep, seeing
+            // this one's rank from before it was lowered (its block's next item), and nothing frees a slot again
+            if *g < cap {
+                WORK_FREED.notify_all();
+            }
+            g = WORK_FREED.wait(g).unwrap();
+        }
+    }
+}
+
+thread_local!(static UNSLOTTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Run `f` (preparing a batch: unwrapping, its trial codings) without waiting for the coders' slots: its parallel
+/// parts (`par_map_work`) use the worker slots free at the moment and otherwise run on this thread, and the fast
+/// engine's models in it (`fast::coder_slot`) are not held back by those of the blocks. Unwrapping runs beside the
+/// coding of the batches before, whose blocks hold every slot for minutes (exp 331: a 160 KB PNG's estimate waited
+/// 44 s for one, a 700 KB Unity artifact 300 s; a batch of small PNGs took 150 s to unwrap instead of 3, and every
+/// batch after it waited). What it gives is the same either way.
+pub(crate) fn unslotted<T>(f: impl FnOnce() -> T) -> T {
+    let was = UNSLOTTED.with(|t| t.replace(true));
+    let v = f();
+    UNSLOTTED.with(|t| t.set(was));
+    v
+}
+
+/// Inside `unslotted`.
+pub(crate) fn in_unslotted() -> bool {
+    UNSLOTTED.with(|t| t.get())
+}
+
+/// Archive blocks waiting for a worker slot: (waiter, rank). Locked only inside `WORK_USED`.
+static BLOCKS_WAITING: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+impl Drop for WorkSlot {
+    fn drop(&mut self) {
+        if self.0 {
+            IN_WORK_SLOT.with(|b| b.set(false));
+            let mut g = WORK_USED.lock().unwrap();
+            *g -= 1;
+            WORK_FREED.notify_all();
+        }
+    }
+}
+
+/// `f` as a forked part of a job (a thread of `std::thread::scope`): it waits for a worker slot of its own before it
+/// runs, like every other coder. Without one, the parts ran beside the coders the slots cap (exp 349: an unwrapped
+/// file's streams and the PPMd trials, 43 coders at once on 20 threads). Call it on the forking thread, which must
+/// lend its own slot while it waits for the parts (`lend_work_slot`); inside `unslotted` the part is unslotted too.
+pub(crate) fn part<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let un = in_unslotted();
+    move || {
+        if un {
+            return unslotted(f);
+        }
+        let _slot = WorkSlot::acquire();
+        f()
+    }
+}
+
+pub(crate) struct WorkLend(bool);
+
+/// Lend this thread's CPU worker slot (if held) while blocked waiting on a join, memory pool, or coder slot.
+pub(crate) fn lend_work_slot() -> WorkLend {
+    WorkLend::lend_if_held()
+}
+
+impl WorkLend {
+    /// If this thread holds a CPU worker slot, lend it while blocked waiting for nested work or memory.
+    fn lend_if_held() -> Self {
+        let held = IN_WORK_SLOT.with(|b| b.replace(false));
+        if held {
+            let mut g = WORK_USED.lock().unwrap();
+            *g -= 1;
+            WORK_FREED.notify_all();
+        }
+        WorkLend(held)
+    }
+}
+
+impl Drop for WorkLend {
+    fn drop(&mut self) {
+        if self.0 {
+            // (the same cap the slot was taken under)
+            let cap = work_cap();
+            let mut g = WORK_USED.lock().unwrap();
+            while *g >= cap {
+                g = WORK_FREED.wait(g).unwrap();
+            }
+            *g += 1;
+            drop(g);
+            IN_WORK_SLOT.with(|b| b.set(true));
+        }
+    }
+}
+
+/// Like `par_map`, but bounded by the process-wide CPU worker-slot semaphore (`threads()`). Nested calls lend the
+/// caller's slot while waiting, so at most `threads()` CPU-bound coder tasks run at once without deadlocking.
+pub(crate) fn par_map_work<T: Send>(n: usize, jobs: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    work_ranked(n, jobs, None, f)
+}
+
+/// Items 0..n handed out in order to any number of threads, and their results, kept in item order.
+struct Queue<T> {
+    n: usize,
+    next: AtomicUsize,
+    out: std::sync::Mutex<Vec<Option<T>>>,
+}
+
+impl<T> Queue<T> {
+    fn new(n: usize) -> Self {
+        Queue { n, next: AtomicUsize::new(0), out: std::sync::Mutex::new((0..n).map(|_| None).collect()) }
+    }
+
+    /// The next item nobody has taken, if any is left (it may be taken by another thread right after).
+    fn peek(&self) -> Option<usize> {
+        Some(self.next.load(Relaxed)).filter(|&i| i < self.n)
+    }
+
+    /// Take the next item, if any is left.
+    fn take(&self) -> Option<usize> {
+        Some(self.next.fetch_add(1, Relaxed)).filter(|&i| i < self.n)
+    }
+
+    fn put(&self, i: usize, v: T) {
+        self.out.lock().unwrap()[i] = Some(v);
+    }
+
+    /// Take and run items until none is left.
+    fn drain(&self, f: &impl Fn(usize) -> T) {
+        while let Some(i) = self.take() {
+            self.put(i, f(i));
+        }
+    }
+
+    fn into_results(self) -> Vec<T> {
+        self.out.into_inner().unwrap().into_iter().map(|v| v.unwrap()).collect()
+    }
+}
+
+/// `par_map_work`; with `rank` (of each item, items started in order), each start waits its turn among the archive
+/// blocks of every batch (`WorkSlot::acquire_ranked`).
+fn work_ranked<T: Send>(n: usize, jobs: usize, rank: Option<&(dyn Fn(usize) -> u64 + Sync)>, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 || jobs <= 1 {
+        return (0..n).map(f).collect();
+    }
+    if in_unslotted() {
+        return work_unslotted(n, jobs, f);
+    }
+    let _lent = WorkLend::lend_if_held();
+    let q = Queue::new(n);
+    std::thread::scope(|sc| {
+        for _ in 0..jobs.min(n) {
+            sc.spawn(crate::progress::carry(|| {
+                while q.peek().is_some() {
+                    let slot = match rank {
+                        Some(r) => WorkSlot::acquire_ranked(|| q.peek().map(r)),
+                        None => WorkSlot::acquire_while(|| q.peek().is_some()),
+                    };
+                    let Some(_slot) = slot else {
+                        break;
+                    };
+                    let Some(i) = q.take() else {
+                        break;
+                    };
+                    if i + 1 >= n {
+                        // the last item is taken: threads waiting for a slot can give up
+                        let _g = WORK_USED.lock().unwrap();
+                        WORK_FREED.notify_all();
+                    }
+                    q.put(i, f(i));
+                }
+            }));
+        }
+    });
+    q.into_results()
+}
+
+/// `par_map_work` inside `unslotted`: this thread works through the items, helped by threads on worker slots free
+/// right now (none is waited for).
+fn work_unslotted<T: Send>(n: usize, jobs: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let q = Queue::new(n);
+    std::thread::scope(|sc| {
+        for _ in 1..jobs.min(n) {
+            sc.spawn(crate::progress::carry(|| {
+                let Some(_slot) = WorkSlot::try_acquire() else { return };
+                unslotted(|| q.drain(&f));
+            }));
+        }
+        q.drain(&f);
+    });
+    q.into_results()
+}
+
 /// Run `f(i)` for i in 0..n on `jobs` threads; results in order.
 pub(crate) fn par_map<T: Send>(n: usize, jobs: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     if n == 0 {
@@ -10,23 +349,14 @@ pub(crate) fn par_map<T: Send>(n: usize, jobs: usize, f: impl Fn(usize) -> T + S
     if n == 1 || jobs <= 1 {
         return (0..n).map(f).collect();
     }
-    let next = AtomicUsize::new(0);
-    let mut out: Vec<Option<T>> = (0..n).map(|_| None).collect();
-    let slots = std::sync::Mutex::new(&mut out);
+    let q = Queue::new(n);
     std::thread::scope(|sc| {
-        for _ in 0..jobs.clamp(1, n.max(1)) {
+        for _ in 0..jobs.min(n) {
             // workers carry the caller's archive block (the live ratio is scaled per block)
-            sc.spawn(crate::progress::carry(|| loop {
-                let i = next.fetch_add(1, Relaxed);
-                if i >= n {
-                    break;
-                }
-                let v = f(i);
-                slots.lock().unwrap()[i] = Some(v);
-            }));
+            sc.spawn(crate::progress::carry(|| q.drain(&f)));
         }
     });
-    out.into_iter().map(|v| v.unwrap()).collect()
+    q.into_results()
 }
 
 /// Memory this process has committed right now (Windows: private bytes counted against the commit limit, the
@@ -66,32 +396,38 @@ pub(super) fn process_memory() -> u64 {
     }
 }
 
+/// `GlobalMemoryStatusEx`'s answer (Windows).
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct MemoryStatusEx {
+    length: u32,
+    load: u32,
+    total_phys: u64,
+    avail_phys: u64,
+    total_page: u64,
+    avail_page: u64,
+    total_virtual: u64,
+    avail_virtual: u64,
+    avail_ext: u64,
+}
+
+#[cfg(windows)]
+fn memory_status() -> Option<MemoryStatusEx> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
+    }
+    let mut m = MemoryStatusEx { length: std::mem::size_of::<MemoryStatusEx>() as u32, ..Default::default() };
+    // SAFETY: the structure has the layout and the length field the call expects
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m)
+}
+
 /// Physical memory of the machine in bytes: (total, free right now); zeros if it cannot be read.
 pub(super) fn physical_memory() -> (u64, u64) {
     #[cfg(windows)]
     {
-        #[repr(C)]
-        struct MemoryStatusEx {
-            length: u32,
-            load: u32,
-            total_phys: u64,
-            avail_phys: u64,
-            total_page: u64,
-            avail_page: u64,
-            total_virtual: u64,
-            avail_virtual: u64,
-            avail_ext: u64,
-        }
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
-        }
-        let mut m = MemoryStatusEx { length: std::mem::size_of::<MemoryStatusEx>() as u32, load: 0, total_phys: 0, avail_phys: 0, total_page: 0, avail_page: 0, total_virtual: 0, avail_virtual: 0, avail_ext: 0 };
-        // SAFETY: the structure has the layout and the length field the call expects
-        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
-            return (m.total_phys, m.avail_phys);
-        }
-        (0, 0)
+        memory_status().map_or((0, 0), |m| (m.total_phys, m.avail_phys))
     }
     #[cfg(not(windows))]
     {
@@ -108,25 +444,7 @@ pub(super) fn physical_memory() -> (u64, u64) {
 pub(super) fn commit_free() -> u64 {
     #[cfg(windows)]
     {
-        #[repr(C)]
-        struct MemoryStatusEx {
-            length: u32,
-            load: u32,
-            total_phys: u64,
-            avail_phys: u64,
-            total_page: u64,
-            avail_page: u64,
-            total_virtual: u64,
-            avail_virtual: u64,
-            avail_ext: u64,
-        }
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
-        }
-        let mut m = MemoryStatusEx { length: std::mem::size_of::<MemoryStatusEx>() as u32, load: 0, total_phys: 0, avail_phys: 0, total_page: 0, avail_page: 0, total_virtual: 0, avail_virtual: 0, avail_ext: 0 };
-        // SAFETY: the structure has the layout and the length field the call expects
-        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 && m.avail_page > 0 {
+        if let Some(m) = memory_status().filter(|m| m.avail_page > 0) {
             return m.avail_page;
         }
         u64::MAX
@@ -158,9 +476,10 @@ fn table_bits(s: &crate::knobs::Settings, len: u64) -> i64 {
 }
 
 /// The PPM byte model inside the mixer (knob `ppm_mixer`): its trie (`ppmi::Engine::new`: len / 120000 MB, 32..420)
-/// plus tables and a copy of the text. A gang member has none.
+/// plus tables and a copy of the text. A gang member has none, nor do the profiles of the light engines (the knob is
+/// on in every profile, but only the main model has the PPM input: their blocks reserved it for nothing).
 fn pmx_mem(s: &crate::knobs::Settings, len: u64) -> u64 {
-    if !s.ppm_mixer {
+    if !s.ppm_mixer || s.light_coders() {
         return 0;
     }
     ((len / 120_000).clamp(32, 420) << 20) + (96 << 20) + len
@@ -395,6 +714,18 @@ pub(crate) fn set_lease(l: Lease) {
 /// this process wakes it when another program frees memory or a fast model ends. With nothing in the pool a task
 /// always runs, so nothing waits for ever.
 pub(super) fn pool_take(w: u64) {
+    // the memory free now: taken without letting go of this thread's worker slot (lending it to wait for nothing
+    // let another block take it in between, and this one then waited for a slot holding its memory)
+    {
+        let mut p = POOL.lock().unwrap();
+        let budget = mem_budget().min(light_budget().saturating_sub(crate::fast::held()));
+        let front = p.waiters.front().map(|&(_, fw)| fw);
+        if p.used == 0 || (p.used + w <= budget && front.is_none_or(|fw| p.used + w + fw <= budget)) {
+            p.used += w;
+            return;
+        }
+    }
+    let _lent = WorkLend::lend_if_held();
     let mut p = POOL.lock().unwrap();
     let both = || mem_budget().min(light_budget().saturating_sub(crate::fast::held()));
     let mut budget = both();
@@ -432,13 +763,31 @@ pub(super) fn pool_give(w: u64) {
 /// cannot overshoot: a task that starts nested work hands its own reservation back while the pieces run (it only
 /// waits for them) and takes it again afterwards. A waiting task never holds a reservation, so nothing deadlocks.
 pub(crate) fn par_map_mem<T: Send>(weights: &[u64], f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    mem_ranked(weights, None, f)
+}
+
+/// `par_map_mem`; with `ranks` (of each item), each start waits its turn among the archive blocks of every batch.
+fn mem_ranked<T: Send>(weights: &[u64], ranks: Option<&[u64]>, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let _lent = WorkLend::lend_if_held();
     let outer = lease();
     if let Some(l) = &outer {
         l.lend();
     }
-    let out = par_map(weights.len(), crate::knobs::threads(), |k| {
+    let out = par_map(weights.len(), work_cap(), |k| {
         let w = weights[k].min(mem_budget());
-        pool_take(w);
+        // blocks of several batches wait their turn (ranked): the slot first, so the ones waiting hold no memory;
+        // `pool_take` lends the slot while it waits for memory
+        let _slot = match ranks {
+            Some(r) => {
+                let s = WorkSlot::acquire_ranked(|| Some(r[k])).unwrap();
+                pool_take(w);
+                s
+            }
+            None => {
+                pool_take(w);
+                WorkSlot::acquire()
+            }
+        };
         let mine = std::sync::Arc::new(LeaseCell { w, st: std::sync::Mutex::new((true, 0, 0, 0)), hold: std::sync::atomic::AtomicU64::new(0) });
         set_lease(Some(mine.clone()));
         let v = f(k);
@@ -456,11 +805,17 @@ pub(crate) fn par_map_mem<T: Send>(weights: &[u64], f: impl Fn(usize) -> T + Syn
 /// budget: the task's own share is handed back and taken again together with the extra, so a task never waits for
 /// memory it holds itself. Without a reservation (not inside `par_map_mem`) the extra is taken alone.
 pub(crate) fn with_extra<T>(extra: u64, f: impl FnOnce() -> T) -> T {
+    holding(|own| own + extra, f)
+}
+
+/// Run `f` holding `need(own)` bytes (at most the budget) instead of this task's own reservation of `own` bytes,
+/// which is lent to the pool meanwhile (`own` is 0 outside `par_map_mem`).
+fn holding<T>(need: impl FnOnce(u64) -> u64, f: impl FnOnce() -> T) -> T {
     let outer = lease();
     if let Some(l) = &outer {
         l.lend();
     }
-    let w = (outer.as_ref().map_or(0, |l| l.w) + extra).min(mem_budget());
+    let w = need(outer.as_ref().map_or(0, |l| l.w)).min(mem_budget());
     pool_take(w);
     let v = f();
     pool_give(w);
@@ -500,6 +855,16 @@ pub(crate) fn with_model_mem<T>(len: u64, more: u64, f: impl FnOnce() -> T) -> T
     }
     // short, lent out (`with_extra` then takes the whole need afresh) or a gang: wait for the rest
     with_extra(need.saturating_sub(have) + more, f)
+}
+
+/// Run a gang of `n` members on a `len`-byte stream, reserving its actual estimated memory
+/// (`gang_stream_mem(len) + n * member_mem(len / n)`) instead of `block_mem(len) + (n - 1) * member_mem(...)`
+/// (a gang has no thin tier, no per-stream side tables, and no `ppmx`, so `block_mem` over-reserved ~2-3 GB).
+pub(crate) fn with_gang_mem<T>(len: u64, n: usize, f: impl FnOnce() -> T) -> T {
+    if n < 2 {
+        return with_model_mem(len, 0, f);
+    }
+    holding(|_| gang_stream_mem(len) + (n as u64) * member_mem(len / n as u64), f)
 }
 
 /// Half of the machine's memory (8 GB if unknown): a fixed per-machine bound, for choices that change the output
@@ -597,8 +962,13 @@ pub(crate) fn light_budget() -> u64 {
 /// Longest blocks start first (exp 071): a long block started last kept one core busy after all the others had
 /// finished (blocks are independent, so the order never changes what is written). Results in block order.
 pub(super) fn par_blocks<T: Send>(light: bool, lens: &[u64], drained: &(dyn Fn() + Sync), f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    par_blocks_by(light, lens, lens, drained, f)
+}
+
+/// `par_blocks`, started in the order of `keys` (biggest first) instead of the lengths.
+pub(super) fn par_blocks_by<T: Send>(light: bool, lens: &[u64], keys: &[u64], drained: &(dyn Fn() + Sync), f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let mut order: Vec<usize> = (0..lens.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(lens[i]));
+    order.sort_by_key(|&i| std::cmp::Reverse(keys[i]));
     // `drained` once the last block has started: the caller may start more work on the cores that free up
     let once = std::sync::Once::new();
     if lens.is_empty() {
@@ -619,11 +989,13 @@ pub(super) fn par_blocks<T: Send>(light: bool, lens: &[u64], drained: &(dyn Fn()
     // the fast engine's coders count their own memory (`fast::coder_slot`); LZ blocks go by memory like the main
     // model's (before, any number of them ran: with 1 GB blocks, ~2 GB each, whatever the budget or memory_limit)
     let lz = crate::knobs::cfg().lz;
+    // (each start waits its turn by expected time among the blocks of all batches being coded, exp 331)
+    let ranks: Vec<u64> = order.iter().map(|&i| keys[i]).collect();
     let out = if light && lz.is_none() {
-        par_map(lens.len(), light_jobs(), g)
+        work_ranked(lens.len(), light_jobs(), Some(&|k| ranks[k]), g)
     } else {
         let weights: Vec<u64> = order.iter().map(|&i| if light { lz_block_mem(lens[i]) } else { block_mem(lens[i]) }).collect();
-        par_map_mem(&weights, g)
+        mem_ranked(&weights, Some(&ranks), g)
     };
     let mut slots: Vec<Option<T>> = (0..lens.len()).map(|_| None).collect();
     for (k, v) in out.into_iter().enumerate() {
@@ -641,6 +1013,18 @@ pub(crate) fn batch_share() -> u64 {
 
 pub(crate) fn set_batch_share(share: u64) {
     SHARE.with(|s| s.set(share));
+}
+
+thread_local!(static WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// The block being coded was let past the usual cap because its group is kept whole (exp 330): its text may be
+/// ganged (`container::gang_wanted`) though it is shorter than a split would need.
+pub(crate) fn wide_block() -> bool {
+    WIDE.with(|w| w.get())
+}
+
+pub(crate) fn set_wide_block(w: bool) {
+    WIDE.with(|x| x.set(w));
 }
 
 /// Memory of an LZ profile's block of `len` bytes: its output and a working copy, the far-match table (`long_range`)
@@ -667,6 +1051,16 @@ pub(crate) fn light_jobs() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A forked part codes on a worker slot of its own (exp 349: an unwrapped file's streams ran beside the coders
+    /// the slots cap, 43 at once on 20 threads); preparing a batch, it does not wait for one.
+    #[test]
+    fn a_forked_part_takes_a_worker_slot() {
+        let on_slot = std::thread::scope(|sc| sc.spawn(part(in_work_slot)).join().unwrap());
+        assert!(on_slot);
+        let prep = unslotted(|| std::thread::scope(|sc| sc.spawn(part(|| (in_unslotted(), in_work_slot()))).join().unwrap()));
+        assert_eq!(prep, (true, false));
+    }
 
     /// Models side by side pin no more of a reservation than it holds; once they end, it can be lent again.
     #[test]

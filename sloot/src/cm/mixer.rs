@@ -323,7 +323,7 @@ impl Mixer {
                 let c = &mut self.cnt[self.row_idx[i]];
                 let cv = *c as usize;
                 let num = lr * self.rsb * 2;
-                let add = if cv < RSB_INV.len() && num >= 0 && num <= 65536 {
+                let add = if cv < RSB_INV.len() && (0..=65536).contains(&num) {
                     ((num as u64 * unsafe { *RSB_INV.get_unchecked(cv) }) >> 32) as i64
                 } else if num >= 0 && num < 16 + cv as i64 {
                     0

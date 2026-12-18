@@ -517,6 +517,9 @@ pub fn threads() -> usize {
 /// A forked part of a job: with one thread allowed, wait for it before going on.
 pub fn paced<'s, T>(h: std::thread::ScopedJoinHandle<'s, T>) -> std::thread::ScopedJoinHandle<'s, T> {
     if threads() == 1 {
+        // the job may need the one CPU worker slot, which this thread holds: lend it while waiting (without, a PDF
+        // whose main part runs `par_map_work` waited forever)
+        let _lent = crate::archive::lend_work_slot();
         while !h.is_finished() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }

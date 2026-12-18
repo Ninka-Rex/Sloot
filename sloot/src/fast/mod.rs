@@ -39,7 +39,8 @@ use crate::cm::state::{next, priority};
 
 /// Format revision. The model's defaults (contexts, rates, extras) are part of the format: any change to them
 /// bumps this, and streams of other revisions are refused (rev 12 is still decoded for older 0.1.5 archives).
-pub const FAST_REV: u8 = 13;
+/// Rev 14 (exp 323): the PDF text kind (0x50) also follows hex strings. Rev 15 (exp 325): and 2-byte glyph numbers.
+pub const FAST_REV: u8 = 15;
 const MIN_FAST_REV: u8 = 12;
 
 /// The features of `knobs::Light`.
@@ -230,11 +231,15 @@ pub struct Model {
     cdx: Option<Box<crate::model::codex::CodeX>>, // ext bit 8: the main model's code structure tracker
     num: Option<Box<crate::model::num::Num>>, // kind 0x4E: the main model's number predictor (3 contexts)
     tx: Option<Box<crate::model::textx::TextX>>, // text kinds: line / token-prefix contexts
+    ps: Option<Box<PdfStr>>, // kind 0x50: the letters of a PDF page's strings (exp 319)
     tok0: u32,
     gap0: u32,
     in_tok: bool,
     topsh: u32, // ext bits 512 / 1024: log2 of the local-vocabulary window (`vocabulary_bits`)
     ens: Option<Helper>, // exp 183: a second engine whose p feeds the final mixer (`word_helper`)
+    // Byte-constant caches updated once at bpos == 0 (avoiding up to 16 hardware divisions per byte)
+    rcol: usize,
+    icol: usize,
 }
 
 pub(crate) fn tbits_for(lvl: u8, len: usize) -> u8 {
@@ -259,7 +264,7 @@ pub(crate) fn tbits_stream_for(s: &crate::knobs::Settings, lvl: u8, len: usize, 
     if s.tables_mb > 2048 {
         return s.fast_table_bits() as u8;
     }
-    let kind_ok = matches!(img, None | Some((_, 0x43 | 0x4E | 0x57)));
+    let kind_ok = matches!(img, None | Some((_, 0x43 | 0x4E | 0x50 | 0x57)));
     if !kind_ok || NO_ENS.with(|f| f.get()) {
         return tbits_for(lvl, len);
     }
@@ -279,7 +284,7 @@ fn kind_word(img: Option<(usize, usize)>) -> &'static str {
         Some((_, 0xE0 | 0xE1)) => "x86",
         Some((_, 0xE2)) => "arm64",
         Some((_, 0xF0)) => "font",
-        Some((_, 0x43 | 0x57)) => "text",
+        Some((_, 0x43 | 0x50 | 0x57)) => "text",
         Some((_, 0x4E)) => "numbers",
         _ => "data",
     }
@@ -346,10 +351,15 @@ pub(crate) fn held() -> u64 {
     HELD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// One live model's share of `SLOTS`: its bytes.
-struct CoderSlot(u64);
+/// One live model's share of `SLOTS`: its bytes (and false: not counted, `archive::unslotted`).
+struct CoderSlot(u64, bool);
 
 fn coder_slot(mem: u64) -> CoderSlot {
+    // preparing a batch (`archive::unslotted`): not held back by the coders of the blocks, nor counted with them
+    if crate::archive::in_unslotted() {
+        return CoderSlot(mem, false);
+    }
+    let _lent = crate::archive::lend_work_slot();
     let cap = crate::archive::light_jobs().max(1);
     let mut g = SLOTS.0.lock().unwrap();
     // (waits only while another coder is alive: that one never waits, so it ends and wakes this one; the budget is
@@ -361,11 +371,14 @@ fn coder_slot(mem: u64) -> CoderSlot {
     g.1 += mem;
     HELD.store(g.1, std::sync::atomic::Ordering::Relaxed);
     CODERS.store(g.0, std::sync::atomic::Ordering::Relaxed);
-    CoderSlot(mem)
+    CoderSlot(mem, true)
 }
 
 impl Drop for CoderSlot {
     fn drop(&mut self) {
+        if !self.1 {
+            return;
+        }
         let mut g = SLOTS.0.lock().unwrap();
         g.0 -= 1;
         g.1 -= self.0;
@@ -426,7 +439,7 @@ pub fn decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<u8>, 
     }
     let rev = params[0];
     let ch = params[3] as usize;
-    if !matches!(ch, 0..=4 | 0xA0 | 0xA3 | 0xD0 | 0xE0 | 0xE1 | 0xE2 | 0xF0 | 0x43 | 0x4E | 0x57) {
+    if !matches!(ch, 0..=4 | 0xA0 | 0xA3 | 0xD0 | 0xE0 | 0xE1 | 0xE2 | 0xF0 | 0x43 | 0x4E | 0x50 | 0x57) {
         return Err(format!("unknown fast-engine stream kind {ch:#x}"));
     }
     // (the decoder's pieces count as coders too)
@@ -456,6 +469,44 @@ pub fn decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<u8>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exp 322: a plan cut by coding time is a layout the decoder takes (lengths add up, fork points rise and lie in
+    /// the first piece), whatever the mix of repeats and new bytes; repeats make pieces longer.
+    #[test]
+    fn cost_plans_are_valid_layouts() {
+        let mut r = 9u64;
+        let mut rnd = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    (r >> 56) as u8
+                })
+                .collect()
+        };
+        let noise = rnd(3 << 20);
+        let unit = rnd(5000);
+        let mut mixed = rnd(1 << 20);
+        while mixed.len() < 4 << 20 {
+            mixed.extend_from_slice(&unit);
+        }
+        mixed.extend(rnd(1 << 20));
+        for data in [&noise, &mixed] {
+            for n in [2, 3, 6, 12] {
+                let (forks, lens) = fork::stag_plan_cost(data, n, 2.0);
+                assert_eq!(lens.len(), n);
+                assert_eq!(lens.iter().sum::<usize>(), data.len());
+                assert!(forks.windows(2).all(|w| w[0] <= w[1]) && forks[0] == 0 && forks[n - 1] <= lens[0]);
+            }
+        }
+        // the cost of noise is even: the plan is the byte plan's (within a chunk's rounding)
+        let (_, a) = fork::stag_plan_cost(&noise, 4, 2.0);
+        let (_, b) = stag_plan(noise.len(), 4, 2.0);
+        assert!(a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) < 1 << 16), "{a:?} {b:?}");
+        // the repeats in the middle are cheap: the piece over them is longer than the byte plan's
+        let (_, m) = fork::stag_plan_cost(&mixed, 3, 2.0);
+        let (_, u) = stag_plan(mixed.len(), 3, 2.0);
+        assert!(m[1] > u[1], "{m:?} {u:?}");
+    }
 
     /// A damaged fork member that claims far more than its data can hold is an error, not an allocation of that size.
     #[test]

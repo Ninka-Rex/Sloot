@@ -262,7 +262,11 @@ pub(super) fn explode_inner(data: &[u8], ext: &str, zip: bool) -> (Vec<u8>, Vec<
         // in places stays in: it is often a near copy of another one, which the long-range index finds)
         let poor = lzs && data.len() > 1 << 20 && crate::container::lz_probe(data)[0] > 0.985;
         // (packed-looking ones stay alone, where the stream's own probe stores them instead of modelling noise)
-        let k = if grp && small(data) && crate::container::lz_probe(data)[0] <= 0.985 { class("b") } else { (lzs && !poor).then(|| "~b".to_string()) };
+        // Fonts are a kind of their own: a block of binaries is coded with the font model when it starts with a
+        // font, so fonts among other binaries made the block's model depend on the files' names (dev, medium: the
+        // same files under other names +0.5 %, a block of fonts and resource DLLs in the font model)
+        let kind = if crate::model::ttf::is_sfnt(data) { "f" } else { "b" };
+        let k = if grp && small(data) && crate::container::lz_probe(data)[0] <= 0.985 { class(kind) } else { (lzs && !poor).then(|| "~b".to_string()) };
         return (Vec::new(), vec![Unit { user: data.len() as u64, data: data.to_vec(), key: k, depth: 0, hint: None }]);
     }
     // zip members (raw deflate streams): checksum and size fields are regenerated from the data
@@ -289,6 +293,7 @@ pub(super) fn explode_inner(data: &[u8], ext: &str, zip: bool) -> (Vec<u8>, Vec<
     let plain_total: usize = segs.iter().filter(|s| s.hint.is_none()).map(|s| s.plain.len()).sum();
     put_var(&mut table, segs.len() as u64);
     let mut last = 0;
+    let (mut jb, fid) = (0usize, std::cell::OnceCell::new());
     for (k, s) in segs.into_iter().enumerate() {
         main.extend_from_slice(&data[last..s.pos]);
         put_var(&mut table, (s.pos - last) as u64);
@@ -300,7 +305,16 @@ pub(super) fn explode_inner(data: &[u8], ext: &str, zip: bool) -> (Vec<u8>, Vec<
         match s.hint {
             // code sections of one architecture (the hint is the same for all: (0, kind)) share blocks under agrp
             Some(h) => {
-                let k = if grp && matches!(h, (0, 0xE0..=0xE2)) && small(&s.plain) { class(&format!("x{:x}", h.1)) } else { None };
+                // JBIG2 pages of one file share blocks of JB2_GROUP (one model learns the letters; the blocks run side
+                // by side)
+                let k = if h.1 == crate::bilevel::JBIG2 {
+                    jb += 1;
+                    Some(format!("*jb2-{:08x}-{}", *fid.get_or_init(|| crc32(&data[..data.len().min(1 << 16)])), (jb - 1) / crate::bilevel::JB2_GROUP))
+                } else if grp && matches!(h, (0, 0xE0..=0xE2)) && small(&s.plain) {
+                    class(&format!("x{:x}", h.1))
+                } else {
+                    None
+                };
                 typed.push(Unit { user: s.clen as u64, data: s.plain, key: k, depth: MAX_DEPTH, hint: Some(h) })
             }
             None if plains.is_empty() && s.plain.len() == plain_total => {
@@ -421,6 +435,22 @@ impl<'a> Cursor<'a> {
     fn done(&self) -> bool {
         self.parts.iter().skip(self.k).enumerate().all(|(j, p)| if j == 0 { self.off == p.len() } else { p.is_empty() })
     }
+}
+
+/// The length of the skeleton unit (the file's bytes outside its embedded streams), which comes first among the
+/// units of a recipe of type 1 or 2; `None` for other recipes (the file is its one unit, or has none).
+pub(super) fn skeleton_len(recipe: &[u8]) -> Option<u64> {
+    let mut r = Rd::new(recipe.get(1..)?);
+    if recipe[0] == 2 {
+        let n = r.var().ok()? as usize;
+        r.bytes(n).ok()?;
+        if r.bytes(1).ok()?[0] != 1 {
+            return None;
+        }
+    } else if recipe[0] != 1 {
+        return None;
+    }
+    r.var().ok()
 }
 
 /// Recipe type 3 (a file computed from another entry): (kind, source path).

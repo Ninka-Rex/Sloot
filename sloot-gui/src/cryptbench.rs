@@ -1,14 +1,14 @@
 //! The Encryption tab of Tools > Benchmark: how fast each of the archive ciphers encrypts and decrypts on this
 //! machine. `sloot cryptbench` measures (one core, in memory); this shows its lines as they arrive, fastest first.
 
-use crate::cli;
+use crate::cli::{self, lock};
 use crate::style;
 use egui::{RichText, Ui};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Buffer sizes offered, in MB: the size of one sealed record.
@@ -48,10 +48,6 @@ struct Shared {
     rows: Vec<Row>,
     done: bool,
     error: Option<String>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 struct Run {

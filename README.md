@@ -5,11 +5,18 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ninka-Rex/Sloot/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Ninka-Rex/Sloot?include_prereleases&label=release"></a>
-  <a href="https://github.com/Ninka-Rex/Sloot/releases"><img alt="Release date" src="https://img.shields.io/github/release-date/Ninka-Rex/Sloot"></a>
-  <a href="https://github.com/Ninka-Rex/Sloot/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/Ninka-Rex/Sloot/total"></a>
-  <a href="https://github.com/Ninka-Rex/Sloot/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/Ninka-Rex/Sloot?style=flat"></a>
-  <a href="LICENSE"><img alt="License: MPL 2.0" src="https://img.shields.io/badge/license-MPL_2.0-8A2BE2"></a>
+  <a href="https://github.com/Ninka-Rex/Sloot/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Ninka-Rex/Sloot?include_prereleases&label=release&style=flat&labelColor=1b2e26&color=2bb673"></a>
+  <a href="https://github.com/Ninka-Rex/Sloot/releases"><img alt="Release date" src="https://img.shields.io/github/release-date/Ninka-Rex/Sloot?style=flat&labelColor=1b2e26&color=38c98a"></a>
+  <a href="https://github.com/Ninka-Rex/Sloot/releases"><img alt="Total downloads" src="https://img.shields.io/github/downloads/Ninka-Rex/Sloot/total?style=flat&labelColor=1b2e26&color=43c4a0"></a>
+  <a href="https://github.com/Ninka-Rex/Sloot/actions/workflows/build.yml"><img alt="Build status (main)" src="https://img.shields.io/github/actions/workflow/status/Ninka-Rex/Sloot/.github/workflows/ci.yml?branch=main&label=CI&style=flat&labelColor=1b2e26"></a>
+  <a href="https://github.com/Ninka-Rex/Sloot/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/Ninka-Rex/Sloot?style=flat&labelColor=1b2e26&color=7ed957"></a>
+  <a href="https://github.com/Ninka-Rex/Sloot/watchers"><img alt="Watchers" src="https://img.shields.io/github/watchers/Ninka-Rex/Sloot?style=flat&labelColor=1b2e26&color=5ec962"></a>
+  <a href="https://github.com/Ninka-Rex/Sloot/issues"><img alt="Open issues" src="https://img.shields.io/github/issues/Ninka-Rex/Sloot?style=flat&labelColor=1b2e26&color=a3e048"></a>
+  <br>
+  <a href="https://github.com/Ninka-Rex/Sloot"><img alt="Repo size" src="https://img.shields.io/github/repo-size/Ninka-Rex/Sloot?style=flat&labelColor=1b2e26&color=26a69a"></a>
+  <a href="https://github.com/Ninka-Rex/Sloot"><img alt="File count" src="https://img.shields.io/github/directory-file-count/Ninka-Rex/Sloot?style=flat&labelColor=1b2e26&color=34b89a"></a>
+  <a href="https://github.com/Ninka-Rex/Sloot"><img alt="GitHub license" src="https://img.shields.io/github/license/Ninka-Rex/Sloot?style=flat&labelColor=1b2e26&color=4ecdc4"></a>
+  <a href="https://sloot.stellar.moe"><img alt="Website" src="https://img.shields.io/badge/website-sloot.stellar.moe-43c4a0?style=flat&labelColor=1b2e26"></a>
 </p>
 
 <p align="center">

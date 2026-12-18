@@ -194,19 +194,27 @@ pub fn begin_block(user: u64, raw: u64) {
     }
 }
 
-/// `f` to run on another thread, carrying this thread's archive block, quiet flag, pool lease and batch share.
+/// `f` to run on another thread, carrying this thread's archive block, quiet flag, pool lease, batch share and
+/// whether it waits for the coders' slots (`archive::unslotted`).
 pub fn carry<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
     let b = BLOCK.with(|b| b.get());
     let q = QUIET.with(|q| q.get());
     // ... and the memory reservation of the task it works for (`archive::pool::Lease`)
     let l = crate::archive::lease();
     let share = crate::archive::batch_share();
+    let wide = crate::archive::wide_block();
+    let unslotted = crate::archive::in_unslotted();
     move || {
+        crate::archive::set_wide_block(wide);
         BLOCK.with(|x| x.set(b));
         QUIET.with(|x| x.set(q));
         crate::archive::set_lease(l);
         crate::archive::set_batch_share(share);
-        f()
+        if unslotted {
+            crate::archive::unslotted(f)
+        } else {
+            f()
+        }
     }
 }
 
@@ -554,6 +562,7 @@ pub fn start(verb: &'static str, name: String) -> Reporter {
         let mut code_t0: Option<f64> = None;
         let mut eta_s: Option<f64> = None;
         let mut last_el = 0f64;
+        let mut done_max = 0u64;
         let mut overall = Overall::default();
         let mut emit = |k: usize| {
             let st = ST.lock().unwrap();
@@ -618,8 +627,9 @@ pub fn start(verb: &'static str, name: String) -> Reporter {
                     act.push((label, if t.total > 0 { d * 100 / t.total } else { 0 }));
                 }
             }
+            let raw_done = done;
             let tot = tot.max(EXPECT.load(Relaxed));
-            let pct = if tot > 0 { done as f64 * 100.0 / tot as f64 } else { 0.0 };
+            let pct = if tot > 0 { raw_done as f64 * 100.0 / tot as f64 } else { 0.0 };
             let shown = SHOWN.load(Relaxed);
             // ratio and bpb use user-scaled input bytes (blocks track resize deltas; unblocked streams use shown/tot)
             let scale = if shown > 0 && tot > 0 { shown as f64 / tot as f64 } else { 1.0 };
@@ -629,13 +639,18 @@ pub fn start(verb: &'static str, name: String) -> Reporter {
             } else {
                 String::new()
             };
-            let (tot, done) = if shown > 0 { (shown, (pct / 100.0 * shown as f64) as u64) } else { (tot, done) };
+            let (tot, done) = if shown > 0 { (shown, (pct / 100.0 * shown as f64) as u64) } else { (tot, raw_done) };
+            done_max = done_max.max(done);
+            if tot > 0 {
+                done_max = done_max.min(tot);
+            }
+            let done = done_max;
             if done > 0 && code_t0.is_none() {
                 code_t0 = Some(el);
             }
             let ce = code_t0.map_or(0.0, |c| el - c);
             let speed = done as f64 / ce.max(1e-3);
-            hist30.push_back((el, done));
+            hist30.push_back((el, raw_done));
             while hist30.len() > 2 && hist30[0].0 < el - 30.0 {
                 hist30.pop_front();
             }
@@ -652,8 +667,8 @@ pub fn start(verb: &'static str, name: String) -> Reporter {
                     }
                 });
             } else if done > 0 && tot > done && ce >= 3.0 && (pct >= 0.2 || done >= (256 << 10)) {
-                let (t30, d30) = hist30[0];
-                let v_win = if el - t30 >= 4.0 && done > d30 { (done - d30) as f64 / (el - t30) } else { speed };
+                let (t30, rd30) = hist30[0];
+                let v_win = if el - t30 >= 4.0 && raw_done > rd30 { (raw_done - rd30) as f64 * scale / (el - t30) } else { speed };
                 let f = (done as f64 / tot as f64).clamp(0.0, 1.0);
                 let w_win = if ce < 10.0 { 0.25 } else { 0.35 + 0.35 * f };
                 let v_eff = ((1.0 - w_win) * speed + w_win * v_win).max(1.0);
@@ -682,12 +697,12 @@ pub fn start(verb: &'static str, name: String) -> Reporter {
             }
             let pct = bar * 100.0;
             let eta = eta_s.map_or("-".to_string(), fmt_time);
-            hist.push_back((el, done, coded_in, outb));
+            hist.push_back((el, raw_done, coded_in, outb));
             while hist.len() > 2 && hist[0].0 < el - 10.0 {
                 hist.pop_front();
             }
-            let (t1, d1, i1, o1) = hist[0];
-            let now = if el - t1 >= 2.0 { done.saturating_sub(d1) as f64 / (el - t1) } else { speed };
+            let (t1, rd1, i1, o1) = hist[0];
+            let now = if el - t1 >= 2.0 { raw_done.saturating_sub(rd1) as f64 * scale / (el - t1) } else { speed };
             // bits per input byte of the coded part: over the last ~10 s and overall
             let bpb = if outb > 0 && coded_in >= (1u64 << 20) as f64 {
                 let avg = outb as f64 * 8.0 / coded_in;

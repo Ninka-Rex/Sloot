@@ -141,6 +141,198 @@ impl LinkRule {
     }
 }
 
+/// Contexts of a PDF page's text (kind 0x50).
+pub(super) const PSN: usize = 3;
+
+/// The text of a PDF page as its strings (exp 319): kerned text is drawn as `[(I s)-5.5(w)2.5(ung m)8.1(y)]TJ`, so
+/// the bytes before a letter are often a number. This follows the letters inside `( )` alone: the word so far and the
+/// one before it, and, between strings, the last two letters with the number being written. A string longer than 200
+/// bytes is taken for binary data that happened to hold a `(` (fonts and images share the stream): outside again.
+///
+/// `hex` (exp 323, fast rev 14): strings of glyph numbers, `[<2B0816>10<03>1<2506>]TJ` (subset fonts), are followed as
+/// the bytes they write: the last glyphs and where the next digit falls in a glyph, and words of glyphs, the most
+/// frequent glyph being taken for the space; between strings the last two glyphs stand for the letters.
+#[derive(Clone, Default)]
+pub(super) struct PdfStr {
+    depth: u8,
+    esc: bool,
+    slen: u32,
+    w: u64,
+    w1: u64,
+    l2: u32,
+    l4: u32,
+    oh: u64,
+    hex: bool,
+    wide: bool, // rev 15: 2-byte glyph numbers (`<00440045>`) are followed as glyphs
+    zc: u16,    // how often the first byte of a byte pair was 0 lately (of 4096)
+    ph: u8,     // the first byte of the glyph being written
+    hx: u8,  // hex strings: 0 outside, 1 after a `<`, 2 inside
+    nk: u16, // hex digits so far in this string
+    hi: u8,  // the first digit of the byte being written
+    g: u32,  // the last 4 glyph bytes of hex strings
+    gh: u64, // a hash of the last 6
+    gw: u64, // the glyph word so far (glyphs since the most frequent one, taken for the space)
+    gw1: u64,
+    sp: u8,
+    gn: u32,
+    freq: Option<Box<[u16; 256]>>,
+}
+
+impl PdfStr {
+    pub(super) fn new(hex: bool, wide: bool) -> PdfStr {
+        PdfStr { hex, wide, ..Default::default() }
+    }
+
+    pub(super) fn byte(&mut self, c: u8) {
+        if self.depth > 0 {
+            self.slen += 1;
+            if self.slen > 200 {
+                self.depth = 0;
+                self.esc = false;
+                self.brk();
+                return;
+            }
+            if self.esc {
+                self.esc = false;
+                self.ch(c);
+                return;
+            }
+            match c {
+                b'\\' => self.esc = true,
+                b'(' => {
+                    self.depth = self.depth.saturating_add(1);
+                    self.ch(c);
+                }
+                b')' => {
+                    self.depth -= 1;
+                    if self.depth == 0 {
+                        self.oh = 0;
+                    } else {
+                        self.ch(c);
+                    }
+                }
+                _ => self.ch(c),
+            }
+        } else if self.hx == 2 {
+            let v = match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'A'..=b'F' => Some(c - b'A' + 10),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                _ => None,
+            };
+            match v {
+                Some(v) if self.nk < if self.wide { 4095 } else { 255 } => {
+                    if self.nk & 1 == 1 {
+                        let mut b = self.hi << 4 | v;
+                        let first = self.nk & 2 == 0; // the first byte of a pair
+                        let mut whole = true;
+                        if self.wide {
+                            let two = self.zc > 3584;
+                            if first {
+                                self.zc = self.zc - (self.zc >> 4) + if b == 0 { 256 } else { 0 };
+                            }
+                            if two {
+                                // glyphs of 2 bytes, mostly 00xx: the pair is one glyph
+                                if first {
+                                    self.ph = b;
+                                    whole = false;
+                                } else {
+                                    b ^= self.ph.wrapping_mul(0x9D);
+                                }
+                            }
+                        }
+                        if whole {
+                            self.glyph(b);
+                            self.g = self.g << 8 | b as u32;
+                            self.l2 = (self.l2 << 8 | b as u32) & 0xFFFF;
+                            self.l4 = self.l4 << 8 | b as u32;
+                            self.gh = (self.gh ^ b as u64).wrapping_mul(0x2127_599B_F432_5C37).rotate_left(11) & 0xFFFF_FFFF_FFFF;
+                        }
+                    } else {
+                        self.hi = v;
+                    }
+                    self.nk += 1;
+                }
+                _ if c == b' ' || c == b'\n' || c == b'\r' => {}
+                _ => {
+                    self.hx = 0;
+                    self.oh = if c == b'>' { 0 } else { (self.oh ^ c as u64).wrapping_mul(0x100_0000_01B3) };
+                }
+            }
+        } else if self.hx == 1 && c.is_ascii_hexdigit() {
+            self.hx = 2;
+            self.nk = 0;
+            self.byte(c);
+        } else if c == b'(' {
+            self.hx = 0;
+            self.depth = 1;
+            self.slen = 0;
+        } else {
+            self.hx = (self.hex && c == b'<' && self.hx == 0) as u8;
+            self.oh = (self.oh ^ c as u64).wrapping_mul(0x100_0000_01B3);
+        }
+    }
+
+    fn glyph(&mut self, b: u8) {
+        let f = self.freq.get_or_insert_with(|| Box::new([0; 256]));
+        f[b as usize] += 1;
+        if f[b as usize] == u16::MAX {
+            f.iter_mut().for_each(|x| *x >>= 1);
+        }
+        self.gn += 1;
+        if self.gn % 64 == 0 {
+            // the space: the most frequent glyph byte (the first of the highest count)
+            let mut best = 0;
+            for i in 1..256 {
+                if f[i] > f[best] {
+                    best = i;
+                }
+            }
+            self.sp = best as u8;
+        }
+        if b == self.sp {
+            if self.gw != 0 {
+                self.gw1 = self.gw;
+                self.gw = 0;
+            }
+        } else {
+            self.gw = (self.gw ^ b as u64).wrapping_mul(0x2127_599B_F432_5C37).rotate_left(7);
+        }
+    }
+
+    fn ch(&mut self, c: u8) {
+        self.l2 = (self.l2 << 8 | c as u32) & 0xFFFF;
+        self.l4 = self.l4 << 8 | c as u32;
+        if c.is_ascii_alphabetic() || c >= 0x80 || c == b'\'' {
+            self.w = (self.w ^ c as u64).wrapping_mul(0x2127_599B_F432_5C37).rotate_left(7);
+        } else {
+            self.brk();
+        }
+    }
+
+    fn brk(&mut self) {
+        if self.w != 0 {
+            self.w1 = self.w;
+            self.w = 0;
+        }
+    }
+
+    pub(super) fn ctx(&self) -> [u64; PSN] {
+        if self.hx == 2 {
+            let nib = ((self.nk & 3) as u64) << 4 | if self.nk & 1 == 1 { self.hi as u64 } else { 0 };
+            [
+                hash(136, ((self.g & 0xFF_FFFF) as u64) << 8 | nib),
+                hash(137, self.gw << 8 | nib),
+                hash(138, (self.gw1.rotate_left(17) ^ self.gw) << 8 | nib),
+            ]
+        } else if self.depth > 0 {
+            [hash(130, self.w ^ ((self.l2 & 0xFF) as u64) << 56), hash(132, self.w1.rotate_left(17) ^ self.w ^ 1), hash(134, self.l4 as u64)]
+        } else {
+            [hash(131, (self.l2 as u64) << 40 ^ self.oh), hash(133, self.oh ^ (self.w ^ self.gw).rotate_left(9)), hash(135, (self.l4 as u64) << 32 ^ self.oh)]
+        }
+    }
+}
+
 /// 2D neighbourhood match (image v2, exp 176; the main model's `imt`): at each pixel start, where this pixel's
 /// neighbourhood (W, WW, N, NW, NE pixels) was last seen; while it keeps predicting, its next pixel's bytes are the
 /// expected ones.
@@ -360,6 +552,11 @@ impl Model {
             // order 0: one context for everything (the last place)
             cx[self.n - 1] = 0x0F0F;
         }
+        if let Some(ps) = &self.ps {
+            // a PDF page's strings (in the places before the line contexts)
+            let k = self.n - self.o0 as usize - TXN - if self.num.is_some() { 3 } else { 0 } - PSN;
+            cx[k..k + PSN].copy_from_slice(&ps.ctx());
+        }
         if let Some(t) = &self.tx {
             // line structure and token prefixes (the main model's textx contexts 81-83, 86, 95, 96)
             let k = self.n - self.o0 as usize - TXN - if self.num.is_some() { 3 } else { 0 };
@@ -418,7 +615,7 @@ impl Model {
             // byte 3; earlier bytes predicted from the previous instructions' opcode / registers / same byte
             let k = self.n - self.o0 as usize - ARMN;
             let kb = (self.buf.len() & 3) as u64;
-            let part = if kb == 0 { 0 } else { c4 as u64 & ((1u64 << (8 * kb)) - 1) } | kb << 24;
+            let part = if kb == 0 { 0 } else { c4 & ((1u64 << (8 * kb)) - 1) } | kb << 24;
             let op = |w: u32| (w >> 21) as u64;
             let (w1, w2) = (h[0], h[1]);
             let byte = |w: u32| ((w >> (24 - 8 * kb)) & 0xff) as u64;
@@ -455,7 +652,7 @@ impl Model {
         let (ww, nn) = (px(2 * ch), px(2 * st));
         let cl = |v: i32| v.clamp(0, 255);
         let grad = cl(w + n - nw);
-        let med = if nw >= w.max(n) { w.min(n) } else if nw <= w.min(n) { w.max(n) } else { w + n - nw };
+        let med = crate::pix::median_edge(w, n, nw);
         // the previous channel of this pixel: how far it was from its own gradient prediction, and its deltas
         let (rc, dh, dv) = if k > 0 {
             let (c, cw, cn, cnw) = (px(1), px(1 + ch), px(1 + st), px(1 + st + ch));

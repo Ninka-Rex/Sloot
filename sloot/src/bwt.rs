@@ -13,7 +13,9 @@
 //! Params: `[BWT_REV]`; payload: see `compress`.
 
 use crate::cm::coder::{Decoder, Encoder};
+use crate::cm::apm::Apm16;
 use crate::cm::logistic::{squash16, stretch};
+use crate::cm::statemap::DT;
 use crate::container::put_var;
 
 pub const BWT_REV: u8 = 1;
@@ -23,16 +25,6 @@ struct Ctr {
     t: Vec<u32>,
     limit: u32,
 }
-
-static DT: [u32; 1024] = {
-    let mut t = [0u32; 1024];
-    let mut i = 0;
-    while i < 1024 {
-        t[i] = (1 << 17) / (2 * i as u32 + 3);
-        i += 1;
-    }
-    t
-};
 
 impl Ctr {
     fn new(n: usize, limit: u32) -> Ctr {
@@ -50,48 +42,8 @@ impl Ctr {
         let e = *cell;
         let n = e & 1023;
         let p = (e >> 10) as i64;
-        let np = p + ((((y as i64) << 22) - p) * DT[n as usize] as i64 >> 16);
+        let np = p + ((((y as i64) << 22) - p) * unsafe { *DT.get_unchecked(n as usize) } as i64 >> 16);
         *cell = ((np.clamp(64, (1 << 22) - 64) as u32) << 10) | (n + (n < self.limit) as u32);
-    }
-}
-
-/// Interpolating SSE over 33 buckets of the stretched probability.
-struct Apm {
-    t: Vec<u16>,
-    idx: usize,
-    rate: i32,
-}
-
-impl Apm {
-    fn new(n: usize, rate: i32) -> Apm {
-        let mut t = vec![0u16; n * 33];
-        for i in 0..n {
-            for j in 0..33 {
-                t[i * 33 + j] = squash16((j as i32 - 16) * 128).clamp(16, 65520) as u16;
-            }
-        }
-        Apm { t, idx: 0, rate }
-    }
-    #[inline(always)]
-    fn p(&mut self, st: i32, cx: usize) -> i32 {
-        let s = st.clamp(-2047, 2047) + 2048;
-        self.p_lw((s >> 7) as usize, s & 127, cx)
-    }
-    #[inline(always)]
-    fn p_lw(&mut self, lo: usize, w: i32, cx: usize) -> i32 {
-        let base = cx * 33 + lo;
-        self.idx = base + (w >> 6) as usize;
-        debug_assert!(base + 1 < self.t.len());
-        let (a, b) = unsafe { (*self.t.get_unchecked(base), *self.t.get_unchecked(base + 1)) };
-        (a as i32 * (128 - w) + b as i32 * w) >> 7
-    }
-    #[inline(always)]
-    fn up(&mut self, y: u32) {
-        let g = ((y as i32) << 16) + ((y as i32) << self.rate) - 2 * y as i32;
-        debug_assert!(self.idx < self.t.len());
-        let cell = unsafe { self.t.get_unchecked_mut(self.idx) };
-        let v = *cell as i32;
-        *cell = (v + ((g - v) >> self.rate)).clamp(16, 65520) as u16;
     }
 }
 
@@ -127,8 +79,8 @@ struct Model {
     w: Vec<i32>,
     w2: Vec<i32>,
     x: [i32; NI],
-    a1: Apm,
-    a2: Apm,
+    a1: Apm16,
+    a2: Apm16,
     // state
     c0: usize, // partial byte with a leading 1
     c1: usize,
@@ -152,7 +104,7 @@ struct Model {
     fi: [usize; 4],
     fsel: usize,
     fpm: i32,
-    fa2: Apm,
+    fa2: Apm16,
     fhist: usize,
 }
 
@@ -167,8 +119,8 @@ impl Model {
             w: vec![(1 << 16) / NI as i32; RQ * 8 * NI],
             w2: vec![(1 << 16) / NI as i32; 256 * NI],
             x: [0; NI],
-            a1: Apm::new(1 << 16, 7),
-            a2: Apm::new(RQ << 8, 7),
+            a1: Apm16::new(1 << 16, 7),
+            a2: Apm16::new(RQ << 8, 7),
             c0: 1,
             c1: 0,
             c2: 0,
@@ -190,7 +142,7 @@ impl Model {
             fi: [0; 4],
             fsel: 0,
             fpm: 2048,
-            fa2: Apm::new(256, 7),
+            fa2: Apm16::new(256, 7),
             fhist: 0,
         }
     }
@@ -202,6 +154,9 @@ impl Model {
         self.i1 = self.c1 << 8 | c0;
         // run length with the byte two back: runs that alternate between two bytes
         self.ir2 = (self.rq << 8 | self.c2) << 8 | c0;
+        // Prefetch L3-resident a1 row and run2 cell before the mixer dot products
+        self.a1.prefetch(self.i1);
+        crate::cm::prefetch(self.run2.t.as_ptr().wrapping_add(self.ir2) as *const u8);
         self.x[0] = stretch(self.o0.p(c0));
         self.x[1] = stretch(self.o0f.p(c0));
         self.x[2] = stretch(self.o1.p(self.i1));
@@ -606,7 +561,7 @@ pub fn compress(data: &[u8]) -> (Vec<u8>, Vec<u8>) {
     });
     let sl = SEG_LEN;
     let segs: Vec<(usize, &[u8])> = bw.iter().enumerate().flat_map(|(k, b)| b.u.chunks(sl).map(move |c| (k, c))).collect();
-    let coded: Vec<Vec<u8>> = crate::archive::par_map(segs.len(), crate::archive::light_jobs(), |i| code(segs[i].1));
+    let coded: Vec<Vec<u8>> = crate::archive::par_map_work(segs.len(), crate::archive::light_jobs(), |i| code(segs[i].1));
     let mut payload = Vec::with_capacity(coded.iter().map(|c| c.len() + 8).sum::<usize>() + 16);
     put_var(&mut payload, blocks.len() as u64);
     let mut i = 0;
@@ -679,7 +634,7 @@ pub fn decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<u8>, 
     if total != len || !r.done() {
         return Err("damaged BWT stream".into());
     }
-    let un: Vec<Vec<u8>> = crate::archive::par_map(segs.len(), crate::archive::light_jobs(), |i| uncode(segs[i].2, segs[i].1));
+    let un: Vec<Vec<u8>> = crate::archive::par_map_work(segs.len(), crate::archive::light_jobs(), |i| uncode(segs[i].2, segs[i].1));
     let mut strs: Vec<Vec<u8>> = blocks.iter().map(|b| Vec::with_capacity(b.0)).collect();
     for (s, u) in segs.iter().zip(un) {
         strs[s.0].extend_from_slice(&u);

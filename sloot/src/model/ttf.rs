@@ -267,9 +267,7 @@ impl Ttf {
     }
 
     fn after_instr(&mut self) {
-        if self.ncont < 0 {
-            self.end_glyph();
-        } else if self.npts == 0 {
+        if self.ncont < 0 || self.npts == 0 {
             self.end_glyph();
         } else {
             self.g = G::Flags;
@@ -287,7 +285,7 @@ impl Ttf {
         if !self.dir_done {
             if self.dir_off == 0 && pos == 16 && self.buf.starts_with(b"ttcf") {
                 let off = rd32(&self.buf, 12);
-                if off >= 16 && off <= (1 << 20) {
+                if (16..=(1 << 20)).contains(&off) {
                     self.dir_off = off;
                 }
             }
@@ -324,7 +322,7 @@ impl Ttf {
             self.expose(pos);
             return;
         }
-        if pos - 1 >= self.glyf.0 && pos - 1 < self.glyf.0 + self.glyf.1 {
+        if pos > self.glyf.0 && pos - 1 < self.glyf.0 + self.glyf.1 {
             self.glyph_byte(b);
         }
         // a glyph starting exactly at the next position
@@ -482,7 +480,7 @@ impl Ttf {
         let (xo, xl) = self.hdmx;
         if xo > 0 && pos >= xo + 8 && pos < xo + xl && xo + 8 <= self.buf.len() {
             let size = rd32(&self.buf, xo + 4);
-            if size >= 3 && size < 1 << 20 {
+            if (3..1 << 20).contains(&size) {
                 let r = (pos - xo - 8) / size;
                 let j = (pos - xo - 8) % size;
                 let rs = xo + 8 + r * size;

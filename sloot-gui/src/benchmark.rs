@@ -3,14 +3,14 @@
 //! temporary folder (nothing is shipped or read from the user's files). Each profile compresses and decompresses
 //! its sample with the `sloot` program, one at a time; the round trip is checked byte for byte.
 
-use crate::cli;
+use crate::cli::{self, lock};
 use crate::style;
 use egui::{RichText, Ui};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SIZE: egui::Vec2 = egui::vec2(720.0, 440.0);
@@ -170,10 +170,6 @@ struct Shared {
     stage_start: Option<Instant>,
     done: bool,
     cancelled: bool,
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 struct Run {
@@ -585,7 +581,7 @@ fn results_table(ui: &mut Ui, rows: &[Row], current: usize, done: bool) {
                     match r.ok {
                         Some(true) => ui.colored_label(style::ok(ui), "OK"),
                         Some(false) => ui
-                            .colored_label(style::ERR, if r.note.is_empty() { "Mismatch".to_string() } else { format!("Failed: {}", shorten(&r.note, 10)) })
+                            .colored_label(style::ERR, if r.note.is_empty() { "Mismatch".to_string() } else { format!("Failed: {}", style::shorten(&r.note, 10)) })
                             .on_hover_text(&r.note),
                         None => ui.weak("-"),
                     };
@@ -614,10 +610,6 @@ fn results_table(ui: &mut Ui, rows: &[Row], current: usize, done: bool) {
                 });
             });
         });
-}
-
-fn shorten(s: &str, max: usize) -> String {
-    if s.chars().count() <= max { s.to_string() } else { format!("{}...", s.chars().take(max - 3).collect::<String>()) }
 }
 
 #[cfg(test)]

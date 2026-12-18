@@ -78,10 +78,8 @@ pub fn attach(main: isize) {
 }
 
 unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
-    if msg == WM_SYSCOMMAND && (wp.0 as u32 & 0xFFF0) == SC_MINIMIZE && ENABLED.load(Ordering::Relaxed) {
-        if to_tray() {
-            return LRESULT(0);
-        }
+    if msg == WM_SYSCOMMAND && (wp.0 as u32 & 0xFFF0) == SC_MINIMIZE && ENABLED.load(Ordering::Relaxed) && to_tray() {
+        return LRESULT(0);
     }
     // SAFETY: the next procedure in the chain, same arguments
     unsafe { DefSubclassProc(h, msg, wp, lp) }

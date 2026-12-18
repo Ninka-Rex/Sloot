@@ -102,7 +102,7 @@ impl<'a> Emu<'a> {
             prev,
             wmask: wsize - 1,
             hmask: (1 << hbits) - 1,
-            shift: (hbits + 2) / 3,
+            shift: hbits.div_ceil(3),
             ins: 0,
             good,
             lazy,
@@ -728,7 +728,7 @@ pub fn rebuild(plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
         let hdr = if btype == 2 && hdr_bits == 0 {
             Vec::new()
         } else {
-            r.bytes(((hdr_bits + 7) / 8).max(if btype == 0 { 1 } else { 0 }) as usize)?.to_vec()
+            r.bytes(hdr_bits.div_ceil(8).max(if btype == 0 { 1 } else { 0 }) as usize)?.to_vec()
         };
         if btype != 0 {
             ntok_total += ntok as usize;

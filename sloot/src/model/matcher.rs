@@ -34,12 +34,34 @@ impl SharedText {
         let (fb, ft) = unsafe { &mut *self.d.get() };
         let from = fb.len();
         fb.extend_from_slice(chunk);
-        for end in (from + 1).max(self.minlen)..=fb.len() {
-            let mut h: u32 = 0;
-            for &b in &fb[end - self.minlen..end] {
-                h = (h ^ b as u32).wrapping_mul(0x2F0F_3A6D).rotate_left(11);
+        let start = (from + 1).max(self.minlen);
+        let last = fb.len();
+        if start > last {
+            return;
+        }
+        let minlen = self.minlen;
+        let mask = self.mask;
+        let fbp = fb.as_ptr();
+        let ftp = ft.as_mut_ptr();
+        // Batch-hash 16 positions at a time and prefetch ft[h] so DRAM write-allocate misses overlap
+        let mut hs = [0usize; 16];
+        let mut end = start;
+        while end <= last {
+            let cnt = (last - end + 1).min(16);
+            for j in 0..cnt {
+                let e = end + j;
+                let mut h: u32 = 0;
+                for k in (e - minlen)..e {
+                    h = (h ^ (*fbp.add(k) as u32)).wrapping_mul(0x2F0F_3A6D).rotate_left(11);
+                }
+                let idx = (hash3(h, 0x51, 0) as usize) & mask;
+                hs[j] = idx;
+                crate::cm::prefetch(ftp.add(idx) as *const u8);
             }
-            ft[(hash3(h, 0x51, 0) as usize) & self.mask] = end as u32;
+            for j in 0..cnt {
+                *ftp.add(hs[j]) = (end + j) as u32;
+            }
+            end += cnt;
         }
     }
 }
@@ -187,11 +209,25 @@ impl MatchModel {
             }
             let h = (hash3(h, 0x51, 0) as usize) & self.mask;
             if self.len == 0 {
-                let cand = self.ht[h] as usize;
+                let cand = unsafe { *self.ht.get_unchecked(h) } as usize;
                 if cand > 0 {
-                    let mut l = 0;
-                    while l < 65535 && l < cand && buf[cand - 1 - l] == buf[pos - 1 - l] {
-                        l += 1;
+                    let lim = 65535usize.min(cand);
+                    let mut l = 0usize;
+                    let bp = buf.as_ptr();
+                    unsafe {
+                        while l + 8 <= lim {
+                            let a = (bp.add(cand - l - 8) as *const u64).read_unaligned().to_le();
+                            let b = (bp.add(pos - l - 8) as *const u64).read_unaligned().to_le();
+                            let x = a ^ b;
+                            if x != 0 {
+                                l += (x.leading_zeros() >> 3) as usize;
+                                break;
+                            }
+                            l += 8;
+                        }
+                        while l < lim && *bp.add(cand - 1 - l) == *bp.add(pos - 1 - l) {
+                            l += 1;
+                        }
                     }
                     if l >= self.minlen {
                         self.gap = false;
@@ -205,11 +241,26 @@ impl MatchModel {
             if self.len == 0 {
                 if let Some(s) = &self.foreign {
                     let (fb, ft) = s.get();
-                    let cand = ft[h] as usize;
+                    let cand = unsafe { *ft.get_unchecked(h) } as usize;
                     if cand > 0 && cand < fb.len() {
-                        let mut l = 0;
-                        while l < 65535 && l < cand && l < pos && fb[cand - 1 - l] == buf[pos - 1 - l] {
-                            l += 1;
+                        let lim = 65535usize.min(cand).min(pos);
+                        let mut l = 0usize;
+                        let fp = fb.as_ptr();
+                        let bp = buf.as_ptr();
+                        unsafe {
+                            while l + 8 <= lim {
+                                let a = (fp.add(cand - l - 8) as *const u64).read_unaligned().to_le();
+                                let b = (bp.add(pos - l - 8) as *const u64).read_unaligned().to_le();
+                                let x = a ^ b;
+                                if x != 0 {
+                                    l += (x.leading_zeros() >> 3) as usize;
+                                    break;
+                                }
+                                l += 8;
+                            }
+                            while l < lim && *fp.add(cand - 1 - l) == *bp.add(pos - 1 - l) {
+                                l += 1;
+                            }
                         }
                         if l >= self.minlen {
                             self.gap = false;
@@ -220,7 +271,7 @@ impl MatchModel {
                     }
                 }
             }
-            self.ht[h] = pos as u32;
+            unsafe { *self.ht.get_unchecked_mut(h) = pos as u32 };
         }
         if self.len > 0 {
             self.expected = self.at(buf, self.ptr) as u32 | 256;
@@ -235,6 +286,17 @@ impl MatchModel {
             l if l < 64 => 20 + ((l - 32) >> 3),
             l if l < 512 => 24 + ((l - 64) >> 6).min(6),
             _ => 31,
+        }
+    }
+
+    /// Prefetch `sm2` (2 MiB) / `sm3` (256 KiB) ahead of `predict()` so L3 latency overlaps with `ctxin`.
+    #[inline(always)]
+    pub(crate) fn prefetch(&self, c0: u32, bp: u32, c1: u32) {
+        if self.len > 0 && (self.expected >> (8 - bp)) == c0 {
+            self.sm2.prefetch(((self.expected & 0xff) as usize) << 11 | (bp as usize) << 8 | (c1 & 0xff) as usize);
+        }
+        if self.dexp != 0 {
+            self.sm3.prefetch(((self.dexp & 0xff) as usize) << 8 | c0 as usize);
         }
     }
 

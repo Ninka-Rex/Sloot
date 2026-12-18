@@ -5,13 +5,17 @@ use super::*;
 impl Model {
     #[inline(always)]
     pub(super) fn p_k<const V: bool>(&mut self) -> u32 {
-        if self.bpos == 0 && self.cr_len > 0 {
-            self.cr = self.mlen >= self.cr_len && self.streak >= self.cr_k && (self.cr_p == 0 || {
-                let e = (self.mexp >> 7) & 1;
-                let lb = (self.mlen.min(31)) * 2 + e as usize;
-                let q = self.mm.p(lb);
-                (if e == 1 { q } else { 4095 - q }) >= self.cr_p
-            });
+        if self.bpos == 0 {
+            self.rcol = if self.rlen > 1 { (self.buf.len() % self.rlen) & 7 } else { 0 };
+            self.icol = if self.iv2 { (self.buf.len() % self.img.map_or(1, |i| i.1)) & 3 } else { 0 };
+            if self.cr_len > 0 {
+                self.cr = self.mlen >= self.cr_len && self.streak >= self.cr_k && (self.cr_p == 0 || {
+                    let e = (self.mexp >> 7) & 1;
+                    let lb = (self.mlen.min(31)) * 2 + e as usize;
+                    let q = self.mm.p(lb);
+                    (if e == 1 { q } else { 4095 - q }) >= self.cr_p
+                });
+            }
         }
         if self.cr {
             return self.p_cruise();
@@ -33,7 +37,7 @@ impl Model {
             }
         }
         let c1 = (self.c4 & 0xFF) as usize;
-        // Prefetch a2 / a3 rows before the mixer dot products so L3 latency overlaps with mixing
+        // Prefetch a2 / a3 and mx2 / mx3 weight rows before the mixer dot products so L2/L3 latency overlaps
         if self.rev >= 13 {
             let a2c = if self.iv2 { (self.ilp as usize) << 8 | self.c0 as usize } else { c1 << 8 | self.c0 as usize };
             let p2 = self.a2.t.as_ptr().wrapping_add(a2c * 33);
@@ -44,6 +48,33 @@ impl Model {
                 let p3 = a3.t.as_ptr().wrapping_add(a3c * 33);
                 crate::cm::prefetch(p3 as *const u8);
                 crate::cm::prefetch(p3.wrapping_add(16) as *const u8);
+            }
+            if let Some(m3) = &self.mx3 {
+                let c2 = (self.c4 >> 8 & 0xFF) as usize;
+                let s3 = (if self.iv2 { (self.ipred as usize) >> 4 } else { c2 >> 4 }) * 256 + self.c0 as usize;
+                let pw3 = m3.w.as_ptr().wrapping_add(s3 * m3.n) as *const u8;
+                crate::cm::prefetch(pw3);
+                if m3.n > 16 {
+                    crate::cm::prefetch(pw3.wrapping_add(64));
+                }
+            }
+            if let Some(m2) = &self.mx2 {
+                if self.arm.is_none() {
+                    let s2 = (if self.iv2 {
+                        self.icol * 2 + (self.eq > 4) as usize
+                    } else if self.ext & 4 != 0 {
+                        (self.cls as usize) & 7
+                    } else if self.rlen > 1 {
+                        self.rcol
+                    } else {
+                        c1 >> 5
+                    }) * 256 + self.c0 as usize;
+                    let pw2 = m2.w.as_ptr().wrapping_add(s2 * m2.n) as *const u8;
+                    crate::cm::prefetch(pw2);
+                    if m2.n > 16 {
+                        crate::cm::prefetch(pw2.wrapping_add(64));
+                    }
+                }
             }
         }
         self.x[self.n] = stretch(self.o1.p(c1 << 8 | self.c0 as usize));
@@ -108,13 +139,13 @@ impl Model {
         // the second mixer's weight set: channel and flatness (images), byte position (ARM64),
         // byte class (text/code), record column (structured), else the last byte
         let sel2 = if self.iv2 {
-            ((self.buf.len() % self.img.map_or(1, |i| i.1)) & 3) * 2 + (self.eq > 4) as usize
+            self.icol * 2 + (self.eq > 4) as usize
         } else if self.arm.is_some() {
             (self.buf.len() & 3) * 2 + (ml > 0) as usize
         } else if self.rev >= 13 && self.ext & 4 != 0 {
             (self.cls as usize) & 7
         } else if self.rev >= 13 && self.rlen > 1 {
-            (self.buf.len() % self.rlen) & 7
+            self.rcol
         } else {
             c1 >> 5
         } * 256 + self.c0 as usize;
@@ -212,7 +243,7 @@ impl Model {
             } else if self.ext & 4 != 0 {
                 (self.cls as usize) & 7
             } else if self.rlen > 1 {
-                (self.buf.len() % self.rlen) & 7
+                self.rcol
             } else {
                 ((self.c4 >> 8 & 0xFF) as usize) >> 5
             };
@@ -314,7 +345,7 @@ impl Model {
                     let e = unsafe { sm.get_unchecked_mut(i * 256 + s as usize) };
                     let c = *e & 1023;
                     let q = (*e >> 10) as i64;
-                    let np = q + ((yv - q) * DT[c as usize] as i64 >> 16);
+                    let np = q + ((yv - q) * unsafe { *DT.get_unchecked(c as usize) } as i64 >> 16);
                     *e = ((np as u32) << 10) | (c + (c < lim) as u32);
                 }
                 *cell = next(s, y);
@@ -346,9 +377,20 @@ impl Model {
                     let e1 = self.mx.scaled_err(y);
                     let e2 = m2.scaled_err(y);
                     let e3 = m3.scaled_err(y);
-                    unsafe { mx_upd3_k(&self.x[..n], &mut self.mx.w[self.mx.sel..self.mx.sel + n], &mut m2.w[m2.sel..m2.sel + n], &mut m3.w[m3.sel..m3.sel + n], e1, e2, e3) };
                     let (g1, g2, g3) = (yi - self.mx.pr, yi - m2.pr, yi - m3.pr);
-                    unsafe { mx_upd3_k(&self.x[..n], &mut self.mx.g[..n], &mut m2.g[..n], &mut m3.g[..n], g1, g2, g3) };
+                    unsafe {
+                        mx_upd3_wg_k(
+                            &self.x[..n],
+                            &mut self.mx.w[self.mx.sel..self.mx.sel + n],
+                            &mut self.mx.g[..n],
+                            &mut m2.w[m2.sel..m2.sel + n],
+                            &mut m2.g[..n],
+                            &mut m3.w[m3.sel..m3.sel + n],
+                            &mut m3.g[..n],
+                            (e1, e2, e3),
+                            (g1, g2, g3),
+                        );
+                    }
                 }
             } else {
                 self.mx.up_k::<V>(&self.x, y);
@@ -475,6 +517,9 @@ impl Model {
                 _ if self.in_tag && (c.is_ascii_alphanumeric() || c == b':' || c == b'-') => self.attr = hash(self.attr, c as u64),
                 _ => {}
             }
+        }
+        if let Some(ps) = &mut self.ps {
+            ps.byte(c);
         }
         self.buf.push(c);
         if let Some(r) = &mut self.lnk {
@@ -622,6 +667,9 @@ impl Model {
         }
         self.mkey = (hash(self.c4 & ((1u64 << (8 * MINLEN)) - 1), 77) as usize) & self.mmask;
         crate::cm::prefetch(self.mt.as_ptr().wrapping_add(self.mkey) as *const u8);
+        if !self.foreign().ft.is_empty() {
+            crate::cm::prefetch(self.foreign().ft.as_ptr().wrapping_add(self.mkey) as *const u8);
+        }
         if self.mlen > 0 && self.mptr < p {
             self.mexp = self.buf[self.mptr] as u32;
         } else if self.mlen > 0 && self.mptr & FOREIGN != 0 && (self.mptr ^ FOREIGN) < self.foreign().fb.len() {

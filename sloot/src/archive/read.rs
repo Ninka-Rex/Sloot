@@ -743,9 +743,58 @@ pub(super) fn unpack(b: &[u8], ix: &Index, out: Option<&Path>, key: Option<&Key>
     // files first, then the streams of the files written (a stream shares a block with a file now and then: that
     // block is decoded again)
     for streams in [false, true] {
-        // the entries with data, in the order of the last block each one needs
+        // the entries with data, slowest blocks first (CM/image blocks decode ~20-100x slower per byte than LZ) so
+        // a slow block never straggles alone in the last round, keeping entries that share a block together
+        let block_cost = |b: &Block| -> u64 {
+            let mult = if b.method.contains("cm-full") {
+                100
+            } else if b.method.contains("cm-medium") || b.method.contains("cm-fast-2") {
+                30
+            } else if b.method.contains("cm-") {
+                20
+            } else if b.method.contains("ppm") || b.method.contains("bwt") {
+                5
+            } else if b.method.contains("lzma") {
+                3
+            } else {
+                1
+            };
+            b.raw.saturating_mul(mult)
+        };
         let mut order: Vec<usize> = (0..ix.entries.len()).filter(|&k| has_data(k) && ix.entries[k].stream.is_some() == streams).collect();
-        order.sort_by_key(|&k| ix.entries[k].extents.iter().map(|x| x.0).max().unwrap_or(0));
+        // blocks joined by an entry that spans them form a group, and the group costs what its costliest block costs:
+        // ordered by an entry's own costliest block, a file spanning a slow block and a cheap one pulled the cheap one
+        // forward, and that block was then held (decoded, outside the batch budget) until its other entries came last
+        let nb = ix.blocks.len();
+        let mut root: Vec<usize> = (0..nb).collect();
+        fn find(r: &mut [usize], mut x: usize) -> usize {
+            while r[x] != x {
+                r[x] = r[r[x]];
+                x = r[x];
+            }
+            x
+        }
+        for &k in &order {
+            let bs: Vec<usize> = blocks_of(k).into_iter().filter(|&b| b < nb).collect();
+            for w in bs.windows(2) {
+                let (a, b) = (find(&mut root, w[0]), find(&mut root, w[1]));
+                // the smaller block number is the group's root: groups keep block order among themselves
+                root[a.max(b)] = a.min(b);
+            }
+        }
+        let mut group_cost = vec![0u64; nb];
+        for b in 0..nb {
+            let g = find(&mut root, b);
+            group_cost[g] = group_cost[g].max(block_cost(&ix.blocks[b]));
+        }
+        let key: Vec<(std::cmp::Reverse<u64>, usize, u64)> = (0..ix.entries.len())
+            .map(|k| {
+                let max_b = ix.entries[k].extents.iter().map(|x| x.0).max().unwrap_or(0);
+                let g = ix.entries[k].extents.iter().map(|x| x.0 as usize).filter(|&b| b < nb).min().map(|b| find(&mut root, b));
+                (std::cmp::Reverse(g.map_or(0, |g| group_cost[g])), g.unwrap_or(0), max_b)
+            })
+            .collect();
+        order.sort_by_key(|&k| key[k]);
         let mut users = vec![0usize; ix.blocks.len()]; // entries that still need each block
         for &k in &order {
             blocks_of(k).iter().for_each(|&blk| users[blk] += 1);
@@ -769,7 +818,8 @@ pub(super) fn unpack(b: &[u8], ix: &Index, out: Option<&Path>, key: Option<&Key>
                 end += 1;
             }
             let lens: Vec<u64> = new.iter().map(|&k| ix.blocks[k].raw).collect();
-            for (&k, d) in new.iter().zip(par_blocks(ix.light, &lens, &|| {}, |i| decode(new[i]))) {
+            let costs: Vec<u64> = new.iter().map(|&k| block_cost(&ix.blocks[k])).collect();
+            for (&k, d) in new.iter().zip(par_blocks_by(ix.light, &lens, &costs, &|| {}, |i| decode(new[i]))) {
                 match d {
                     Ok(d) => held[k] = Some(d),
                     Err(e) => {
@@ -779,9 +829,17 @@ pub(super) fn unpack(b: &[u8], ix: &Index, out: Option<&Path>, key: Option<&Key>
                 }
             }
             let batch = &order[at..end];
-            // rebuilt in parallel (re-deflating zip / PNG members is the slow part); one worker per physical core
+            // rebuilt in parallel (re-deflating zip / PNG members is the slow part), longest first so a big file
+            // started last does not keep one core busy after the rest finish; one worker per physical core
             // whatever the engine (exp 180: an ultra archive's main-model block count, 3, was used here)
-            let files: Vec<Result<Cow<[u8]>, String>> = par_map(batch.len(), light_jobs(), |i| {
+            let mut rorder: Vec<usize> = (0..batch.len()).collect();
+            rorder.sort_by_key(|&i| {
+                let e = &ix.entries[batch[i]];
+                std::cmp::Reverse((!e.recipe.is_empty(), e.size))
+            });
+            let mut files: Vec<Option<Result<Cow<[u8]>, String>>> = (0..batch.len()).map(|_| None).collect();
+            let done_files = par_map_work(rorder.len(), light_jobs(), |k| {
+                let i = rorder[k];
                 let e = &ix.entries[batch[i]];
                 if e.extents.iter().any(|x| broken[x.0 as usize].is_some()) {
                     return Err(format!("{}: its data is in a damaged block", e.shown()));
@@ -805,6 +863,10 @@ pub(super) fn unpack(b: &[u8], ix: &Index, out: Option<&Path>, key: Option<&Key>
                 }
                 Ok(d)
             });
+            for (k, r) in done_files.into_iter().enumerate() {
+                files[rorder[k]] = Some(r);
+            }
+            let files: Vec<Result<Cow<[u8]>, String>> = files.into_iter().map(|r| r.unwrap()).collect();
             for (&k, d) in batch.iter().zip(files) {
                 let d = match d {
                     Ok(d) => d,

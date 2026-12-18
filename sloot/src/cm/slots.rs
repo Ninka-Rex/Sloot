@@ -103,14 +103,18 @@ impl SlotTable {
         let key = (b >> 2) as u32;
         let mm = (1usize << g.mbits) - 1;
         let mut pos = ((key ^ (chk as u32) << 24).wrapping_mul(0x9E37_79B1) >> (32 - g.mbits)) as usize;
+        let tag = (chk as u32) << 24;
         loop {
-            let e = g.map[pos];
+            // SAFETY: pos is masked by mm = g.map.len() - 1
+            let e = unsafe { *g.map.get_unchecked(pos) };
             if e == 0 {
                 break;
             }
-            let i = e as usize - 1;
-            if g.key[i] == key && self.t[i][0] == chk {
-                return i;
+            if (e & 0xFF00_0000) == tag {
+                let i = (e & 0x00FF_FFFF) as usize - 1;
+                if unsafe { *g.key.get_unchecked(i) } == key {
+                    return i;
+                }
             }
             pos = (pos + 1) & mm;
         }
@@ -126,13 +130,15 @@ impl SlotTable {
                     break;
                 }
             }
+            *self.t.get_unchecked_mut(idx) = s;
+            *g.base.get_unchecked_mut(idx) = s;
+            *g.key.get_unchecked_mut(idx) = key;
         }
-        self.t[idx] = s;
-        g.base[idx] = s;
-        g.key[idx] = key;
-        if g.n < self.t.len() {
-            g.map[pos] = idx as u32 + 1;
-            g.mpos[idx] = pos as u32;
+        if g.n < self.t.len() && g.n < 0x00FF_FFFE {
+            unsafe {
+                *g.map.get_unchecked_mut(pos) = tag | (idx as u32 + 1);
+                *g.mpos.get_unchecked_mut(idx) = pos as u32;
+            }
             g.n += 1;
         }
         idx
@@ -353,23 +359,35 @@ impl SlotTable {
         }
         let chk = (h >> 24) as u8;
         let b = self.bucket(h, x);
-        for i in 0..4 {
-            if self.t[b + i][0] == chk {
-                return b + i;
+        // SAFETY: b + 3 < 4 << bucket_bits <= self.t.len()
+        unsafe {
+            let tp = self.t.as_mut_ptr().add(b);
+            if (*tp)[0] == chk {
+                return b;
             }
-        }
-        let mut best = b;
-        let mut bp = u32::MAX;
-        for i in 0..4 {
-            let p = priority(self.t[b + i][1]);
-            if p < bp {
-                bp = p;
-                best = b + i;
+            if (*tp.add(1))[0] == chk {
+                return b + 1;
             }
+            if (*tp.add(2))[0] == chk {
+                return b + 2;
+            }
+            if (*tp.add(3))[0] == chk {
+                return b + 3;
+            }
+            let mut best = 0usize;
+            let mut bp = priority((*tp)[1]);
+            for i in 1..4 {
+                let p = priority((*tp.add(i))[1]);
+                if p < bp {
+                    bp = p;
+                    best = i;
+                }
+            }
+            let dst = &mut *tp.add(best);
+            *dst = [0u8; 16];
+            dst[0] = chk;
+            b + best
         }
-        self.t[best] = [0u8; 16];
-        self.t[best][0] = chk;
-        best
     }
 
     /// First slot of the bucket of hash h; tables over 2^24 buckets take the higher index bits from the second hash
@@ -383,6 +401,10 @@ impl SlotTable {
     pub fn prefetch(&self, h: u32, x: u32) {
         let b = self.bucket(h, x);
         if let Some(g) = &self.gang {
+            let chk = h >> 24;
+            let key = (b >> 2) as u32;
+            let pos = ((key ^ (chk << 24)).wrapping_mul(0x9E37_79B1) >> (32 - g.mbits)) as usize;
+            prefetch(unsafe { g.map.as_ptr().add(pos) } as *const u8);
             prefetch(unsafe { (g.sh as *const [u8; 16]).add(b) } as *const u8);
             return;
         }
@@ -411,12 +433,6 @@ impl SlotTable {
     #[inline(always)]
     pub fn raw_mut(&mut self) -> &mut [[u8; 16]] {
         &mut self.t
-    }
-
-    #[allow(dead_code)]
-    #[inline(always)]
-    pub fn get(&mut self, slot: usize, i: usize) -> &mut u8 {
-        &mut self.t[slot][i]
     }
 }
 

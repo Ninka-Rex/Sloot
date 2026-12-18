@@ -36,8 +36,7 @@ impl Predictor {
         // after the general selectors: the code model's four, the word predictor's, the two of the IL / bytecode model
         let nil = if self.pyc.is_some() || self.net_il.is_some() { 2 } else { 0 } + self.tpm.is_some() as usize;
         let nsel_g = self.m2_inputs - nil - if self.cx.is_some() { 4 } else { 0 };
-        if nsel_g > 4 {
-            // byte classes of the last two bytes x bit position (LUT avoids 8-way branch per bit)
+        if bp == 0 {
             const CLS_LUT: [u8; 256] = {
                 let mut t = [7u8; 256];
                 let mut i = 0usize;
@@ -57,19 +56,30 @@ impl Predictor {
                 t
             };
             let c2 = ((self.c4 >> 8) & 0xff) as usize;
-            let (cl1, cl2) = (CLS_LUT[c1] as usize, CLS_LUT[c2] as usize);
-            m.select(4, ((cl1 * 8 + cl2) * 8 + self.bp as usize) * 4 + (self.rlen > 0) as usize * 2 + (self.mm.len_bucket() > 0) as usize);
-            m.select(5, c2 * 4 + (self.bp as usize >> 1));
-            m.select(6, c1 * 8 + self.bp as usize);
-            m.select(7, (hash3(self.c4 & 0xffff, 0, 99) as usize & 0xff00) | self.c0 as usize);
-            m.select(9, (self.word0 as usize & 0x1ff) * 8 + self.bp as usize);
+            self.bc_cl = (CLS_LUT[c1] as usize * 8 + CLS_LUT[c2] as usize) * 8;
+            self.bc_sel7 = hash3(self.c4 & 0xffff, 0, 99) as usize & 0xff00;
+            self.bc_col63 = (self.buf.len() - self.line0).min(63) * 8;
+            self.bc_rc = if self.rlen > 0 { ((self.buf.len() % self.rlen).min(127) + 1) * 8 } else { 0 };
+            self.bc_a3 = hash3(self.c4 & 0xff_ffff, 0, 77) as usize & 0xff00;
+            self.bc_a5 = hash3(self.c4 & 0xffff, 0, 91) as usize & 0xff00;
+            if let Some(x) = &self.cx {
+                let fr = x.frame();
+                self.bc_a10 = hash3(fr[0], fr[1].min(15) | x.lex << 4 | (x.in_tok as u32) << 8, 0x99) as usize & 0xff00;
+            }
+        }
+        if nsel_g > 4 {
+            let c2 = ((self.c4 >> 8) & 0xff) as usize;
             let bp = self.bp as usize;
+            m.select(4, (self.bc_cl + bp) * 4 + (self.rlen > 0) as usize * 2 + (self.mm.len_bucket() > 0) as usize);
+            m.select(5, c2 * 4 + (bp >> 1));
+            m.select(6, c1 * 8 + bp);
+            m.select(7, self.bc_sel7 | self.c0 as usize);
+            m.select(9, (self.word0 as usize & 0x1ff) * 8 + bp);
             m.select(10, ((self.c4 >> 16) & 0xff) as usize * 8 + bp);
-            m.select(12, (self.buf.len() - self.line0).min(63) * 8 + bp);
+            m.select(12, self.bc_col63 + bp);
             m.select(13, (self.mm.expected_byte() as usize & 0x1ff) * 8 + bp);
             m.select(14, ((self.depth.min(7) * 8 + self.indent.min(7)) as usize) * 8 + bp);
-            let rc = if self.rlen > 0 { (self.buf.len() % self.rlen).min(127) + 1 } else { 0 };
-            m.select(15, rc * 8 + bp);
+            m.select(15, self.bc_rc + bp);
             {
                 // bit position x top bits of c1 and c2 x top bits of the partial byte
                 let (c2, c3) = (((self.c4 >> 8) & 0xff) as usize, ((self.c4 >> 16) & 0xff) as usize);
@@ -97,24 +107,28 @@ impl Predictor {
         }
         let mut j = self.m2_inputs - nil;
         if let Some(x) = &self.tpm {
-            m.select(j, x.sel(self.bp as u32));
+            m.select(j, x.sel(self.bp));
             j += 1;
         }
         if let Some(x) = &self.pyc {
-            m.select(j, x.sel(0, self.bp as u32));
-            m.select(j + 1, x.sel(1, self.bp as u32));
+            m.select(j, x.sel(0, self.bp));
+            m.select(j + 1, x.sel(1, self.bp));
         }
         if let Some(x) = &self.net_il {
-            m.select(j, x.sel(0, self.bp as u32));
-            m.select(j + 1, x.sel(1, self.bp as u32));
+            m.select(j, x.sel(0, self.bp));
+            m.select(j + 1, x.sel(1, self.bp));
         }
         let i2 = (((self.c4 & 0xffff) as usize) << 8 | c0 as usize) & 0x3f_ffff;
         self.d2f.prefetch(i2);
         self.d2s.prefetch(i2);
+        self.mm.prefetch(c0, bp, self.c4 & 0xff);
+        if let Some(x) = &self.mm2 {
+            x.prefetch(c0, bp, self.c4 & 0xff);
+        }
         let (known, nz8) = if nseq > 0 {
             let nb = self.bhn.min(nseq);
             let xs = m.tail(ctxin::count(nseq, nb));
-            let src = ctxin::Src { slots: self.ht.bytes(), slot: &self.slot, nib: self.nib, run: &self.run, hb: &self.hb, n: nseq, nb, bp: bp as u32, c0 };
+            let src = ctxin::Src { slots: self.ht.bytes(), slot: &self.slot, nib: self.nib, run: &self.run, hb: &self.hb, n: nseq, nb, bp, c0 };
             let (t, stride, cx) = self.sm.parts();
             let mut sm = ctxin::Map { t, stride, cx };
             let (t, stride, cx) = self.rsm.parts();
@@ -164,10 +178,10 @@ impl Predictor {
         }
         self.mm.predict(m, self.c0, self.bp, self.c4 & 0xff);
         for d in self.dmc.iter_mut() {
-            let p = d.predict();
+            let (p, conf) = d.predict_conf();
             let st = stretch(p);
             m.add(st);
-            m.add((st * d.conf()) >> 3);
+            m.add((st * conf) >> 3);
         }
         if let Some(x) = &mut self.mm2 {
             x.predict(m, self.c0, self.bp, self.c4 & 0xff);
@@ -179,16 +193,16 @@ impl Predictor {
             x.inputs(m, &self.buf, self.c0, self.bp);
         }
         if let Some(x) = &mut self.net_il {
-            x.inputs(m, self.c0, self.bp as u32);
+            x.inputs(m, self.c0, self.bp);
         }
         if let Some(x) = &mut self.pyc {
-            x.inputs(m, self.c0, self.bp as u32);
+            x.inputs(m, self.c0, self.bp);
         }
         if let Some(x) = &mut self.tpm {
-            x.inputs(m, self.c0, self.bp as u32);
+            x.inputs(m, self.c0, self.bp);
         }
         if let Some(x) = &mut self.num {
-            x.inputs(m, self.c0, self.bp as u32);
+            x.inputs(m, self.c0, self.bp);
         }
         m.add(256);
         let c1 = (self.c4 & 0xff) as usize;
@@ -199,18 +213,17 @@ impl Predictor {
         // Precompute APM contexts and prefetch their rows so L3/DRAM latency overlaps with m1/mid/comb mixing
         let c0u = self.c0 as usize;
         let a2c = c0u | if img { self.ipred as usize } else { c1 } << 8;
-        let a3c = if img { (self.isel << 8) | c0u } else { (hash3(self.c4 & 0xff_ffff, 0, 77) as usize & 0xff00) | c0u };
+        let a3c = if img { (self.isel << 8) | c0u } else { self.bc_a3 | c0u };
         let mst = if self.mm.active { (self.mm.len_bucket().min(31) * 2 + self.mm.bit as usize) + 1 } else { 0 };
         let a4c = mst << 8 | c0u;
-        let a5c = (hash3(self.c4 & 0xffff, 0, 91) as usize & 0xff00) | c0u;
+        let a5c = self.bc_a5 | c0u;
         self.a2.prefetch(a2c);
         self.a3.prefetch(a3c);
         self.a4.prefetch(a4c);
         self.a5.prefetch(a5c);
         let (a9c, a10c) = if let Some(x) = &self.cx {
             let c9 = x.ls_sel() << 8 | c0u;
-            let fr = x.frame();
-            let c10 = (hash3(fr[0], fr[1].min(15) | x.lex << 4 | (x.in_tok as u32) << 8, 0x99) as usize & 0xff00) | c0u;
+            let c10 = self.bc_a10 | c0u;
             if let Some(a) = &self.a9 {
                 a.prefetch(c9);
             }

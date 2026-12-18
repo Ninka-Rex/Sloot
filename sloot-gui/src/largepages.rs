@@ -73,9 +73,7 @@ mod lin {
             let mut changed = false;
             let mode = *self.mode.get_or_insert_with(read_mode);
             ui.label(egui::RichText::new("Large memory pages").strong());
-            if ui.checkbox(enabled, "Use transparent huge pages when the system allows it (faster on big jobs; the memory is not locked)").changed() {
-                changed = true;
-            }
+            changed |= ui.checkbox(enabled, "Use transparent huge pages when the system allows it (faster on big jobs; the memory is not locked)").changed();
             match mode {
                 Thp::Always | Thp::Madvise => {
                     ui.colored_label(crate::style::ok(ui), "Available: sloot uses them for big jobs.");
@@ -247,9 +245,7 @@ try {
             }
             let present = *self.present.get_or_insert_with(right_in_token);
             ui.label(egui::RichText::new("Large memory pages").strong());
-            if ui.checkbox(enabled, "Use large memory pages when Windows allows it (about 10% faster, but the model tables stay in locked RAM)").changed() {
-                changed = true;
-            }
+            changed |= ui.checkbox(enabled, "Use large memory pages when Windows allows it (about 10% faster, but the model tables stay in locked RAM)").changed();
             if present {
                 ui.colored_label(crate::style::ok(ui), "Available: sloot uses them for big jobs.");
             } else {

@@ -27,25 +27,12 @@ pub(super) struct Sm {
     pub(super) limit: u32,
 }
 
-pub(super) static DT: [u32; 1024] = {
-    let mut t = [0u32; 1024];
-    let mut i = 0;
-    while i < 1024 {
-        t[i] = (1 << 17) / (2 * i as u32 + 3);
-        i += 1;
-    }
-    t
-};
+pub(super) use crate::cm::statemap::DT;
 
 impl Sm {
     pub(super) fn states(sets: usize, limit: u32) -> Sm {
         // the same 256-entry row for every set: computed once, then copied
-        let row: Vec<u32> = (0..256)
-            .map(|s| {
-                let (n0, n1) = (crate::cm::state::STATES.n0[s] as u64, crate::cm::state::STATES.n1[s] as u64);
-                ((((n1 * 2 + 1) << 22) / (2 * (n0 + n1) + 2)) as u32) << 10
-            })
-            .collect();
+        let row: Vec<u32> = (0..256).map(crate::cm::statemap::state_init).collect();
         Sm { t: row.repeat(sets), limit }
     }
     pub(super) fn flat(n: usize, limit: u32) -> Sm {
@@ -63,7 +50,7 @@ impl Sm {
         let e = *cell;
         let n = e & 1023;
         let p = (e >> 10) as i64;
-        let np = p + ((((y as i64) << 22) - p) * DT[n as usize] as i64 >> 16);
+        let np = p + ((((y as i64) << 22) - p) * unsafe { *DT.get_unchecked(n as usize) } as i64 >> 16);
         *cell = ((np as u32) << 10) | (n + (n < self.limit) as u32);
     }
 }
@@ -94,7 +81,7 @@ impl Apm {
         // every context starts with the same 33-entry row: computed once, then copied (was 2.4 M squash16 calls per
         // model, ~5 ms for every fast-engine stream and trial estimate)
         let row: Vec<u32> = (0..33)
-            .map(|j| ((squash16((j as i32 - 16) * 128).clamp(16, 65520) as u32) << 8) | SSE_START as u32)
+            .map(|j| ((squash16((j - 16) * 128).clamp(16, 65520) as u32) << 8) | SSE_START as u32)
             .collect();
         let t = row.repeat(n);
         Apm { t, idx: 0, rate }
@@ -385,30 +372,39 @@ pub(super) unsafe fn mx_dot3_k(x: &[i32], w1: &[i32], w2: &[i32], w3: &[i32], g:
     (d1, d2, d3)
 }
 
-/// Fused 3-mixer weight update, AVX2: loads `x` once for all three weight rows (bit-identical to three `mx_upd_k`).
+/// Fused 3-mixer `w` + `g` update, AVX2 (`high`): loads `x` once for all three mixers' `w` and `g` rows
+/// (bit-identical to two `mx_upd3_k` calls).
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-pub(super) unsafe fn mx_upd3_k(x: &[i32], w1: &mut [i32], w2: &mut [i32], w3: &mut [i32], e1: i32, e2: i32, e3: i32) {
+pub(super) unsafe fn mx_upd3_wg_k(
+    x: &[i32],
+    w1: &mut [i32],
+    g1: &mut [i32],
+    w2: &mut [i32],
+    g2: &mut [i32],
+    w3: &mut [i32],
+    g3: &mut [i32],
+    e: (i32, i32, i32),
+    ge: (i32, i32, i32),
+) {
     use std::arch::x86_64::*;
     let n = x.len();
-    let (ev1, ev2, ev3) = (_mm256_set1_epi32(e1), _mm256_set1_epi32(e2), _mm256_set1_epi32(e3));
+    let (ev1, ev2, ev3) = (_mm256_set1_epi32(e.0), _mm256_set1_epi32(e.1), _mm256_set1_epi32(e.2));
+    let (gv1, gv2, gv3) = (_mm256_set1_epi32(ge.0), _mm256_set1_epi32(ge.1), _mm256_set1_epi32(ge.2));
     let rnd = _mm256_set1_epi32(1 << 13);
     let mut i = 0;
     while i + 8 <= n {
         unsafe {
             let xv = _mm256_loadu_si256(x.as_ptr().add(i) as *const __m256i);
-            let p1 = w1.as_mut_ptr().add(i) as *mut __m256i;
-            let p2 = w2.as_mut_ptr().add(i) as *mut __m256i;
-            let p3 = w3.as_mut_ptr().add(i) as *mut __m256i;
-            let wv1 = _mm256_loadu_si256(p1);
-            let wv2 = _mm256_loadu_si256(p2);
-            let wv3 = _mm256_loadu_si256(p3);
-            let d1 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(xv, ev1), rnd), 14);
-            let d2 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(xv, ev2), rnd), 14);
-            let d3 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(xv, ev3), rnd), 14);
-            _mm256_storeu_si256(p1, _mm256_add_epi32(wv1, d1));
-            _mm256_storeu_si256(p2, _mm256_add_epi32(wv2, d2));
-            _mm256_storeu_si256(p3, _mm256_add_epi32(wv3, d3));
+            let (pw1, pg1) = (w1.as_mut_ptr().add(i) as *mut __m256i, g1.as_mut_ptr().add(i) as *mut __m256i);
+            let (pw2, pg2) = (w2.as_mut_ptr().add(i) as *mut __m256i, g2.as_mut_ptr().add(i) as *mut __m256i);
+            let (pw3, pg3) = (w3.as_mut_ptr().add(i) as *mut __m256i, g3.as_mut_ptr().add(i) as *mut __m256i);
+            _mm256_storeu_si256(pw1, _mm256_add_epi32(_mm256_loadu_si256(pw1), _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(xv, ev1), rnd), 14)));
+            _mm256_storeu_si256(pg1, _mm256_add_epi32(_mm256_loadu_si256(pg1), _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(xv, gv1), rnd), 14)));
+            _mm256_storeu_si256(pw2, _mm256_add_epi32(_mm256_loadu_si256(pw2), _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(xv, ev2), rnd), 14)));
+            _mm256_storeu_si256(pg2, _mm256_add_epi32(_mm256_loadu_si256(pg2), _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(xv, gv2), rnd), 14)));
+            _mm256_storeu_si256(pw3, _mm256_add_epi32(_mm256_loadu_si256(pw3), _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(xv, ev3), rnd), 14)));
+            _mm256_storeu_si256(pg3, _mm256_add_epi32(_mm256_loadu_si256(pg3), _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(xv, gv3), rnd), 14)));
         }
         i += 8;
     }

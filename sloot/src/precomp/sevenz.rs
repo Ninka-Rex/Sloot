@@ -434,7 +434,7 @@ pub(crate) fn scan_xz(d: &[u8]) -> Option<(usize, Vec<LzmaSeg>)> {
             break; // Stream Index reached
         }
         let hlen = (hzb as usize + 1) * 4;
-        if hlen < 8 || hlen > 1024 || p + hlen > d.len() {
+        if !(8..=1024).contains(&hlen) || p + hlen > d.len() {
             return None;
         }
         let hb = &d[p..p + hlen];

@@ -296,6 +296,13 @@ impl Predictor {
                 })
                 .collect(),
             cr_idx: 0,
+            bc_cl: 0,
+            bc_sel7: 0,
+            bc_col63: 0,
+            bc_rc: 0,
+            bc_a3: 0,
+            bc_a5: 0,
+            bc_a10: 0,
         };
         p.byte_context();
         p.predict();

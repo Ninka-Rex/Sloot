@@ -214,25 +214,7 @@ impl ZstdPred {
     fn commit(&mut self, d: &[u8], anchor: usize, bend: usize, sq: &Seq, reps: &mut [u32; 3]) -> usize {
         let mstart = anchor + sq.ll as usize;
         let mend = mstart + sq.ml as usize;
-        // Update repeat offsets identically to RFC 8878
-        if sq.of_val > 3 {
-            let off = sq.of_val - 3;
-            reps[2] = reps[1];
-            reps[1] = reps[0];
-            reps[0] = off;
-        } else {
-            let idx = if sq.ll == 0 { sq.of_val } else { sq.of_val - 1 };
-            let off = if idx == 3 { reps[0].saturating_sub(1) } else { reps[idx as usize] };
-            if idx > 0 {
-                if idx == 1 {
-                    reps[1] = reps[0];
-                } else {
-                    reps[2] = reps[1];
-                    reps[1] = reps[0];
-                }
-                reps[0] = off;
-            }
-        }
+        apply_offset(reps, sq.of_val, sq.ll);
         // Insert match boundary positions (matching libzstd doubleFast)
         if mstart > 0 {
             self.insert(d, mstart, bend);
@@ -897,6 +879,67 @@ fn get_uvar(b: &[u8], p: &mut usize) -> Option<u64> {
 
 // ---- Frame & Block parsing ----
 
+/// The match offset of a sequence's offset value, updating the repeat offsets (RFC 8878 3.1.2.5); 0 for a repeat
+/// that does not exist (a damaged stream).
+fn apply_offset(reps: &mut [u32; 3], of_val: u32, ll: u32) -> u32 {
+    if of_val > 3 {
+        let off = of_val - 3;
+        reps[2] = reps[1];
+        reps[1] = reps[0];
+        reps[0] = off;
+        return off;
+    }
+    let idx = if ll == 0 { of_val } else { of_val - 1 };
+    let off = if idx == 3 { reps[0].saturating_sub(1) } else { reps[idx as usize] };
+    if idx > 0 {
+        if idx == 1 {
+            reps[1] = reps[0];
+        } else {
+            reps[2] = reps[1];
+            reps[1] = reps[0];
+        }
+        reps[0] = off;
+    }
+    off
+}
+
+/// The size of raw or RLE literals from the literals section header that starts at `bp` with byte `lb0`; `bp` moves
+/// past the header (RFC 8878 3.1.1.3.1.1).
+fn raw_lits_size(blk: &[u8], lb0: u8, bp: &mut usize) -> Result<usize, ()> {
+    Ok(match (lb0 >> 2) & 3 {
+        0 | 2 => {
+            *bp += 1;
+            (lb0 >> 3) as usize
+        }
+        1 => {
+            let lb1 = *blk.get(*bp + 1).ok_or(())?;
+            *bp += 2;
+            ((lb0 >> 4) as usize) | ((lb1 as usize) << 4)
+        }
+        _ => {
+            let lb1 = *blk.get(*bp + 1).ok_or(())?;
+            let lb2 = *blk.get(*bp + 2).ok_or(())?;
+            *bp += 3;
+            ((lb0 >> 4) as usize) | ((lb1 as usize) << 4) | ((lb2 as usize) << 12)
+        }
+    })
+}
+
+/// Write the literals section header of `r` raw (`ltype` 0) or RLE (1) literals in size format `lsize_fmt`.
+fn push_raw_lits_header(buf: &mut Vec<u8>, ltype: u8, lsize_fmt: u8, r: u32) {
+    match lsize_fmt {
+        0 | 2 => buf.push(((r as u8) << 3) | (lsize_fmt << 2) | ltype),
+        1 => {
+            let w = (r << 4) | ((lsize_fmt as u32) << 2) | ltype as u32;
+            buf.extend_from_slice(&(w as u16).to_le_bytes());
+        }
+        _ => {
+            let w = (r << 4) | ((lsize_fmt as u32) << 2) | ltype as u32;
+            buf.extend_from_slice(&w.to_le_bytes()[..3]);
+        }
+    }
+}
+
 struct Seq {
     ll: u32,
     of_val: u32,
@@ -1050,45 +1093,13 @@ fn parse_one_frame(raw: &[u8], plain: &mut Vec<u8>, max_plain: usize) -> Result<
                 let mut huff_hdr = Vec::new();
                 match ltype {
                     0 => {
-                        let regen = match lsize_fmt {
-                            0 | 2 => {
-                                bp += 1;
-                                (lb0 >> 3) as usize
-                            }
-                            1 => {
-                                let lb1 = *blk.get(bp + 1).ok_or(())?;
-                                bp += 2;
-                                ((lb0 >> 4) as usize) | ((lb1 as usize) << 4)
-                            }
-                            _ => {
-                                let lb1 = *blk.get(bp + 1).ok_or(())?;
-                                let lb2 = *blk.get(bp + 2).ok_or(())?;
-                                bp += 3;
-                                ((lb0 >> 4) as usize) | ((lb1 as usize) << 4) | ((lb2 as usize) << 12)
-                            }
-                        };
+                        let regen = raw_lits_size(blk, lb0, &mut bp)?;
                         let src = blk.get(bp..bp + regen).ok_or(())?;
                         bp += regen;
                         lits.extend_from_slice(src);
                     }
                     1 => {
-                        let regen = match lsize_fmt {
-                            0 | 2 => {
-                                bp += 1;
-                                (lb0 >> 3) as usize
-                            }
-                            1 => {
-                                let lb1 = *blk.get(bp + 1).ok_or(())?;
-                                bp += 2;
-                                ((lb0 >> 4) as usize) | ((lb1 as usize) << 4)
-                            }
-                            _ => {
-                                let lb1 = *blk.get(bp + 1).ok_or(())?;
-                                let lb2 = *blk.get(bp + 2).ok_or(())?;
-                                bp += 3;
-                                ((lb0 >> 4) as usize) | ((lb1 as usize) << 4) | ((lb2 as usize) << 12)
-                            }
-                        };
+                        let regen = raw_lits_size(blk, lb0, &mut bp)?;
                         let b = *blk.get(bp).ok_or(())?;
                         bp += 1;
                         if regen > MAX_BLOCK {
@@ -1271,33 +1282,10 @@ fn parse_one_frame(raw: &[u8], plain: &mut Vec<u8>, max_plain: usize) -> Result<
                         plain.extend_from_slice(&lits[lit_pos..lit_pos + llu]);
                         lit_pos += llu;
 
-                        let offset = if of_val > 3 {
-                            let off = of_val - 3;
-                            reps[2] = reps[1];
-                            reps[1] = reps[0];
-                            reps[0] = off;
-                            off
-                        } else {
-                            let idx = if ll == 0 { of_val } else { of_val - 1 };
-                            let off = if idx == 3 {
-                                reps[0].checked_sub(1).ok_or(())?
-                            } else {
-                                reps[idx as usize]
-                            };
-                            if off == 0 {
-                                return Err(());
-                            }
-                            if idx > 0 {
-                                if idx == 1 {
-                                    reps[1] = reps[0];
-                                } else {
-                                    reps[2] = reps[1];
-                                    reps[1] = reps[0];
-                                }
-                                reps[0] = off;
-                            }
-                            off
-                        };
+                        let offset = apply_offset(&mut reps, of_val, ll);
+                        if offset == 0 {
+                            return Err(());
+                        }
                         let off_u = offset as usize;
                         let frame_pos = plain.len() - frame_plain_start;
                         if off_u == 0 || off_u > frame_pos || off_u > win_size.max(MAX_BLOCK) {
@@ -1804,33 +1792,11 @@ pub(crate) fn rebuild(plain: &[u8], recon: &[u8]) -> Result<Vec<u8>, ()> {
                     // 1. Literals section
                     match ltype {
                         0 => {
-                            let r = lits.len() as u32;
-                            match lsize_fmt {
-                                0 | 2 => blk_buf.push(((r as u8) << 3) | (lsize_fmt << 2)),
-                                1 => {
-                                    let w = (r << 4) | ((lsize_fmt as u32) << 2);
-                                    blk_buf.extend_from_slice(&(w as u16).to_le_bytes());
-                                }
-                                _ => {
-                                    let w = (r << 4) | ((lsize_fmt as u32) << 2);
-                                    blk_buf.extend_from_slice(&w.to_le_bytes()[..3]);
-                                }
-                            }
+                            push_raw_lits_header(&mut blk_buf, 0, lsize_fmt, lits.len() as u32);
                             blk_buf.extend_from_slice(&lits);
                         }
                         1 => {
-                            let r = lits.len() as u32;
-                            match lsize_fmt {
-                                0 | 2 => blk_buf.push(((r as u8) << 3) | (lsize_fmt << 2) | 1),
-                                1 => {
-                                    let w = (r << 4) | ((lsize_fmt as u32) << 2) | 1;
-                                    blk_buf.extend_from_slice(&(w as u16).to_le_bytes());
-                                }
-                                _ => {
-                                    let w = (r << 4) | ((lsize_fmt as u32) << 2) | 1;
-                                    blk_buf.extend_from_slice(&w.to_le_bytes()[..3]);
-                                }
-                            }
+                            push_raw_lits_header(&mut blk_buf, 1, lsize_fmt, lits.len() as u32);
                             blk_buf.push(*lits.first().ok_or(())?);
                         }
                         2 | 3 => {

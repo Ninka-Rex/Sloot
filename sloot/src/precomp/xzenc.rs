@@ -992,13 +992,13 @@ impl Coder {
             if len2 >= 2 {
                 // rep, a literal, then rep0
                 let state2 = after_long_rep(state);
-                let ps_next = ((position as usize + len_test) & POS_MASK as usize) as usize;
+                let ps_next = (position as usize + len_test) & POS_MASK as usize;
                 let with_literal = p
                     + self.rep_len.get(len_test, ps)
                     + price0(self.pr(IS_MATCH + state2 * 16 + ps_next))
                     + self.literal_price(position + len_test as u32, data[at + len_test - 1], true, data[back + len_test], data[at + len_test]);
                 let state2 = after_literal(state2);
-                let ps_next = ((position as usize + len_test + 1) & POS_MASK as usize) as usize;
+                let ps_next = (position as usize + len_test + 1) & POS_MASK as usize;
                 let next_rep_match = with_literal + price1(self.pr(IS_MATCH + state2 * 16 + ps_next)) + price1(self.pr(IS_REP + state2));
                 let offset = cur + len_test + 1 + len2;
                 self.reach(&mut len_end, offset);
@@ -1268,7 +1268,7 @@ pub const MAX_DICT: u32 = 1 << 27;
 /// writes it in normal mode with the lc 3, lp 0, pb 2 of its presets. With `want`, the first chunk that differs from
 /// it ends the work (`None`): a stream made by something else is found out within a chunk.
 pub fn lzma2(data: &[u8], dict: u32, params: Params, want: Option<&[u8]>) -> Option<Vec<u8>> {
-    if data.len() > MAX_PLAIN || dict > MAX_DICT || dict < 1 << 12 {
+    if data.len() > MAX_PLAIN || !((1 << 12)..=MAX_DICT).contains(&dict) {
         return None;
     }
     let mut out = Vec::new();

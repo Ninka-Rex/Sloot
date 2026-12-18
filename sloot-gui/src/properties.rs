@@ -210,7 +210,7 @@ fn info_tab(ui: &mut Ui, i: &Info<'_>, coded: Option<Row>, tz: &str) -> bool {
     ui.spacing_mut().item_spacing.y = 2.0;
     ui.add(egui::Label::new(RichText::new(&i.name).size(15.0).strong()).truncate());
     ui.add(
-        egui::Label::new(RichText::new(shorten(&i.path, 52)).size(12.0).color(vis.text_color().gamma_multiply(0.75)))
+        egui::Label::new(RichText::new(style::shorten(&i.path, 52)).size(12.0).color(vis.text_color().gamma_multiply(0.75)))
             .truncate(),
     )
     .on_hover_text(&i.path);
@@ -376,15 +376,7 @@ fn ratio_text(original: u64, packed: u64) -> String {
 
 /// "12,345"
 fn count(n: usize) -> String {
-    let s = n.to_string();
-    let mut o = String::new();
-    for (k, c) in s.chars().enumerate() {
-        if k > 0 && (s.len() - k) % 3 == 0 {
-            o.push(',');
-        }
-        o.push(c);
-    }
-    o
+    cli::grouped(n as u64)
 }
 
 /// The Profile row for the Archive card and the small print (changed knobs).
@@ -425,16 +417,8 @@ fn folder_summary(i: &Info<'_>, l: &Listing, coded: Option<Row>, tz: &str) -> Su
         archive.push(item("Parts", count(n as usize)));
     }
     if let Some(b) = l.blocks {
-        let val = if b > 0 {
-            let basis = l.stored.unwrap_or(l.raw);
-            if basis > 0 {
-                format!("{} x ~{}", count(b as usize), style::size(basis / b))
-            } else {
-                count(b as usize)
-            }
-        } else {
-            count(b as usize)
-        };
+        let basis = l.stored.unwrap_or(l.raw);
+        let val = if b > 0 && basis > 0 { format!("{} x ~{}", count(b as usize), style::size(basis / b)) } else { count(b as usize) };
         archive.push(item("Blocks", val));
     }
     if let Some((made, changed)) = &l.made {
@@ -566,9 +550,9 @@ fn advanced(ui: &mut Ui, archive_knobs: Option<String>, settings: &mut Settings)
     ui.label(RichText::new("Advanced settings").strong());
     ui.label(RichText::new("Knob string for new archives: name=value,name=value. It changes the chosen profile.").weak().small());
     ui.add_space(2.0);
-    let r = ui.add(egui::TextEdit::singleline(&mut settings.knobs).font(egui::TextStyle::Monospace).hint_text("empty = the profile's own settings").desired_width(f32::INFINITY));
+    let r = ui.add(egui::TextEdit::singleline(&mut settings.last.knobs).font(egui::TextStyle::Monospace).hint_text("empty = the profile's own settings").desired_width(f32::INFINITY));
     changed |= r.changed();
-    if !cli::valid_knobs(&settings.knobs) {
+    if !cli::valid_knobs(&settings.last.knobs) {
         ui.colored_label(style::ERR, "Not a valid knob string (known names, whole numbers); New archive will refuse it.");
     }
     ui.add_space(4.0);
@@ -576,33 +560,21 @@ fn advanced(ui: &mut Ui, archive_knobs: Option<String>, settings: &mut Settings)
         if ui.add_enabled(archive_knobs.is_some(), egui::Button::new("Copy from this archive")).on_hover_text("Use the knobs stored in the open archive").clicked()
             && let Some(k) = archive_knobs
         {
-            settings.knobs = k;
+            settings.last.knobs = k;
             changed = true;
         }
-        if ui.add_enabled(!settings.knobs.is_empty(), egui::Button::new("Clear")).clicked() {
-            settings.knobs.clear();
+        if ui.add_enabled(!settings.last.knobs.is_empty(), egui::Button::new("Clear")).clicked() {
+            settings.last.knobs.clear();
             changed = true;
         }
     });
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.label("CPU threads:");
-        if ui.add(egui::DragValue::new(&mut settings.threads).range(0..=256)).changed() {
-            changed = true;
-        }
+        changed |= ui.add(egui::DragValue::new(&mut settings.last.threads).range(0..=256)).changed();
         ui.label(RichText::new("0 = all").weak().small());
     });
     changed
-}
-
-/// Cut a long text to `max` characters with "..." at the end.
-fn shorten(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let mut t: String = s.chars().take(max.saturating_sub(3)).collect();
-    t.push_str("...");
-    t
 }
 
 
@@ -614,7 +586,7 @@ mod tests {
     fn ratio_and_shorten() {
         assert_eq!(ratio_text(0, 5), "no data");
         assert_eq!(ratio_text(200, 50), "25.0%");
-        assert_eq!(shorten("abcdef", 10), "abcdef");
-        assert_eq!(shorten("abcdefghij", 6), "abc...");
+        assert_eq!(style::shorten("abcdef", 10), "abcdef");
+        assert_eq!(style::shorten("abcdefghij", 6), "abc...");
     }
 }

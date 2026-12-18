@@ -104,12 +104,9 @@ pub struct Settings {
     /// Path of the sloot program chosen by the user (empty: look next to the GUI, then in PATH).
     pub sloot_path: String,
     pub theme: Theme,
-    /// Profile name for new archives (one of `cli::PROFILES`): the last one used.
-    pub profile: String,
-    /// Advanced knob string for new archives.
-    pub knobs: String,
-    /// CPU threads for new archives (0 = all).
-    pub threads: u32,
+    /// The compression settings of the last archive made (no name): the New archive form starts from them, and
+    /// Properties > Advanced edits its knobs and threads.
+    pub last: Preset,
     /// Priority of jobs that are not new archives (a new archive has its own, in its form).
     pub low_priority: bool,
     /// Jobs that run at once (0 = no limit); the others wait in the queue (key `jobs_at_once`).
@@ -122,12 +119,6 @@ pub struct Settings {
     /// Use large memory pages when Windows allows it (key `large_pages`, on by default). Off: every sloot job starts
     /// with `SLOOT_NOLARGE=1`.
     pub large_pages: bool,
-    /// The rest of the last-used compression settings.
-    pub cipher: String,
-    pub hide_names: bool,
-    pub rr: String,
-    pub priority: String,
-    pub cores: String,
     /// Named presets for the New archive form.
     pub presets: Vec<Preset>,
     /// Last folder used for output / extraction.
@@ -141,23 +132,15 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Settings {
-        let p = Preset::default();
         Settings {
             sloot_path: String::new(),
             theme: Theme::System,
-            profile: p.profile,
-            knobs: p.knobs,
-            threads: 0,
+            last: Preset::default(),
             low_priority: true,
             at_once: 1,
             tray: false,
             tray_notify: true,
             large_pages: true,
-            cipher: p.cipher,
-            hide_names: p.hide_names,
-            rr: p.rr,
-            priority: p.priority,
-            cores: p.cores,
             presets: Vec::new(),
             last_dir: String::new(),
             recent: Vec::new(),
@@ -179,32 +162,6 @@ fn dir() -> Option<PathBuf> {
 }
 
 impl Settings {
-    /// The "last used" compression settings as a preset.
-    pub fn last(&self) -> Preset {
-        Preset {
-            name: String::new(),
-            profile: self.profile.clone(),
-            knobs: self.knobs.clone(),
-            threads: self.threads,
-            cipher: self.cipher.clone(),
-            hide_names: self.hide_names,
-            rr: self.rr.clone(),
-            priority: self.priority.clone(),
-            cores: self.cores.clone(),
-        }
-    }
-
-    pub fn set_last(&mut self, p: &Preset) {
-        self.profile = p.profile.clone();
-        self.knobs = p.knobs.clone();
-        self.threads = p.threads;
-        self.cipher = p.cipher.clone();
-        self.hide_names = p.hide_names;
-        self.rr = p.rr.clone();
-        self.priority = p.priority.clone();
-        self.cores = p.cores.clone();
-    }
-
     pub fn load() -> Settings {
         let mut s = Settings::default();
         let Some(d) = dir() else { return s };
@@ -217,41 +174,26 @@ impl Settings {
     }
 
     fn apply_json(&mut self, v: &Value) {
-        let st = |k: &str| v.get(k).and_then(Value::str).map(String::from);
-        if let Some(x) = st("sloot_path") {
-            self.sloot_path = x;
+        for (key, field) in [("sloot_path", &mut self.sloot_path), ("last_dir", &mut self.last_dir), ("columns", &mut self.columns), ("time_zone", &mut self.time_zone)] {
+            if let Some(x) = v.get(key).and_then(Value::str) {
+                *field = x.to_string();
+            }
         }
-        if let Some(x) = st("theme") {
-            self.theme = Theme::from_key(&x);
+        if let Some(x) = v.get("theme").and_then(Value::str) {
+            self.theme = Theme::from_key(x);
         }
-        if let Some(x) = st("last_dir") {
-            self.last_dir = x;
-        }
-        if let Some(x) = st("columns") {
-            self.columns = x;
-        }
-        if let Some(x) = st("time_zone") {
-            self.time_zone = x;
-        }
-        if let Some(b) = v.get("low_priority").and_then(Value::bool) {
-            self.low_priority = b;
+        for (key, field) in [("low_priority", &mut self.low_priority), ("tray_min", &mut self.tray), ("tray_notify", &mut self.tray_notify), ("large_pages", &mut self.large_pages)] {
+            if let Some(b) = v.get(key).and_then(Value::bool) {
+                *field = b;
+            }
         }
         if let Some(n) = v.get("jobs_at_once").and_then(Value::num) {
             self.at_once = n.clamp(0.0, 64.0) as u32;
         }
-        if let Some(b) = v.get("tray_min").and_then(Value::bool) {
-            self.tray = b;
-        }
-        if let Some(b) = v.get("tray_notify").and_then(Value::bool) {
-            self.tray_notify = b;
-        }
-        if let Some(b) = v.get("large_pages").and_then(Value::bool) {
-            self.large_pages = b;
-        }
         self.recent = v.get("recent").map(|r| r.arr().iter().filter_map(|x| x.str().map(String::from)).collect()).unwrap_or_default();
         if let Some(l) = v.get("last") {
             let p = Preset::from_json(l, &Preset { priority: if self.low_priority { "low".into() } else { "normal".into() }, ..Preset::default() });
-            self.set_last(&p);
+            self.last = Preset { name: String::new(), ..p };
         }
         self.presets = v.get("presets").map(|r| r.arr().iter().map(|x| Preset::from_json(x, &Preset::default())).filter(|p| !p.name.is_empty()).collect()).unwrap_or_default();
     }
@@ -263,12 +205,12 @@ impl Settings {
             match k {
                 "sloot_path" => self.sloot_path = v.into(),
                 "theme" => self.theme = Theme::from_key(v),
-                "profile" => self.profile = v.into(),
-                "knobs" => self.knobs = crate::cli::known_knobs(v),
-                "threads" => self.threads = v.parse().unwrap_or(0),
+                "profile" => self.last.profile = v.into(),
+                "knobs" => self.last.knobs = crate::cli::known_knobs(v),
+                "threads" => self.last.threads = v.parse().unwrap_or(0),
                 "low_priority" => {
                     self.low_priority = v != "0";
-                    self.priority = if self.low_priority { "low".into() } else { "normal".into() };
+                    self.last.priority = if self.low_priority { "low".into() } else { "normal".into() };
                 }
                 "last_dir" => self.last_dir = v.into(),
                 "recent" => self.recent.push(v.into()),
@@ -293,7 +235,7 @@ impl Settings {
             ("columns".into(), Value::s(&self.columns)),
             ("time_zone".into(), Value::s(&self.time_zone)),
             ("recent".into(), Value::Arr(self.recent.iter().map(|r| Value::s(r)).collect())),
-            ("last".into(), self.last().to_json(false)),
+            ("last".into(), self.last.to_json(false)),
             ("presets".into(), Value::Arr(self.presets.iter().map(|p| p.to_json(true)).collect())),
         ]);
         // write beside, then replace: a crash cannot leave half a file
@@ -319,14 +261,14 @@ mod tests {
     #[test]
     fn json_round_trip() {
         let mut s = Settings::default();
-        s.profile = "high".into();
-        s.knobs = "tables=512".into();
-        s.cores = "e".into();
+        s.last.profile = "high".into();
+        s.last.knobs = "tables=512".into();
+        s.last.cores = "e".into();
         s.presets.push(Preset { name: "slow \"night\"".into(), profile: "ultra".into(), threads: 4, rr: "3".into(), ..Preset::default() });
-        let v = json::parse(&json::write(&Value::Obj(vec![("last".into(), s.last().to_json(false)), ("presets".into(), Value::Arr(s.presets.iter().map(|p| p.to_json(true)).collect()))]))).unwrap();
+        let v = json::parse(&json::write(&Value::Obj(vec![("last".into(), s.last.to_json(false)), ("presets".into(), Value::Arr(s.presets.iter().map(|p| p.to_json(true)).collect()))]))).unwrap();
         let mut t = Settings::default();
         t.apply_json(&v);
-        assert_eq!(t.last(), s.last());
+        assert_eq!(t.last, s.last);
         assert_eq!(t.presets, s.presets);
     }
 }

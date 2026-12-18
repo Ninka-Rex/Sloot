@@ -17,7 +17,9 @@ impl Model {
         let mp3 = mp3_only || aud;
         let font = matches!(img, Some((_, 0xF0)));
         let wdt = matches!(img, Some((_, 0x57)));
-        let numt = matches!(img, Some((_, 0x4E))); // text with many numbers
+        // text with many numbers; a PDF page's text (0x50) is that, and its strings' letters are followed too
+        let pdft = matches!(img, Some((_, 0x50)));
+        let numt = matches!(img, Some((_, 0x4E))) || pdft;
         let ctext = matches!(img, Some((_, 0x43))) || numt; // text / code: + code-structure contexts
         let x86 = match img {
             Some((_, 0xE0)) => Some(false),
@@ -62,7 +64,7 @@ let s = crate::knobs::cfg();
         let o0 = plain && lv_on(lvl, Extra::Order0);
         let x86x = lv_on(lvl, Extra::X86);
         // contexts of one kind, at the end of the list after the generic ones
-        let tail = o0 as usize + if numt { 3 } else { 0 } + if ctext || wdt { TXN } else { 0 };
+        let tail = o0 as usize + if numt { 3 } else { 0 } + if ctext || wdt { TXN } else { 0 } + if pdft { PSN } else { 0 };
         let tail = tail + if font { TTFN } else if x86.is_some() { if x86x { 4 + X86X } else { 4 } } else if arm { ARMN } else { 0 };
         let tdrop = if mp3_only { s.mp3_drop } else { 0 };
         let bit = |i: u32| (ext >> i & 1) as usize;
@@ -190,6 +192,7 @@ let s = crate::knobs::cfg();
             tstart: 0,
             wdt,
             tx: if ctext || wdt { Some(Box::new(crate::model::textx::TextX::new())) } else { None },
+            ps: if pdft { Some(Box::new(PdfStr::new(rev >= 14, rev >= 15))) } else { None },
             tok0: 0,
             gap0: 0,
             in_tok: false,
@@ -197,6 +200,8 @@ let s = crate::knobs::cfg();
             num: if numt { Some(Box::new(crate::model::num::Num::new())) } else { None },
             cdx: if ext & 256 != 0 { Some(Box::new(crate::model::codex::CodeX::new())) } else { None },
             im: if iv2 && img.is_some_and(|i| (1..=4).contains(&i.1)) { Some(Box::new(ImMatch { t: vec![0; 1 << 20], pos: 0, len: 0 })) } else { None },
+            rcol: 0,
+            icol: 0,
         }
     }
 

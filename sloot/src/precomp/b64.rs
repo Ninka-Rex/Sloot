@@ -9,11 +9,23 @@
 //! end only, zero padding bits, and either one line or lines of one fixed length (a multiple of 4) with one kind
 //! of line end. Runs that are plain hexadecimal or too short stay text.
 //!
-//! Recon: `[24] eol(0 none, 1 LF, 2 CRLF) line_len:var`.
+//! Recon: `[24] eol(0 none, 1 LF, 2 CRLF, 3 the XML character reference "&#xA;") line_len:var`. The last one is how
+//! XMP metadata spells the line ends of its base64 thumbnails (exp 320: PDFs from layout programs carry one per
+//! placed image, a JPEG each).
 
 use super::put_var;
 
 const MIN_CHARS: usize = 1024;
+
+/// The line end of each kind (`eol`).
+fn eol_bytes(eol: u8) -> &'static [u8] {
+    match eol {
+        1 => b"\n",
+        2 => b"\r\n",
+        3 => b"&#xA;",
+        _ => b"",
+    }
+}
 
 #[inline(always)]
 fn val(c: u8) -> Option<u8> {
@@ -84,13 +96,8 @@ fn walk(w: &[u8]) -> Result<(usize, Vec<u8>, Vec<u8>), Option<Rejected>> {
         return Err(None);
     }
     let first = w.iter().position(|&c| !is_char(c)).unwrap_or(w.len());
-    let (eol, el): (u8, usize) = if w[first..].starts_with(b"\r\n") {
-        (2, 2)
-    } else if w[first..].starts_with(b"\n") {
-        (1, 1)
-    } else {
-        (0, 0)
-    };
+    let eol = (1..=3).find(|&e| w[first..].starts_with(eol_bytes(e))).unwrap_or(0);
+    let el = eol_bytes(eol).len();
     // lines of `first` characters while they last; the final one may be shorter and carries the padding
     let mut chars: Vec<u8> = Vec::new();
     let (mut wide, mut wide_before) = (0usize, Vec::new());
@@ -103,7 +110,7 @@ fn walk(w: &[u8]) -> Result<(usize, Vec<u8>, Vec<u8>), Option<Rejected>> {
         chars.extend_from_slice(&w[p..p + n]);
         p += n;
         used = p;
-        if n < first || eol == 0 || first % 4 != 0 || !w[p..].starts_with(if eol == 2 { b"\r\n" as &[u8] } else { b"\n" }) || !w.get(p + el).is_some_and(|&c| is_char(c)) {
+        if n < first || eol == 0 || first % 4 != 0 || !w[p..].starts_with(eol_bytes(eol)) || !w.get(p + el).is_some_and(|&c| is_char(c)) {
             break;
         }
         p += el;
@@ -156,14 +163,14 @@ pub fn rebuild(plain: &[u8], recon: &[u8]) -> Option<Vec<u8>> {
     let eol = *recon.get(1)?;
     let mut r = super::Rd { b: recon, p: 2 };
     let line = r.var().ok()? as usize;
-    if eol > 2 || (eol != 0 && line == 0) {
+    if eol > 3 || (eol != 0 && line == 0) {
         return None;
     }
     let mut out = Vec::with_capacity(plain.len() / 3 * 4 + plain.len() / 48 + 8);
     let mut col = 0;
     let mut push = |out: &mut Vec<u8>, c: u8| {
         if eol != 0 && col == line {
-            out.extend_from_slice(if eol == 2 { b"\r\n" } else { b"\n" });
+            out.extend_from_slice(eol_bytes(eol));
             col = 0;
         }
         out.push(c);
@@ -182,4 +189,27 @@ pub fn rebuild(plain: &[u8], recon: &[u8]) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs with each kind of line end (and none) come back from their plain data, padding included.
+    #[test]
+    fn runs_round_trip() {
+        for (eol, line) in [(0u8, 0usize), (1, 76), (2, 64), (3, 76)] {
+            for len in [3000usize, 3001, 3002] {
+                let plain: Vec<u8> = (0..len as u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+                let mut recon = vec![24u8, eol];
+                put_var(&mut recon, line as u64);
+                let text = rebuild(&plain, &recon).unwrap();
+                assert!(text.iter().all(|&c| is_char(c) || c == b'=' || b"\r\n&#xA;".contains(&c)));
+                let mut padded = text.clone();
+                padded.extend_from_slice(b"<");
+                let (used, p2, r2) = analyse_at(&padded, 0, &mut Rejected::default()).unwrap();
+                assert_eq!((used, &p2, &r2), (text.len(), &plain, &recon), "eol {eol} len {len}");
+            }
+        }
+    }
 }

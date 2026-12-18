@@ -115,14 +115,32 @@ impl Hist {
         let kmask = (1u64 << (8 * MINLEN)) - 1;
         let from = self.fb.len();
         self.fb.extend_from_slice(chunk);
-        // c4 over the bytes before position i
+        // c4 over the bytes before position i; batch 16 hashes + prefetch ft to hide DRAM latency
         let mut c4 = self.fb[from.saturating_sub(8)..from].iter().fold(0u64, |a, &b| a << 8 | b as u64);
-        for i in from..self.fb.len() {
-            if i >= MINLEN {
-                let h = (hash(c4 & kmask, 77) as usize) & mmask;
-                self.ft[h] = i as u32;
+        let end = self.fb.len();
+        let mut i = from;
+        let mut hs = [0usize; 16];
+        while i < end {
+            let mut k = 0usize;
+            let start_i = i;
+            while k < 16 && i < end {
+                if i >= MINLEN {
+                    let h = (hash(c4 & kmask, 77) as usize) & mmask;
+                    hs[k] = h;
+                    crate::cm::prefetch(self.ft.as_ptr().wrapping_add(h) as *const u8);
+                } else {
+                    hs[k] = usize::MAX;
+                }
+                c4 = c4 << 8 | unsafe { *self.fb.get_unchecked(i) } as u64;
+                i += 1;
+                k += 1;
             }
-            c4 = c4 << 8 | self.fb[i] as u64;
+            for j in 0..k {
+                let h = hs[j];
+                if h != usize::MAX {
+                    unsafe { *self.ft.get_unchecked_mut(h) = (start_i + j) as u32 };
+                }
+            }
         }
     }
 }
@@ -181,13 +199,45 @@ pub(super) struct Cow {
     pub(super) dirty: Vec<u64>, // overlay buckets touched since the last merge (merge rounds)
 }
 
+impl Cow {
+    /// Freeze the bucket table `t` as a shared trunk; `t` becomes an empty private overlay of 2^pb buckets.
+    pub(super) fn freeze(t: &mut Vec<[u8; 16]>, pb: u8) -> Box<Cow> {
+        let trunk = std::mem::replace(t, vec![[0u8; 16]; 1 << pb]);
+        Box::new(Cow { sh: std::sync::Arc::new(trunk), pmask: (1 << pb) - 1, dirty: vec![0; ((1usize << pb) / 64).max(1)] })
+    }
+
+    /// Exp 198: sort the changed buckets of the overlay `t` by the trunk region they go to.
+    pub(super) fn collect(&self, t: &[[u8; 16]], mq: &mut MergeQ, parts: usize) {
+        mq.reset(parts);
+        let sh = self.sh.len().trailing_zeros();
+        debug_assert!(self.sh.len().is_power_of_two());
+        for (w, &bits) in self.dirty.iter().enumerate() {
+            let mut b = bits;
+            while b != 0 {
+                let o = w * 64 + b.trailing_zeros() as usize;
+                b &= b - 1;
+                let key = cow_key(t, o);
+                if key != u32::MAX {
+                    mq.lists[((key as u64 * parts as u64) >> sh) as usize].push((key, o as u32));
+                }
+            }
+        }
+    }
+
+    /// After a merge: nothing is dirty but the buckets `held` right now.
+    pub(super) fn clear(&mut self, held: &[usize]) {
+        self.dirty.iter_mut().for_each(|w| *w = 0);
+        for &o in held {
+            self.dirty[o >> 6] |= 1 << (o & 63);
+        }
+    }
+}
+
 impl Model {
     /// Exp 184: freeze the bucket table as a shared trunk; from here on this model (and its clones) write into a
     /// private overlay of 2^pb buckets.
     pub(super) fn freeze(&mut self, pb: u8) {
-        let t = std::mem::take(&mut self.t);
-        self.cow = Some(Box::new(Cow { sh: std::sync::Arc::new(t), pmask: (1 << pb) - 1, dirty: vec![0; ((1usize << pb) / 64).max(1)] }));
-        self.t = vec![[0u8; 16]; 1 << pb];
+        self.cow = Some(Cow::freeze(&mut self.t, pb));
         self.find_slots();
         if let Some(h) = &mut self.ens {
             h.freeze(pb);
@@ -198,19 +248,7 @@ impl Model {
     /// region they go to. Only this member is touched.
     pub(super) fn cow_collect(&mut self, parts: usize) {
         if let Some(c) = &self.cow {
-            self.mq.reset(parts);
-            let len = c.sh.len() as u64;
-            for (w, &bits) in c.dirty.iter().enumerate() {
-                let mut b = bits;
-                while b != 0 {
-                    let o = w * 64 + b.trailing_zeros() as usize;
-                    b &= b - 1;
-                    let key = cow_key(&self.t, o);
-                    if key != u32::MAX {
-                        self.mq.lists[(key as u64 * parts as u64 / len) as usize].push((key, o as u32));
-                    }
-                }
-            }
+            c.collect(&self.t, &mut self.mq, parts);
         }
         if let Some(h) = &self.ens {
             h.collect(parts);
@@ -236,11 +274,7 @@ impl Model {
     /// After a merge: nothing is dirty but the buckets this member holds right now (and its helper's).
     pub(super) fn cow_clear(&mut self) {
         if let Some(c) = &mut self.cow {
-            c.dirty.iter_mut().for_each(|w| *w = 0);
-            for i in 0..self.n {
-                let o = self.slot[i];
-                c.dirty[o >> 6] |= 1 << (o & 63);
-            }
+            c.clear(&self.slot[..self.n]);
         }
         if let Some(h) = &self.ens {
             h.clear();
@@ -299,6 +333,77 @@ pub fn stag_plan(len: usize, n: usize, shape: f64) -> (Vec<usize>, Vec<usize>) {
     (forks, lens)
 }
 
+/// Exp 322: `stag_plan` laid out on the estimated coding time instead of the bytes, so members whose pieces are slow to
+/// code (new text) and those whose pieces are quick (long repeats, where the model cruises) finish together. A byte
+/// inside a repeat of 20 bytes or more weighs 2, any other 11: on a PDF stream of page text and metadata the members
+/// took 0.81 against 4.5 s per MB of them (fitted over the 6 members, each within 10 %).
+pub fn stag_plan_cost(data: &[u8], n: usize, shape: f64) -> (Vec<usize>, Vec<usize>) {
+    const CH: usize = 1 << 16;
+    let cum = cost_prefix(data, CH);
+    let total = *cum.last().unwrap();
+    let (cf, cl) = stag_plan(total as usize, n, shape);
+    // the byte at cost offset c (linear within a chunk)
+    let at = |c: usize| -> usize {
+        let c = c as u64;
+        let i = cum.partition_point(|&x| x <= c).saturating_sub(1).min(cum.len() - 2);
+        let (lo, hi) = (cum[i], cum[i + 1]);
+        let b0 = i * CH;
+        let w = (data.len() - b0).min(CH) as u64;
+        (b0 + (((c.min(hi) - lo) * w) / (hi - lo).max(1)) as usize).min(data.len())
+    };
+    let forks: Vec<usize> = cf.iter().map(|&f| at(f)).collect();
+    let mut starts = Vec::with_capacity(cl.len());
+    let mut c = 0;
+    for &l in &cl {
+        starts.push(at(c));
+        c += l;
+    }
+    let mut lens: Vec<usize> = starts.windows(2).map(|w| w[1] - w[0]).collect();
+    lens.push(data.len() - starts[starts.len() - 1]);
+    (forks, lens)
+}
+
+/// Estimated coding cost of `data[..k * ch]` for every k (and of all of it, last): 11 a byte, 2 a byte that continues a
+/// repeat already 20 long (a match model of the last 12 bytes' hash).
+fn cost_prefix(data: &[u8], ch: usize) -> Vec<u64> {
+    const K: usize = 12;
+    const TB: u32 = 22;
+    let mut tab = vec![0u32; 1 << TB];
+    let mut cum = vec![0u64];
+    let (mut cur, mut ln) = (0usize, 0u32);
+    let mut c = 0u64;
+    for (i, &b) in data.iter().enumerate() {
+        if cur > 0 && data[cur] == b {
+            cur += 1;
+            ln += 1;
+        } else {
+            cur = 0;
+            ln = 0;
+        }
+        if i >= K {
+            let h = (u64::from_le_bytes(data[i - K..i - K + 8].try_into().unwrap()) ^ (u32::from_le_bytes(data[i - 4..i].try_into().unwrap()) as u64).rotate_left(29))
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                >> (64 - TB);
+            if cur == 0 {
+                let p = tab[h as usize] as usize;
+                if p > 0 && data[p] == b {
+                    cur = p + 1;
+                    ln = 1;
+                }
+            }
+            tab[h as usize] = i as u32;
+        }
+        c += if ln >= 20 { 2 } else { 11 };
+        if (i + 1) % ch == 0 {
+            cum.push(c);
+        }
+    }
+    if data.len() % ch != 0 || data.is_empty() {
+        cum.push(c);
+    }
+    cum
+}
+
 /// Bucket table of a staggered stream: about 2 buckets per byte up to the `tables` limit, less while
 /// the members' copies would take more than a quarter of the machine (half of `mem_half`).
 pub fn stag_tbits(len: usize, n: usize) -> u8 {
@@ -342,8 +447,8 @@ pub fn stag_mem(len: usize, n: usize) -> u64 {
 
 /// Copy-on-write fork of a staggered stream: (overlay bits, trunk bits), or None for plain staggered copies. All members
 /// share a frozen trunk table and write into private overlays, merged into the trunks in `MERGE_ROUNDS` rounds. Used
-/// when the members' own table copies would be starved (a member's table < 12x the bytes it sees: enwik9-sized text),
-/// and for up to `MERGE_MAX` members anyway.
+/// only when the members' own table copies would be starved (a member's table < 12x the bytes it sees: enwik9-sized text
+/// or low-RAM machines); non-starved streams use plain staggered copies to avoid overlay and barrier overhead (exp 314).
 pub fn cow_plan(len: usize, n: usize) -> Option<(u8, u8)> {
     if n < 2 {
         return None;
@@ -352,14 +457,7 @@ pub fn cow_plan(len: usize, n: usize) -> Option<(u8, u8)> {
     let l0 = stag_plan(len, n, STAG_SHAPE).1[0];
     let (lo, hi) = OVERLAY_BITS;
     if (16u64 << tb) >= 12 * l0 as u64 {
-        if n > MERGE_MAX {
-            return None;
-        }
-        // not starved: a trunk of the staggered fork's own size (one copy is shared, so no member budget) and small
-        // overlays (a smaller overlay sends a member back to the merged trunk sooner; bigger ones were slower and not
-        // smaller)
-        let t = ((len * 2).max(1 << 12).next_power_of_two().trailing_zeros()).clamp(12, stag_cap());
-        return Some((lo.min(t) as u8, t as u8));
+        return None;
     }
     let ens = crate::knobs::cfg().word_helper;
     let budget = crate::archive::mem_half() / 2;
@@ -431,7 +529,7 @@ pub fn stag_members(len: usize) -> usize {
     // at most one member per physical core (more members than cores only queue)
     let most = crate::cpu::physical().unwrap_or(t).min(t).clamp(2, 16);
     let n = (2..=most).find(|&n| stag_plan(len, n, STAG_SHAPE).1[0] <= 44 << 20).unwrap_or(most);
-    let mut m = if n == 2 && most >= MERGE_MAX {
+    let mut m = if n == 2 && most >= MERGE_MAX && cow_plan(len, MERGE_MAX).is_some() {
         MERGE_MAX
     } else if cow_plan(len, n).is_some() {
         // a copy-on-write fork has the memory for fewer, longer members
@@ -662,12 +760,17 @@ pub(super) fn merge_dec(models: Vec<Model>, d0: (Decoder<'_>, Vec<u8>), srcs: Ve
 pub fn stag_compress(data: &[u8], lvl: u8, kind: u8, n: usize, shape: f64) -> (Vec<u8>, Vec<u8>) {
     let crate::knobs::Cruise { length: crl, held: crk, certainty: crp } = crate::knobs::cfg().cruise;
     let len = data.len();
-    let (forks, lens) = stag_plan(len, n, shape);
+    let cow = cow_plan(len, n);
+    // plain staggered forks (non-COW) fork earlier (shape >= 2.0) to shorten the warm-up tail; COW keeps `shape`
+    let (forks, lens) = if cow.is_none() && len >= 1 << 20 && n > 1 {
+        stag_plan_cost(data, n, shape.max(2.0))
+    } else {
+        stag_plan(len, n, if cow.is_none() { shape.max(2.0) } else { shape })
+    };
     let n = lens.len();
     let tb = stag_tbits(len, n);
     // exp 184: copy-on-write fork (`cow_plan`): all members fork at one point T from a frozen shared trunk (same
     // finishing time as the staggered plan: T + L = L0, T + n L = len)
-    let cow = cow_plan(len, n);
     let (forks, mut lens, tb) = match cow {
         Some((_, ttb)) => {
             let l0 = lens[0];
@@ -792,7 +895,7 @@ pub fn stag_decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<
     let base = 8 + 4 * (n.max(1) - 1) + 4 * n;
     // a merged copy-on-write fork has one more byte: its overlay bits
     let cow = if params.len() == base + 1 { Some(params[base]) } else { None };
-    if !(1..=2).contains(&lvl) || !(12..=29).contains(&tb) || n == 0 || (params.len() != base && cow.is_none()) || !matches!(kind, 0 | 0x43 | 0x4E | 0x57) {
+    if !(1..=2).contains(&lvl) || !(12..=29).contains(&tb) || n == 0 || (params.len() != base && cow.is_none()) || !matches!(kind, 0 | 0x43 | 0x4E | 0x50 | 0x57) {
         return Err(BAD.into());
     }
     if cow.is_some_and(|pb| !(12..=28).contains(&pb)) {

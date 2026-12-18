@@ -110,9 +110,11 @@ const MAXN: usize = super::NCMAX + 8;
 pub(super) unsafe fn avx2(s: &Src, sm: &mut Map, rsm: &mut Map, bsm: &mut Map, xs: &mut [i32]) -> (usize, u8) {
     use std::arch::x86_64::*;
     let n = s.n;
+    let nb = s.nb.min(n);
     let mut x0 = [0i32; MAXN];
     let mut x1 = [0i32; MAXN];
     let mut x2 = [0i32; MAXN];
+    let mut x3 = [0i32; MAXN];
     let mut known = 0usize;
     let mut nz8 = 0u8;
     let (bp, c0) = (s.bp as i32, s.c0 as i32);
@@ -121,14 +123,14 @@ pub(super) unsafe fn avx2(s: &Src, sm: &mut Map, rsm: &mut Map, bsm: &mut Map, x
         let shb = _mm_cvtsi32_si128(((s.nib & 3) * 8) as i32); // byte within the aligned dword
         let shc = _mm_cvtsi32_si128(8 - bp); // ((v & 0xff) | 256) >> (8 - bp)
         let shr = _mm_cvtsi32_si128(7 - bp); // (v >> (7 - bp)) & 1
-        let (one, ff, k256, k4095) = (_mm256_set1_epi32(1), _mm256_set1_epi32(0xff), _mm256_set1_epi32(256), _mm256_set1_epi32(4095));
-        let (zero, c0v, bpv) = (_mm256_setzero_si256(), _mm256_set1_epi32(c0), _mm256_set1_epi32(bp));
-        let (sms, rss) = (_mm256_set1_epi32(sm.stride as i32), _mm256_set1_epi32(rsm.stride as i32));
+        let (one, two, ff, k256, k4095) = (_mm256_set1_epi32(1), _mm256_set1_epi32(2), _mm256_set1_epi32(0xff), _mm256_set1_epi32(256), _mm256_set1_epi32(4095));
+        let (zero, c0v, bpv, bp6) = (_mm256_setzero_si256(), _mm256_set1_epi32(c0), _mm256_set1_epi32(bp), _mm256_set1_epi32(bp << 6));
+        let (sms, rss, bss) = (_mm256_set1_epi32(sm.stride as i32), _mm256_set1_epi32(rsm.stride as i32), _mm256_set1_epi32(bsm.stride as i32));
         let lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-        let (pslots, psm, prs) = (s.slots.as_ptr() as *const i32, sm.t.as_ptr() as *const i32, rsm.t.as_ptr() as *const i32);
+        let (pslots, psm, prs, pbsm) = (s.slots.as_ptr() as *const i32, sm.t.as_ptr() as *const i32, rsm.t.as_ptr() as *const i32, bsm.t.as_ptr() as *const i32);
         let (pst, pfl) = (STRETCH32.as_ptr(), FLAGS32.as_ptr());
         let (prun, phb) = (s.run.as_ptr(), s.hb.as_ptr());
-        let (psmcx, prsmcx) = (sm.cx.as_mut_ptr(), rsm.cx.as_mut_ptr());
+        let (psmcx, prsmcx, pbsmcx) = (sm.cx.as_mut_ptr(), rsm.cx.as_mut_ptr(), bsm.cx.as_mut_ptr());
         let mut j = 0;
         while j < n {
             let m = (n - j).min(8);
@@ -136,7 +138,7 @@ pub(super) unsafe fn avx2(s: &Src, sm: &mut Map, rsm: &mut Map, bsm: &mut Map, x
             let mut wv = [0i32; 8];
             for l in 0..m {
                 // usize offset: slot tables can exceed 2 GB (i32 gather wrapped, exp 136)
-                wv[l] = (pslots as *const u8).add(s.slot[j + l] * 16 + nib4 as usize).cast::<i32>().read_unaligned();
+                wv[l] = (pslots as *const u8).add(*s.slot.get_unchecked(j + l) * 16 + nib4 as usize).cast::<i32>().read_unaligned();
             }
             let valid = _mm256_cmpgt_epi32(_mm256_set1_epi32(m as i32), lane);
             let iv = _mm256_and_si256(_mm256_add_epi32(_mm256_set1_epi32(j as i32), lane), valid);
@@ -157,7 +159,7 @@ pub(super) unsafe fn avx2(s: &Src, sm: &mut Map, rsm: &mut Map, bsm: &mut Map, x
             let young = _mm256_cmpeq_epi32(_mm256_and_si256(fl, one), one);
             let v0 = _mm256_blendv_epi8(st, _mm256_srai_epi32::<1>(st), young);
             let f4 = _mm256_cmpeq_epi32(_mm256_and_si256(fl, _mm256_set1_epi32(4)), zero);
-            let f2 = _mm256_cmpeq_epi32(_mm256_and_si256(fl, _mm256_set1_epi32(2)), zero);
+            let f2 = _mm256_cmpeq_epi32(_mm256_and_si256(fl, two), zero);
             let pp = _mm256_andnot_si256(f4, p);
             let mm = _mm256_andnot_si256(f2, _mm256_sub_epi32(k4095, p));
             let v1 = _mm256_srai_epi32::<2>(_mm256_sub_epi32(pp, mm));
@@ -198,10 +200,31 @@ pub(super) unsafe fn avx2(s: &Src, sm: &mut Map, rsm: &mut Map, bsm: &mut Map, x
                 _mm256_andnot_si256(idx0, rst)
             };
             _mm256_storeu_si256(x2.as_mut_ptr().add(j) as *mut __m256i, v2);
+            // byte-history input for the first nb contexts (reusing r, hb, rnz, b2ok, cond1, cond2, rbit, hbit)
+            if j < nb {
+                let bm = (nb - j).min(8);
+                let bvalid = _mm256_cmpgt_epi32(_mm256_set1_epi32(bm as i32), lane);
+                let code0 = _mm256_and_si256(_mm256_blendv_epi8(one, _mm256_or_si256(two, rbit), cond1), rnz);
+                let code1 = _mm256_and_si256(_mm256_blendv_epi8(one, _mm256_or_si256(two, hbit), cond2), b2ok);
+                let b3ok = _mm256_and_si256(rnz, _mm256_cmpgt_epi32(hn, one));
+                let hb1 = _mm256_srli_epi32::<8>(hb);
+                let cond3 = _mm256_and_si256(b3ok, top(hb1));
+                let hb1bit = _mm256_and_si256(_mm256_srl_epi32(hb1, shr), one);
+                let code2 = _mm256_and_si256(_mm256_blendv_epi8(one, _mm256_or_si256(two, hb1bit), cond3), b3ok);
+                let bidx = _mm256_or_si256(
+                    _mm256_or_si256(code0, _mm256_slli_epi32::<2>(code1)),
+                    _mm256_or_si256(_mm256_slli_epi32::<4>(code2), bp6),
+                );
+                let biv = _mm256_and_si256(iv, bvalid);
+                let ba = _mm256_add_epi32(_mm256_mullo_epi32(biv, bss), bidx);
+                _mm256_maskstore_epi32(pbsmcx.add(j) as *mut i32, bvalid, ba);
+                let bpv_p = _mm256_srli_epi32::<20>(_mm256_i32gather_epi32::<4>(pbsm, ba));
+                let v3 = _mm256_i32gather_epi32::<4>(pst, bpv_p);
+                _mm256_storeu_si256(x3.as_mut_ptr().add(j) as *mut __m256i, v3);
+            }
             j += 8;
         }
     }
-    let nb = s.nb.min(n);
     debug_assert!(xs.len() >= 3 * n + nb);
     let xp = xs.as_mut_ptr();
     let mut k = 0;
@@ -210,7 +233,7 @@ pub(super) unsafe fn avx2(s: &Src, sm: &mut Map, rsm: &mut Map, bsm: &mut Map, x
             *xp.add(k) = *x0.get_unchecked(i);
             *xp.add(k + 1) = *x1.get_unchecked(i);
             *xp.add(k + 2) = *x2.get_unchecked(i);
-            *xp.add(k + 3) = bh_input(i, s, bsm);
+            *xp.add(k + 3) = *x3.get_unchecked(i);
         }
         k += 4;
     }

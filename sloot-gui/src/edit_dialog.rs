@@ -87,6 +87,11 @@ impl Dialog {
                     style::password_field(ui, pw, false, "", 220.0);
                 });
             };
+            let cancel_button = |ui: &mut egui::Ui, reply: &mut Reply| {
+                if ui.button("Cancel").clicked() {
+                    *reply = Reply::Cancel;
+                }
+            };
             match &mut self.kind {
                 Kind::Add(paths) => {
                     ui.label(format!("{} is encrypted. Enter its password to add {}.", name, what(paths.len(), &paths[0].display().to_string())));
@@ -96,9 +101,7 @@ impl Dialog {
                         if ui.add_enabled(!pw.is_empty(), egui::Button::new("Add")).clicked() {
                             reply = Reply::Add(std::mem::take(paths), pw.clone());
                         }
-                        if ui.button("Cancel").clicked() {
-                            reply = Reply::Cancel;
-                        }
+                        cancel_button(ui, &mut reply);
                     });
                 }
                 Kind::Dropped(paths) => {
@@ -114,9 +117,7 @@ impl Dialog {
                         if ui.button("Make a new archive").clicked() {
                             reply = Reply::NewArchive(std::mem::take(paths));
                         }
-                        if ui.button("Cancel").clicked() {
-                            reply = Reply::Cancel;
-                        }
+                        cancel_button(ui, &mut reply);
                     });
                 }
                 Kind::Delete { paths, permanent } => {
@@ -141,9 +142,7 @@ impl Dialog {
                         if ui.add_enabled(!needs_pw || !pw.is_empty(), egui::Button::new(RichText::new("Delete").color(style::ERR))).clicked() {
                             reply = Reply::Delete { paths: std::mem::take(paths), permanent: *permanent, typed: pw.clone() };
                         }
-                        if ui.button("Cancel").clicked() {
-                            reply = Reply::Cancel;
-                        }
+                        cancel_button(ui, &mut reply);
                     });
                 }
                 Kind::Recovery { percent, has } => {
@@ -169,9 +168,7 @@ impl Dialog {
                         if *has && ui.add_enabled(ok, egui::Button::new("Remove")).clicked() {
                             reply = Reply::Recovery(0, pw.clone());
                         }
-                        if ui.button("Cancel").clicked() {
-                            reply = Reply::Cancel;
-                        }
+                        cancel_button(ui, &mut reply);
                     });
                 }
                 Kind::Encrypt { pw2, cipher, show_names } => {
@@ -193,9 +190,7 @@ impl Dialog {
                         if ui.add_enabled(!pw.is_empty() && pw == pw2, egui::Button::new("Encrypt")).clicked() {
                             reply = Reply::Encrypt { password: pw.clone(), cipher: CIPHERS[*cipher].1, show_names: *show_names };
                         }
-                        if ui.button("Cancel").clicked() {
-                            reply = Reply::Cancel;
-                        }
+                        cancel_button(ui, &mut reply);
                     });
                 }
                 Kind::Decrypt => {
@@ -208,9 +203,7 @@ impl Dialog {
                         if ui.add_enabled(!needs_pw || !pw.is_empty(), egui::Button::new("Decrypt")).clicked() {
                             reply = Reply::Decrypt(pw.clone());
                         }
-                        if ui.button("Cancel").clicked() {
-                            reply = Reply::Cancel;
-                        }
+                        cancel_button(ui, &mut reply);
                     });
                 }
             }

@@ -81,7 +81,7 @@ mod unwrap;
 pub(crate) mod unreadable;
 mod read;
 use pool::*;
-pub(crate) use pool::{as_held_part, hold_for, batch_share, block_mem, block_mem_for, set_batch_share, light_jobs, lease, light_budget, mem_budget, mem_cap, mem_cap_for, mem_half, pool_used, member_mem, gang_members, par_map, par_map_mem, set_lease, with_extra, with_model_mem, BASE_MEM};
+pub(crate) use pool::{as_held_part, hold_for, batch_share, block_mem, block_mem_for, set_batch_share, set_wide_block, wide_block, lend_work_slot, light_jobs, in_unslotted, unslotted, in_work_slot, part, GangSlots, lease, light_budget, mem_budget, mem_cap, mem_cap_for, mem_half, pool_used, gang_members, par_map, par_map_mem, par_map_work, set_lease, with_extra, with_gang_mem, with_model_mem, BASE_MEM};
 use unwrap::*;
 use read::*;
 pub(crate) use read::record_check;
@@ -955,6 +955,150 @@ struct Unit {
     user: u64,               // bytes of the file as stored that it stands for (the live ratio only)
 }
 
+/// A key group stays whole when this share of its sampled strings is first seen in an earlier unit (`cross_repeats`;
+/// exp 330: the .NFO files 0.66, a group of program resources 0.3 and up, dev text below).
+const WHOLE_REPEATS: f64 = 0.3;
+
+/// Exp 330: the key groups whose units repeat each other a lot: the share of sampled 32-byte strings (one in 16,
+/// picked by content, so a repeat is sampled where it was first seen) whose first sighting is in an earlier unit of
+/// the group. (key, bytes, share), over each group's first 64 MB.
+fn cross_repeats(units: &[Unit], resid: &[Vec<u8>]) -> Vec<(String, usize, f64)> {
+    const W: usize = 32;
+    const B: u64 = 0x0000_0100_0000_01B3;
+    let bw = (0..W).fold(1u64, |a, _| a.wrapping_mul(B));
+    let mut groups: std::collections::BTreeMap<&str, Vec<usize>> = std::collections::BTreeMap::new();
+    for (u, r) in resid.iter().enumerate() {
+        if let Some(k) = units[u].key.as_deref() {
+            if !r.is_empty() {
+                groups.entry(k).or_default().push(u);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (k, us) in groups {
+        let bytes: usize = us.iter().map(|&u| resid[u].len()).sum();
+        let mut seen: HashMap<u64, u32> = HashMap::new();
+        let (mut n, mut cross, mut done) = (0u64, 0u64, 0usize);
+        for (j, &u) in us.iter().enumerate() {
+            if done >= 64 << 20 {
+                break;
+            }
+            let r = &resid[u];
+            done += r.len();
+            let mut h = 0u64;
+            for (i, &c) in r.iter().enumerate() {
+                h = h.wrapping_mul(B).wrapping_add(c as u64);
+                if i >= W {
+                    h = h.wrapping_sub((r[i - W] as u64).wrapping_mul(bw));
+                }
+                if i + 1 >= W && h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60 == 0 {
+                    n += 1;
+                    match seen.get(&h) {
+                        Some(&f) => cross += (f as usize != j) as u64,
+                        None => {
+                            seen.insert(h, j as u32);
+                        }
+                    }
+                }
+            }
+        }
+        out.push((k.to_string(), bytes, if n == 0 { 0.0 } else { cross as f64 / n as f64 }));
+    }
+    out
+}
+
+/// Exp 326: units that stand alone or in a class block (`*t`, `*b`), not typed, and hold mostly the same text as another one get a shared key
+/// (`*nc-` and the group's first unit), so they share a block, next to each other: the match model then finds the one
+/// in the other (one book's .mobi and .epub text: 75.5 KB apart, 41.5 KB together). A unit's sketch: the 128 smallest
+/// of its hashes of 8 words in a row (one in 64 kept); two units whose sketches share an eighth are near copies. A group
+/// stays under 64 MB. Encoder only: the block layout is in the index.
+fn near_copies(units: &mut [Unit], resid: &[Vec<u8>]) {
+    const K: usize = 128;
+    const MAXG: usize = 64 << 20;
+    let text = |d: &[u8]| d.iter().filter(|&&c| c.is_ascii_alphabetic() || c == b' ').count() * 2 >= d.len();
+    let mut sk: Vec<(usize, Vec<u64>)> = Vec::new();
+    for (u, r) in resid.iter().enumerate() {
+        // (alone, or in the shared blocks of small text / binaries)
+        let free = matches!(units[u].key.as_deref(), None | Some("*t") | Some("*b"));
+        if !free || units[u].hint.is_some() || r.len() < 16 << 10 || r.len() > MAXG || !text(r) {
+            continue;
+        }
+        let mut ring = [0u64; 8];
+        let (mut w, mut inw, mut n) = (0u64, false, 0usize);
+        let mut hs = Vec::new();
+        for &c in r {
+            if c.is_ascii_alphabetic() {
+                w = (w ^ c as u64).wrapping_mul(0x100_0000_01B3);
+                inw = true;
+            } else if inw {
+                ring[n & 7] = w;
+                n += 1;
+                w = 0xCBF2_9CE4_8422_2325;
+                inw = false;
+                if n >= 8 {
+                    let mut g = 0u64;
+                    for i in 0..8 {
+                        g = (g ^ ring[(n + i) & 7]).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+                    }
+                    if g >> 58 == 0 {
+                        hs.push(g);
+                    }
+                }
+            }
+        }
+        hs.sort_unstable();
+        hs.dedup();
+        if hs.len() >= K / 2 {
+            hs.truncate(K);
+            sk.push((u, hs));
+        }
+    }
+    // pairs through the hashes they share (a hash in very many units is boilerplate: left out)
+    let mut by: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (i, (_, hs)) in sk.iter().enumerate() {
+        for &h in hs {
+            by.entry(h).or_default().push(i);
+        }
+    }
+    let mut pairs: HashMap<(usize, usize), usize> = HashMap::new();
+    for v in by.values().filter(|v| v.len() > 1 && v.len() <= 16) {
+        for a in 0..v.len() {
+            for b in a + 1..v.len() {
+                *pairs.entry((v[a], v[b])).or_default() += 1;
+            }
+        }
+    }
+    let mut pv: Vec<((usize, usize), usize)> = pairs.into_iter().filter(|&(_, c)| c >= K / 8).collect();
+    pv.sort_unstable_by(|x, y| y.1.cmp(&x.1).then(x.0.cmp(&y.0)));
+    let mut root: Vec<usize> = (0..sk.len()).collect();
+    let mut size: Vec<usize> = sk.iter().map(|(u, _)| resid[*u].len()).collect();
+    fn find(r: &mut [usize], mut i: usize) -> usize {
+        while r[i] != i {
+            r[i] = r[r[i]];
+            i = r[i];
+        }
+        i
+    }
+    for ((a, b), _) in pv {
+        let (ra, rb) = (find(&mut root, a), find(&mut root, b));
+        if ra != rb && size[ra] + size[rb] <= MAXG {
+            let (lo, hi) = (ra.min(rb), ra.max(rb));
+            root[hi] = lo;
+            size[lo] += size[hi];
+        }
+    }
+    let roots: Vec<usize> = (0..sk.len()).map(|i| find(&mut root, i)).collect();
+    let mut members = vec![0usize; sk.len()];
+    for &r in &roots {
+        members[r] += 1;
+    }
+    for (i, &r) in roots.iter().enumerate() {
+        if members[r] > 1 {
+            units[sk[i].0].key = Some(format!("*nc-{}", sk[r].0));
+        }
+    }
+}
+
 /// An archive being added to: its current index, where the new records go (`len`: the old index's position, from the
 /// "SLT" magic) and a way to read a record (from memory, or from the file on disk when written in batches).
 pub struct Old<'a> {
@@ -1098,6 +1242,7 @@ pub struct Prep {
     entries: Vec<Entry>,
     pub raws: Vec<(Vec<u8>, u32, Option<(u32, u8)>)>,
     buser: Vec<f64>,
+    wide: Vec<bool>, // per block: longer than the cap, as a group kept whole (exp 330)
     chunks: Vec<([u8; 16], u64, u64, u64)>,
     sds: Vec<Vec<u8>>,
     raw: u64,
@@ -1106,9 +1251,10 @@ pub struct Prep {
 }
 
 impl Prep {
-    /// Block `b` (archive numbering, from `nb0`) of this batch, uncoded.
+    /// Block `b` (archive numbering, from `nb0`) of this batch, uncoded (None once the batch is coded and its data let
+    /// go, `batched`).
     pub fn block(&self, nb0: u64, b: u64) -> Option<Vec<u8>> {
-        self.raws.get(b.checked_sub(nb0)? as usize).map(|r| r.0.clone())
+        self.raws.get(b.checked_sub(nb0)? as usize).filter(|r| !r.0.is_empty()).map(|r| r.0.clone())
     }
 }
 
@@ -1257,7 +1403,8 @@ pub fn prepare(list: &[Item], prior: Option<&Prior>, opt: &Options) -> Result<Pr
     let mut uorder: Vec<usize> = (0..data.len()).collect();
     uorder.sort_by_key(|&i| std::cmp::Reverse(cost(i)));
     crate::precomp::remember_rebuilds(); // (exp 228: for the check below)
-    let exploded_o: Vec<(Vec<u8>, Vec<Unit>)> = par_map(data.len(), wide, |k| {
+    // (not waiting for the coders of the batches before: `unslotted`)
+    let exploded_o: Vec<(Vec<u8>, Vec<Unit>)> = par_map(data.len(), wide, |k| unslotted(|| {
         let i = uorder[k];
         if twin[i].is_some() {
             return (Vec::new(), Vec::new());
@@ -1291,7 +1438,7 @@ pub fn prepare(list: &[Item], prior: Option<&Prior>, opt: &Options) -> Result<Pr
         }
         crate::progress::phase_add(data[i].len() as u64);
         (recipe, units)
-    });
+    }));
     let mut exploded: Vec<(Vec<u8>, Vec<Unit>)> = (0..data.len()).map(|_| (Vec::new(), Vec::new())).collect();
     for (k, v) in exploded_o.into_iter().enumerate() {
         exploded[uorder[k]] = v;
@@ -1464,8 +1611,35 @@ pub fn prepare(list: &[Item], prior: Option<&Prior>, opt: &Options) -> Result<Pr
         pieces.push(ps);
         resid.push(rs);
     }
+    // exp 326: near copies of a text (a book as .mobi and as .epub) share a block, side by side
+    near_copies(&mut units, &resid);
     // --- blocks: units with the same key share a block (up to the cap), the others stand alone
     let mut cap = crate::knobs::cfg().block_mb << 20;
+    // exp 330: a key group that repeats itself (see `WHOLE_REPEATS`) or is text stays whole under
+    // the main model, in blocks up to 64 MB instead of the cap below: 862 .NFO files (8.3 MB) were 745 KB in 1 MB
+    // blocks, 477 KB whole; dev text -2.2 %, executables -0.5 % (a group of resources), nothing larger. Blocks this
+    // makes longer than the cap are ganged (`wide_block`), so they do not keep one core busy for long
+    let mut whole: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if !crate::knobs::cfg().light_coders() && crate::knobs::cfg().group_by_kind {
+        // text: 95 % of the group's first 1 MB printable or tab, CR, LF
+        let text = |k: &str| {
+            let (mut n, mut t) = (0usize, 0usize);
+            for (u, r) in resid.iter().enumerate() {
+                if units[u].key.as_deref() == Some(k) && n < 1 << 20 {
+                    for &c in r.iter().take((1 << 20) - n) {
+                        n += 1;
+                        t += (c >= 32 || c == 9 || c == 10 || c == 13) as usize;
+                    }
+                }
+            }
+            n > 0 && t * 100 >= n * 95
+        };
+        for (k, bytes, f) in cross_repeats(&units, &resid) {
+            if bytes > 1 << 20 && (f >= WHOLE_REPEATS || text(&k)) {
+                whole.insert(k);
+            }
+        }
+    }
     // main model with content-class blocks (exp 071): a shared block need not be shorter than the longest unit that
     // stands alone (that one sets the finishing time anyway), and should leave a block for every thread: a folder of
     // small files under ultra was 35 % slower with 4 MB blocks, as fast with 1 MB (and -2.0 % instead of -3.0 %)
@@ -1489,16 +1663,20 @@ pub fn prepare(list: &[Item], prior: Option<&Prior>, opt: &Options) -> Result<Pr
     order.sort_by(|&a, &b| (units[a].key.is_none(), &units[a].key, units[a].depth, &by_name[a], a).cmp(&(units[b].key.is_none(), &units[b].key, units[b].depth, &by_name[b], b)));
     let mut place = vec![(0u64, 0u64); units.len()]; // unit -> block, base offset
     let mut raws: Vec<(Vec<u8>, u32, Option<(u32, u8)>)> = Vec::new();
+    let mut widened: Vec<bool> = Vec::new();
     let mut buser: Vec<f64> = Vec::new(); // per block: bytes of the user's files it holds (progress ratio only)
     let mut last: Option<usize> = None;
     for &u in &order {
         let join = match last {
-            Some(l) => units[u].key.is_some() && units[l].key == units[u].key && units[l].depth == units[u].depth && raws.last().unwrap().0.len() + resid[u].len() <= cap,
+            Some(l) => units[u].key.is_some() && units[l].key == units[u].key && units[l].depth == units[u].depth && raws.last().unwrap().0.len() + resid[u].len() <= if units[u].key.as_deref().is_some_and(|k| k.starts_with("*nc-") || whole.contains(k)) { 64 << 20 } else { cap },
             None => false,
         };
         if !join {
             raws.push((Vec::new(), units[u].depth, units[u].hint));
             buser.push(0.0);
+            widened.push(false);
+        } else if raws.last().unwrap().0.len() + resid[u].len() > cap {
+            *widened.last_mut().unwrap() = true;
         }
         *buser.last_mut().unwrap() += resid[u].len() as f64 * uscale[u];
         last = Some(u);
@@ -1551,15 +1729,18 @@ pub fn prepare(list: &[Item], prior: Option<&Prior>, opt: &Options) -> Result<Pr
     let chunk_share = if unit_bytes > 0 { (dup - dup_files).min(unit_bytes) as f64 / unit_bytes as f64 } else { 0.0 };
     let unique = (raw.saturating_sub(dup_files) as f64 * (1.0 - chunk_share)) as u64;
     crate::progress::prepared(raw, raw - unique.min(raw));
-    Ok(Prep { entries, raws, buser, chunks, sds, raw, dup, next_rest: None })
+    Ok(Prep { entries, raws, buser, wide: widened, chunks, sds, raw, dup, next_rest: None })
 }
 
 /// Code a prepared batch's blocks (largest first so the long ones start early); `drained` is called once every
 /// block has been started (the next batch may begin on the cores that free up). Streams in block order.
 pub fn code(p: &Prep, drained: &(dyn Fn() + Sync)) -> Vec<Stream> {
     let (raws, buser) = (&p.raws, &p.buser);
+    // exp 322: by expected time, not length: a group of JBIG2 pages (its segments' bytes) takes ~6 s a MB on one core
+    // against 1 to 3 for text, so page groups that started last kept a few cores busy for 20 s after the rest
+    let time = |b: usize| raws[b].0.len() as u64 * if matches!(raws[b].2, Some((_, crate::bilevel::JBIG2))) { 6 } else { 1 };
     let mut big: Vec<usize> = (0..raws.len()).collect();
-    big.sort_by_key(|&b| std::cmp::Reverse(raws[b].0.len()));
+    big.sort_by_key(|&b| std::cmp::Reverse(time(b)));
     let done = AtomicUsize::new(0);
     let raws_sum: u64 = raws.iter().map(|r| r.0.len() as u64).sum();
     match p.next_rest {
@@ -1568,10 +1749,13 @@ pub fn code(p: &Prep, drained: &(dyn Fn() + Sync)) -> Vec<Stream> {
     }
     crate::progress::phase(&format!("coding {} blocks", raws.len()));
     let lens: Vec<u64> = big.iter().map(|&b| raws[b].0.len() as u64).collect();
-    let coded = par_blocks(crate::knobs::cfg().light_coders(), &lens, drained, |k| {
+    let times: Vec<u64> = big.iter().map(|&b| time(b)).collect();
+    let coded = par_blocks_by(crate::knobs::cfg().light_coders(), &lens, &times, drained, |k| {
         let (d, depth, hint) = &raws[big[k]];
         crate::progress::begin_block(buser[big[k]] as u64, d.len() as u64);
+        set_wide_block(p.wide[big[k]]);
         let s = encode_stream_h(d, *depth, *hint);
+        set_wide_block(false);
         crate::progress::phase(&format!("coding block {} of {}", done.fetch_add(1, Relaxed) + 1, raws.len()));
         s
     });
@@ -1972,6 +2156,10 @@ mod tests {
         data.extend_from_slice(b" and its tail");
         let (recipe, units) = explode(&data, "bin", true);
         assert!(!recipe.is_empty(), "the zlib stream is unwrapped");
+        // the skeleton is the first unit: the 30 bytes around the stream (the listing weighs it 1:1)
+        assert_eq!(skeleton_len(&recipe), Some(units[0].data.len() as u64));
+        assert_eq!(units[0].data.len(), data.len() - z.len());
+        assert_eq!(skeleton_len(&[]), None);
         let parts: Vec<&[u8]> = units.iter().map(|u| &u.data[..]).collect();
         assert!(implode_check(&parts, &recipe, &data));
         assert_eq!(implode_parts(&parts, &recipe).unwrap(), data);

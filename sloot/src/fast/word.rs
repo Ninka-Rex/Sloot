@@ -6,6 +6,8 @@
 //! Layout: hashed contexts in 16-byte nibble buckets (check + 15 bit-history states), adaptive state maps, a direct
 //! order-1 table, a match model, three mixers with selected weight sets, a small final mixer and two APMs.
 
+use super::mixer::Sm;
+use crate::cm::apm::Apm16;
 use crate::cm::logistic::{squash16, stretch};
 use crate::cm::state::{next, priority};
 
@@ -19,78 +21,54 @@ const I_BIAS: usize = NC + 3;
 const MINLEN: usize = 7;
 const LR: i32 = 24;
 
-static DT: [u32; 1024] = {
-    let mut t = [0u32; 1024];
-    let mut i = 0;
-    while i < 1024 {
-        t[i] = (1 << 17) / (2 * i as u32 + 3);
-        i += 1;
-    }
-    t
-};
-
-/// Adaptive probability per index; entry = 22-bit p << 10 | count.
-#[derive(Clone)]
-struct Sm {
-    t: Vec<u32>,
-    limit: u32,
+/// The state maps (`Sm`) are the main model's. (Their update once clamped p to 0..2^22 here; no step can leave that
+/// range, since every rate in `DT` is below 1.)
+/// Fused AVX2 dot product for WordModel's 3x16 mixers (bit-identical to 3 calls of `Mixer::<16>::mix`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn word_dot3_16_avx2(x: &[i32; NI], w1: *const i32, w2: *const i32, w3: *const i32) -> (i32, i32, i32) {
+    use std::arch::x86_64::*;
+    let xv0 = _mm256_loadu_si256(x.as_ptr() as *const __m256i);
+    let xv1 = _mm256_loadu_si256(x.as_ptr().add(8) as *const __m256i);
+    let d1 = _mm256_add_epi32(
+        _mm256_srai_epi32::<8>(_mm256_mullo_epi32(xv0, _mm256_srai_epi32::<4>(_mm256_loadu_si256(w1 as *const __m256i)))),
+        _mm256_srai_epi32::<8>(_mm256_mullo_epi32(xv1, _mm256_srai_epi32::<4>(_mm256_loadu_si256(w1.add(8) as *const __m256i)))),
+    );
+    let d2 = _mm256_add_epi32(
+        _mm256_srai_epi32::<8>(_mm256_mullo_epi32(xv0, _mm256_srai_epi32::<4>(_mm256_loadu_si256(w2 as *const __m256i)))),
+        _mm256_srai_epi32::<8>(_mm256_mullo_epi32(xv1, _mm256_srai_epi32::<4>(_mm256_loadu_si256(w2.add(8) as *const __m256i)))),
+    );
+    let d3 = _mm256_add_epi32(
+        _mm256_srai_epi32::<8>(_mm256_mullo_epi32(xv0, _mm256_srai_epi32::<4>(_mm256_loadu_si256(w3 as *const __m256i)))),
+        _mm256_srai_epi32::<8>(_mm256_mullo_epi32(xv1, _mm256_srai_epi32::<4>(_mm256_loadu_si256(w3.add(8) as *const __m256i)))),
+    );
+    let h12 = _mm256_hadd_epi32(d1, d2);
+    let h30 = _mm256_hadd_epi32(d3, _mm256_setzero_si256());
+    let h = _mm256_hadd_epi32(h12, h30);
+    let s = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256::<1>(h));
+    let mut out = [0i32; 4];
+    _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, s);
+    (out[0], out[1], out[2])
 }
 
-impl Sm {
-    fn states(sets: usize, limit: u32) -> Sm {
-        let row: Vec<u32> = (0..256)
-            .map(|s| {
-                let (n0, n1) = (crate::cm::state::STATES.n0[s] as u64, crate::cm::state::STATES.n1[s] as u64);
-                ((((n1 * 2 + 1) << 22) / (2 * (n0 + n1) + 2)) as u32) << 10
-            })
-            .collect();
-        Sm { t: row.repeat(sets), limit }
-    }
-    fn flat(n: usize, limit: u32) -> Sm {
-        Sm { t: vec![1u32 << 31; n], limit }
-    }
-    #[inline(always)]
-    fn p(&self, i: usize) -> i32 {
-        (self.t[i] >> 20) as i32
-    }
-    #[inline(always)]
-    fn up(&mut self, i: usize, y: u32) {
-        let e = self.t[i];
-        let n = e & 1023;
-        let p = (e >> 10) as i64;
-        let np = p + ((((y as i64) << 22) - p) * DT[n as usize] as i64 >> 16);
-        self.t[i] = ((np.clamp(0, (1 << 22) - 1) as u32) << 10) | (n + (n < self.limit) as u32);
-    }
-}
-
-#[derive(Clone)]
-struct Apm {
-    t: Vec<u16>,
-    idx: usize,
-}
-
-impl Apm {
-    const RATE: i32 = 7;
-
-    fn new(n: usize) -> Apm {
-        let row: Vec<u16> = (0..33).map(|j| squash16((j as i32 - 16) * 128).clamp(16, 65520) as u16).collect();
-        Apm { t: row.repeat(n), idx: 0 }
-    }
-    #[inline(always)]
-    fn p(&mut self, pr16: i32, cx: usize) -> i32 {
-        let s = stretch(pr16 >> 4) + 2048;
-        let lo = (s >> 7) as usize;
-        let w = s & 127;
-        let base = cx * 33 + lo;
-        self.idx = base + (w >> 6) as usize;
-        (self.t[base] as i32 * (128 - w) + self.t[base + 1] as i32 * w) >> 7
-    }
-    #[inline(always)]
-    fn up(&mut self, y: u32) {
-        let g = ((y as i32) << 16) + ((y as i32) << Self::RATE) - 2 * y as i32;
-        let v = self.t[self.idx] as i32;
-        self.t[self.idx] = (v + ((g - v) >> Self::RATE)).clamp(16, 65520) as u16;
-    }
+/// Fused AVX2 weight update for WordModel's 3x16 mixers (bit-identical to 3 calls of `Mixer::<16>::up`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn word_upd3_16_avx2(x: &[i32; NI], w1: *mut i32, e1: i32, w2: *mut i32, e2: i32, w3: *mut i32, e3: i32) {
+    use std::arch::x86_64::*;
+    let xv0 = _mm256_loadu_si256(x.as_ptr() as *const __m256i);
+    let xv1 = _mm256_loadu_si256(x.as_ptr().add(8) as *const __m256i);
+    let rnd = _mm256_set1_epi32(1 << 13);
+    let (ev1, ev2, ev3) = (_mm256_set1_epi32(e1), _mm256_set1_epi32(e2), _mm256_set1_epi32(e3));
+    let (p1a, p1b) = (w1 as *mut __m256i, w1.add(8) as *mut __m256i);
+    let (p2a, p2b) = (w2 as *mut __m256i, w2.add(8) as *mut __m256i);
+    let (p3a, p3b) = (w3 as *mut __m256i, w3.add(8) as *mut __m256i);
+    _mm256_storeu_si256(p1a, _mm256_add_epi32(_mm256_loadu_si256(p1a), _mm256_srai_epi32::<14>(_mm256_add_epi32(_mm256_mullo_epi32(xv0, ev1), rnd))));
+    _mm256_storeu_si256(p1b, _mm256_add_epi32(_mm256_loadu_si256(p1b), _mm256_srai_epi32::<14>(_mm256_add_epi32(_mm256_mullo_epi32(xv1, ev1), rnd))));
+    _mm256_storeu_si256(p2a, _mm256_add_epi32(_mm256_loadu_si256(p2a), _mm256_srai_epi32::<14>(_mm256_add_epi32(_mm256_mullo_epi32(xv0, ev2), rnd))));
+    _mm256_storeu_si256(p2b, _mm256_add_epi32(_mm256_loadu_si256(p2b), _mm256_srai_epi32::<14>(_mm256_add_epi32(_mm256_mullo_epi32(xv1, ev2), rnd))));
+    _mm256_storeu_si256(p3a, _mm256_add_epi32(_mm256_loadu_si256(p3a), _mm256_srai_epi32::<14>(_mm256_add_epi32(_mm256_mullo_epi32(xv0, ev3), rnd))));
+    _mm256_storeu_si256(p3b, _mm256_add_epi32(_mm256_loadu_si256(p3b), _mm256_srai_epi32::<14>(_mm256_add_epi32(_mm256_mullo_epi32(xv1, ev3), rnd))));
 }
 
 /// A mixer over `N` inputs with selected weight sets.
@@ -134,19 +112,11 @@ fn hash(a: u64, b: u64) -> u64 {
     h ^ (h >> 29)
 }
 
-/// Exp 184: copy-on-write fork (see `super::fork`): a frozen shared trunk table and a direct-mapped private overlay.
-#[derive(Clone)]
-struct Cow {
-    sh: std::sync::Arc<Vec<[u8; 16]>>,
-    pmask: usize,
-    dirty: Vec<u64>, // overlay buckets touched since the last merge (merge rounds)
-}
-
 #[derive(Clone)]
 pub(super) struct WordModel {
     t: Vec<[u8; 16]>,
     tmask: usize,
-    cow: Option<Box<Cow>>,
+    cow: Option<Box<super::Cow>>,
     mq: super::MergeQ, // exp 198: this overlay's changes of the merge round, by trunk region
     slot: [usize; NC],
     cx: [u64; NC],
@@ -164,8 +134,8 @@ pub(super) struct WordModel {
     m3: Mixer<NI>,
     sx: [i32; 4],
     fm: Mixer<4>,
-    a1: Apm,
-    a2: Apm,
+    a1: Apm16,
+    a2: Apm16,
     buf: Vec<u8>,
     c0: u32,
     c4: u64,
@@ -212,8 +182,8 @@ impl WordModel {
             m3: Mixer::new(16 * 256, LR, w0),
             sx: [0; 4],
             fm: Mixer::new(256, 2, (1 << 16) / 3),
-            a1: Apm::new(256 + 64 * 256),
-            a2: Apm::new(1 << 16),
+            a1: Apm16::new(256 + 64 * 256, 7),
+            a2: Apm16::new(1 << 16, 7),
             buf: Vec::with_capacity(len + 8),
             c0: 1,
             c4: 0,
@@ -360,28 +330,14 @@ impl WordModel {
 
     /// Exp 184: freeze the bucket table as a shared trunk; this model and its clones write into 2^pb private buckets.
     pub(super) fn freeze(&mut self, pb: u8) {
-        let t = std::mem::take(&mut self.t);
-        self.cow = Some(Box::new(Cow { sh: std::sync::Arc::new(t), pmask: (1 << pb) - 1, dirty: vec![0; ((1usize << pb) / 64).max(1)] }));
-        self.t = vec![[0u8; 16]; 1 << pb];
+        self.cow = Some(super::Cow::freeze(&mut self.t, pb));
         self.find_slots();
     }
 
     /// Exp 184 / 198: sort this model's overlay changes by the trunk region they go to.
     pub(super) fn cow_collect(&mut self, parts: usize) {
         if let Some(c) = &self.cow {
-            self.mq.reset(parts);
-            let len = c.sh.len() as u64;
-            for (w, &bits) in c.dirty.iter().enumerate() {
-                let mut b = bits;
-                while b != 0 {
-                    let o = w * 64 + b.trailing_zeros() as usize;
-                    b &= b - 1;
-                    let key = super::cow_key(&self.t, o);
-                    if key != u32::MAX {
-                        self.mq.lists[(key as u64 * parts as u64 / len) as usize].push((key, o as u32));
-                    }
-                }
-            }
+            c.collect(&self.t, &mut self.mq, parts);
         }
     }
 
@@ -399,10 +355,7 @@ impl WordModel {
     /// After a merge: nothing is dirty but the buckets this model holds right now (updated in the next round).
     pub(super) fn cow_clear(&mut self) {
         if let Some(c) = &mut self.cow {
-            c.dirty.iter_mut().for_each(|w| *w = 0);
-            for &o in &self.slot {
-                c.dirty[o >> 6] |= 1 << (o & 63);
-            }
+            c.clear(&self.slot);
         }
     }
 
@@ -469,12 +422,17 @@ impl WordModel {
     #[inline(always)]
     pub(super) fn p(&mut self) -> u32 {
         let ni = self.node();
-        for i in 0..NC {
-            let s = self.t[self.slot[i]][ni];
-            self.x[i] = if s == 0 { 0 } else { stretch(self.sm.p(i * 256 + s as usize)) };
-        }
         let c1 = (self.c4 & 0xFF) as usize;
         let c0 = self.c0 as usize;
+        let sel2 = ((self.brk as usize) << 4 | (self.bpos as usize) << 1 | self.in_code as usize) << 8 | c1;
+        // Prefetch L3-resident m2 weight row and a2 row before NC state lookups and mixer dot products
+        crate::cm::prefetch(self.m2.w.as_ptr().wrapping_add(sel2 * NI) as *const u8);
+        self.a2.prefetch(c1 << 8 | c0);
+        for i in 0..NC {
+            // SAFETY: slot[i] <= tmask < t.len(), ni in 1..=15; sm[i*256+0] stays 1<<31 (stretch(2048)==0)
+            let s = unsafe { *self.t.get_unchecked(*self.slot.get_unchecked(i)).get_unchecked(ni) };
+            self.x[i] = stretch(self.sm.p(i * 256 + s as usize));
+        }
         self.x[I_O1] = stretch(self.o1.p(c1 << 8 | c0));
         let mut ml = 0usize;
         let mut a1c = c0;
@@ -493,16 +451,37 @@ impl WordModel {
                 self.mlen = 0;
             }
         }
+        self.a1.prefetch(a1c);
         self.x[I_BIAS] = 256;
         let st = (self.in_code as usize) << 1 | self.in_raw as usize;
-        let s1 = self.m1.mix(&self.x, (ml * 4 + st) * 256 + c0);
-        let s2 = self.m2.mix(&self.x, ((self.brk as usize) << 4 | (self.bpos as usize) << 1 | self.in_code as usize) << 8 | c1);
+        let sel1 = (ml * 4 + st) * 256 + c0;
         let c2 = (self.c4 >> 8 & 0xFF) as usize;
-        let s3 = self.m3.mix(&self.x, (c2 >> 4) * 256 + c0);
+        let sel3 = (c2 >> 4) * 256 + c0;
+        let (s1, s2, s3) = {
+            #[cfg(target_arch = "x86_64")]
+            if crate::isa::v3() {
+                self.m1.sel = sel1 * NI;
+                self.m2.sel = sel2 * NI;
+                self.m3.sel = sel3 * NI;
+                let (d1, d2, d3) = unsafe {
+                    word_dot3_16_avx2(&self.x, self.m1.w.as_ptr().add(self.m1.sel), self.m2.w.as_ptr().add(self.m2.sel), self.m3.w.as_ptr().add(self.m3.sel))
+                };
+                let (s1, s2, s3) = ((d1 >> 4).clamp(-2047, 2047), (d2 >> 4).clamp(-2047, 2047), (d3 >> 4).clamp(-2047, 2047));
+                self.m1.pr = squash16(s1) >> 4;
+                self.m2.pr = squash16(s2) >> 4;
+                self.m3.pr = squash16(s3) >> 4;
+                (s1, s2, s3)
+            } else {
+                (self.m1.mix(&self.x, sel1), self.m2.mix(&self.x, sel2), self.m3.mix(&self.x, sel3))
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            (self.m1.mix(&self.x, sel1), self.m2.mix(&self.x, sel2), self.m3.mix(&self.x, sel3))
+        };
         self.sx = [s1, s2, s3, 256];
         let p16 = squash16(self.fm.mix(&self.sx, c0));
-        let pa = self.a1.p(p16, a1c);
-        let pb = self.a2.p(p16, c1 << 8 | c0);
+        let st16 = stretch(p16 >> 4);
+        let pa = self.a1.p(st16, a1c);
+        let pb = self.a2.p(st16, c1 << 8 | c0);
         let p = (p16 + pa + 2 * pb) >> 2;
         p.clamp(32, 65535 - 32) as u32
     }
@@ -511,12 +490,12 @@ impl WordModel {
     pub(super) fn update(&mut self, y: u32) {
         let ni = self.node();
         for i in 0..NC {
-            let b = &mut self.t[self.slot[i]];
-            let s = b[ni];
+            let cell = unsafe { self.t.get_unchecked_mut(*self.slot.get_unchecked(i)).get_unchecked_mut(ni) };
+            let s = *cell;
             if s != 0 {
                 self.sm.up(i * 256 + s as usize, y);
             }
-            b[ni] = next(s, y);
+            *cell = next(s, y);
         }
         let c1 = (self.c4 & 0xFF) as usize;
         self.o1.up(c1 << 8 | self.c0 as usize, y);
@@ -525,9 +504,26 @@ impl WordModel {
             let e = (pb & 1) as usize;
             self.mm.up(self.mlen.min(31) * 2 + e, y);
         }
-        self.m1.up(&self.x, y);
-        self.m2.up(&self.x, y);
-        self.m3.up(&self.x, y);
+        #[cfg(target_arch = "x86_64")]
+        if crate::isa::v3() {
+            let yi = (y as i32) << 12;
+            let e1 = (yi - self.m1.pr) * self.m1.lr;
+            let e2 = (yi - self.m2.pr) * self.m2.lr;
+            let e3 = (yi - self.m3.pr) * self.m3.lr;
+            unsafe {
+                word_upd3_16_avx2(&self.x, self.m1.w.as_mut_ptr().add(self.m1.sel), e1, self.m2.w.as_mut_ptr().add(self.m2.sel), e2, self.m3.w.as_mut_ptr().add(self.m3.sel), e3);
+            }
+        } else {
+            self.m1.up(&self.x, y);
+            self.m2.up(&self.x, y);
+            self.m3.up(&self.x, y);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            self.m1.up(&self.x, y);
+            self.m2.up(&self.x, y);
+            self.m3.up(&self.x, y);
+        }
         self.fm.up(&self.sx, y);
         self.a1.up(y);
         self.a2.up(y);
@@ -542,6 +538,21 @@ impl WordModel {
             self.find_slots();
         } else if self.bpos == 4 {
             self.find_slots();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `WordModel::p` reads state 0 (a context never seen) through the map instead of giving it 0 by a branch. That
+    /// is the same input only while state 0's cells keep their first value (`update` skips them) and it stretches to 0.
+    #[test]
+    fn state_zero_reads_as_zero() {
+        let sm = Sm::states(NC, 1023);
+        for i in 0..NC {
+            assert_eq!(stretch(sm.p(i * 256)), 0);
         }
     }
 }

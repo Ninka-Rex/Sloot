@@ -235,6 +235,14 @@ pub struct Predictor {
     byte_ok: bool,
     cr_t: Vec<u32>, // 22-bit probability << 10 | count: [1..256) order-0 within the byte, [512..1024) match (len, bp, bit)
     cr_idx: usize,
+    // Byte-constant caches updated once at bp == 0 (avoiding per-bit division and hash3 recomputation)
+    bc_cl: usize,
+    bc_sel7: usize,
+    bc_col63: usize,
+    bc_rc: usize,
+    bc_a3: usize,
+    bc_a5: usize,
+    bc_a10: usize,
 }
 
 const CR_LEN: usize = 64;
@@ -263,5 +271,8 @@ impl crate::cm::snap::Snap for Predictor {
             line0, line1, ind2, ind1, sxr, m2_inputs, rsw, wpos, wdist, isel, ipred, o0, d1f, d1s, d2f, d2s, mm, mm2);
         snap_each(&mut self.dmc, s);
         crate::snap_fields!(self, s, m1, m2, mx3, mid, comb, a1, a2, a3, pr, cr_on, cruise, streak, byte_ok, cr_t, cr_idx);
+        // the byte-constant caches set at bp == 0 (predict.rs): a copy taken at a byte boundary must carry them, or
+        // bits 1..7 of the copy's first byte would read the copy's own stale values
+        crate::snap_fields!(self, s, bc_cl, bc_sel7, bc_col63, bc_rc, bc_a3, bc_a5, bc_a10);
     }
 }

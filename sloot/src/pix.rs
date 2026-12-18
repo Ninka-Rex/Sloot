@@ -99,7 +99,7 @@ static RATE: [i32; LIMIT + 1] = {
     let mut r = [0i32; LIMIT + 1];
     let mut i = 0;
     while i <= LIMIT {
-        r[i] = (65536 * 2 / (2 * i as i32 + 3)) as i32;
+        r[i] = 65536 * 2 / (2 * i as i32 + 3);
         i += 1;
     }
     r
@@ -185,6 +185,70 @@ fn match_key(buf: &[u8], i: usize, span: usize) -> (u64, u64) {
     }
 }
 
+/// Advance the position in the row `x` and the channel `c` by one byte (kept as counters: a division per byte cost
+/// more than the rest of the loop). Both start at (usize::MAX, 0).
+#[inline(always)]
+fn step(x: &mut usize, c: &mut usize, st: usize, bpp: usize) {
+    *x = x.wrapping_add(1);
+    *c += 1;
+    if *x == st {
+        *x = 0;
+    }
+    if *x == 0 || *c == bpp {
+        *c = 0;
+    }
+}
+
+/// The match model at the start of pixel `i`: a finished run forgets its match, then the pixels before `i` are looked
+/// up (only a real repeat counts, not a hash collision) and `i` takes their entry.
+#[inline(always)]
+fn match_probe(buf: &[u8], i: usize, span: usize, table: &mut [u32], mp: &mut usize, ml: usize) {
+    if ml == 0 {
+        *mp = 0;
+    }
+    if i >= 16 {
+        let k = match_key(buf, i, span);
+        let h = ((k.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k.1.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)) >> (64 - MATCH_BITS)) as usize;
+        let cand = table[h] as usize;
+        if *mp == 0 && cand >= 16 && match_key(buf, cand, span) == k {
+            *mp = cand;
+        }
+        table[h] = i as u32;
+    }
+}
+
+/// The west, north, north-west and north-east neighbours of byte `i` (`x` its position in the row); a missing one
+/// stands in as the nearest that exists.
+#[inline(always)]
+fn neighbours(buf: &[u8], i: usize, x: usize, st: usize, bpp: usize) -> (i32, i32, i32, i32) {
+    let has_w = x >= bpp;
+    let has_n = i >= st;
+    let w = if has_w { buf[i - bpp] as i32 } else if has_n { buf[i - st] as i32 } else { 0 };
+    let n = if has_n { buf[i - st] as i32 } else { w };
+    let nw = if has_n && has_w { buf[i - st - bpp] as i32 } else { n };
+    let ne = if has_n && x + bpp < st { buf[i - st + bpp] as i32 } else { n };
+    (w, n, nw, ne)
+}
+
+/// The median edge predictor (LOCO-I): the smaller of west and north above an edge, the larger below one, else the
+/// plane through the three.
+#[inline(always)]
+pub(crate) fn median_edge(w: i32, n: i32, nw: i32) -> i32 {
+    if nw >= w.max(n) {
+        w.min(n)
+    } else if nw <= w.min(n) {
+        w.max(n)
+    } else {
+        w + n - nw
+    }
+}
+
+/// How busy the neighbourhood is: the sum of the three differences around the north-west neighbour.
+#[inline(always)]
+fn grad(w: i32, n: i32, nw: i32, ne: i32) -> u32 {
+    (w - nw).unsigned_abs() + (n - nw).unsigned_abs() + (n - ne).unsigned_abs()
+}
+
 struct Scratch {
     t: Vec<Node>,
     gen: Vec<u32>,
@@ -243,47 +307,16 @@ fn image<I: Io>(io: &mut I, st: usize, bpp: usize, mode: u8, buf: &mut [u8]) {
         let mut mp = 0usize; // predicted pixel's start (0: none)
         let mut ml = 0usize; // bytes predicted right in a row
         let span = MATCH_PIXELS * bpp;
-        // (position in the row and channel kept as counters: a division per byte cost more than the rest of the loop)
         let (mut x, mut c) = (usize::MAX, 0usize);
         for i in 0..buf.len() {
-            x = x.wrapping_add(1);
-            c += 1;
-            if x == st {
-                x = 0;
-            }
-            if x == 0 || c == bpp {
-                c = 0;
-            }
+            step(&mut x, &mut c, st, bpp);
             if matching && c == 0 && x + bpp <= st {
-                if ml == 0 {
-                    mp = 0;
-                }
-                if i >= 16 {
-                    let k = match_key(buf, i, span);
-                    let h = ((k.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k.1.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)) >> (64 - MATCH_BITS)) as usize;
-                    let cand = table[h] as usize;
-                    // only a real repeat of the previous pixels (not a hash collision)
-                    if mp == 0 && cand >= 16 && match_key(buf, cand, span) == k {
-                        mp = cand;
-                    }
-                    table[h] = i as u32;
-                }
+                match_probe(buf, i, span, table, &mut mp, ml);
             }
-            let has_w = x >= bpp;
-            let has_n = i >= st;
-            let w = if has_w { buf[i - bpp] as i32 } else if has_n { buf[i - st] as i32 } else { 0 };
-            let n = if has_n { buf[i - st] as i32 } else { w };
-            let nw = if has_n && has_w { buf[i - st - bpp] as i32 } else { n };
-            let ne = if has_n && x + bpp < st { buf[i - st + bpp] as i32 } else { n };
-            let mut pred = if nw >= w.max(n) {
-                w.min(n)
-            } else if nw <= w.min(n) {
-                w.max(n)
-            } else {
-                w + n - nw
-            };
-            let grad = (w - nw).unsigned_abs() + (n - nw).unsigned_abs() + (n - ne).unsigned_abs();
-            let q = lg(grad).min(9);
+            let (w, n, nw, ne) = neighbours(buf, i, x, st, bpp);
+            let (has_w, has_n) = (x >= bpp, i >= st);
+            let mut pred = median_edge(w, n, nw);
+            let q = lg(grad(w, n, nw, ne)).min(9);
             let qe = if c == 0 { 0 } else { lg(e0.unsigned_abs()).min(3) };
             if mode & 1 != 0 && c > 0 && c < 3 {
                 // (exp 239: dev photos 59.6 -> 58.6 %; green's error alone 59.4, three parts green 58.9)
@@ -418,43 +451,14 @@ fn image_v2<I: Io>(io: &mut I, st: usize, bpp: usize, mode: u8, buf: &mut [u8]) 
     let span = MATCH_PIXELS * bpp;
     let (mut x, mut c) = (usize::MAX, 0usize);
     for i in 0..buf.len() {
-        x = x.wrapping_add(1);
-        c += 1;
-        if x == st {
-            x = 0;
-        }
-        if x == 0 || c == bpp {
-            c = 0;
-        }
+        step(&mut x, &mut c, st, bpp);
         if matching && c == 0 && x + bpp <= st {
-            if ml == 0 {
-                mp = 0;
-            }
-            if i >= 16 {
-                let k = match_key(buf, i, span);
-                let h = ((k.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k.1.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)) >> (64 - MATCH_BITS)) as usize;
-                let cand = table[h] as usize;
-                if mp == 0 && cand >= 16 && match_key(buf, cand, span) == k {
-                    mp = cand;
-                }
-                table[h] = i as u32;
-            }
+            match_probe(buf, i, span, &mut table, &mut mp, ml);
         }
-        let has_w = x >= bpp;
-        let has_n = i >= st;
-        let w = if has_w { buf[i - bpp] as i32 } else if has_n { buf[i - st] as i32 } else { 0 };
-        let n = if has_n { buf[i - st] as i32 } else { w };
-        let nw = if has_n && has_w { buf[i - st - bpp] as i32 } else { n };
-        let ne = if has_n && x + bpp < st { buf[i - st + bpp] as i32 } else { n };
-        let med = if nw >= w.max(n) {
-            w.min(n)
-        } else if nw <= w.min(n) {
-            w.max(n)
-        } else {
-            w + n - nw
-        };
-        let grad = (w - nw).unsigned_abs() + (n - nw).unsigned_abs() + (n - ne).unsigned_abs();
-        let qg = lg(grad).min(7);
+        let (w, n, nw, ne) = neighbours(buf, i, x, st, bpp);
+        let (has_w, has_n) = (x >= bpp, i >= st);
+        let med = median_edge(w, n, nw);
+        let qg = lg(grad(w, n, nw, ne)).min(7);
         let qe = if c == 0 { 0 } else { lg(e0.unsigned_abs()).min(3) };
         let mut pred = med;
         if cross && c > 0 && c < 3 {
@@ -559,7 +563,7 @@ pub fn compress(params: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
     let parts: Vec<&[u8]> = data.chunks(bs).collect();
     let pg = crate::progress::task(format!("samples {}", crate::progress::short(data.len() as u64)), data.len() as u64);
     let done = AtomicU64::new(0);
-    let coded = crate::archive::par_map(parts.len(), crate::archive::light_jobs(), |i| {
+    let coded = crate::archive::par_map_work(parts.len(), crate::archive::light_jobs(), |i| {
         let mut buf = parts[i].to_vec();
         let mut e = Encoder::new();
         band(&mut e, k, &mut buf);
@@ -600,7 +604,7 @@ pub fn decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<u8>, 
     }
     let pg = crate::progress::task(format!("samples {}", crate::progress::short(len as u64)), len as u64);
     let done = AtomicU64::new(0);
-    let parts = crate::archive::par_map(n, crate::archive::light_jobs(), |i| {
+    let parts = crate::archive::par_map_work(n, crate::archive::light_jobs(), |i| {
         let mut buf = vec![0u8; bs.min(len - i * bs)];
         let mut d = Decoder::new(bodies[i]);
         band(&mut d, k, &mut buf);

@@ -54,6 +54,14 @@ pub(crate) fn qc(v: i32) -> u32 {
     m * 2 + (v < 0) as u32
 }
 
+/// The neighbours of the current block (`JState::near`).
+#[derive(Clone, Copy)]
+struct Near {
+    lb: Option<usize>,
+    ab: Option<usize>,
+    yb: Option<usize>,
+}
+
 impl JState {
     pub(crate) fn push(&mut self, byte: u8) {
         if !self.ready {
@@ -170,6 +178,36 @@ impl JState {
         }
     }
 
+    /// The blocks next to the current one (block `j.b` of component `j.c`): left, above and, for chroma, the
+    /// co-located luma block, where they exist.
+    fn near(&self) -> Near {
+        let (c, b) = (self.c, self.b);
+        let bw = self.bw[c];
+        let (bx, by) = (b % bw, b / bw);
+        let yb = if c > 0 && self.nc > 1 {
+            let (rx, ry) = ((self.bw[0] / bw).max(1), (self.bh[0] / self.bh[c]).max(1));
+            let yb = (by * ry) * self.bw[0] + bx * rx;
+            (yb < self.bw[0] * self.bh[0]).then_some(yb)
+        } else {
+            None
+        };
+        Near { lb: (bx > 0).then(|| b - 1), ab: (by > 0).then(|| b - bw), yb }
+    }
+
+    /// A per-block value (`t`: one table per component) of the left, above and luma neighbours; 0 where one is missing.
+    fn around<T: Copy + Into<u32>>(&self, t: &[Vec<T>], nb: Near) -> (u32, u32, u32) {
+        let at = |cc: usize, x: Option<usize>| x.map(|x| t[cc][x].into()).unwrap_or(0);
+        (at(self.c, nb.lb), at(self.c, nb.ab), at(0, nb.yb))
+    }
+
+    /// Coefficient `n` of the left, above, above-left and luma neighbours; 0 where one is missing.
+    fn near_coef(&self, nb: Near, n: usize) -> (i32, i32, i32, i32) {
+        let co = &self.coef[self.c];
+        let at = |blk: usize| co[blk * 64 + n] as i32;
+        let al = if nb.lb.is_some() && nb.ab.is_some() { at(self.b - self.bw[self.c] - 1) } else { 0 };
+        (nb.lb.map(at).unwrap_or(0), nb.ab.map(at).unwrap_or(0), al, nb.yb.map(|x| self.coef[0][x * 64 + n] as i32).unwrap_or(0))
+    }
+
     /// Natural index of the coefficient the next byte belongs to.
     fn cur_n(&self) -> usize {
         match self.part {
@@ -218,21 +256,9 @@ impl Predictor {
         }
         let (c, b) = (j.c, j.b);
         let bw = j.bw[c];
-        let (bx, by) = (b % bw, b / bw);
         let co = &j.coef[c];
-        let lb = if bx > 0 { Some(b - 1) } else { None };
-        let ab = if by > 0 { Some(b - bw) } else { None };
-        // co-located luma block for chroma
-        let yb = if c > 0 && j.nc > 1 {
-            let (rx, ry) = ((j.bw[0] / bw).max(1), (j.bh[0] / j.bh[c]).max(1));
-            let yb = (by * ry) * j.bw[0] + bx * rx;
-            if yb < j.bw[0] * j.bh[0] { Some(yb) } else { None }
-        } else {
-            None
-        };
-        let nzl = lb.map(|x| j.nzs[c][x] as u32).unwrap_or(0);
-        let nza = ab.map(|x| j.nzs[c][x] as u32).unwrap_or(0);
-        let nzy = yb.map(|x| j.nzs[0][x] as u32).unwrap_or(0);
+        let nb = j.near();
+        let (nzl, nza, nzy) = j.around(&j.nzs, nb);
         let bk = |v: u32| if v == 0 { 0 } else { v.ilog2() + 1 };
         match j.part {
             JPart::Nz => {
@@ -243,8 +269,7 @@ impl Predictor {
                 out[3] = (t, ((nzl + nza) >> 1) | 0x1000);
                 out[4] = (t, nzy | (nzl >> 3) << 8 | 0x2000);
                 out[5] = (t, (nzl.max(nza) >> 1) | 0x3000);
-                let dl = lb.map(|x| j.dcr[c][x] as u32).unwrap_or(0);
-                let da = ab.map(|x| j.dcr[c][x] as u32).unwrap_or(0);
+                let (dl, da, _) = j.around(&j.dcr, nb);
                 for (i, o) in out.iter_mut().enumerate().take(NC_JPG).skip(6) {
                     *o = (t | 0x80_0000 | (i as u32) << 8, match i % 3 {
                         0 => (nzl >> 1) | (nza >> 1) << 8,
@@ -256,9 +281,7 @@ impl Predictor {
                 self.ipred = (nzl + nza) >> 1;
             }
             JPart::Dc => {
-                let dl = lb.map(|x| j.dcr[c][x] as u32).unwrap_or(0);
-                let da = ab.map(|x| j.dcr[c][x] as u32).unwrap_or(0);
-                let dy = yb.map(|x| j.dcr[0][x] as u32).unwrap_or(0);
+                let (dl, da, dy) = j.around(&j.dcr, nb);
                 let hi = if j.i == 1 { j.dc_hi as u32 | 0x100 } else { 0 };
                 // disagreement of the two boundary estimates = uncertainty of the DC prediction
                 let et = crate::precomp::jpeg::edge_pred(co, &j.q[c], b, bw, true, 0);
@@ -288,13 +311,7 @@ impl Predictor {
                 let n = j.cur_n();
                 let (r, col) = (n / 8, n % 8);
                 let at = |blk: usize, nn: usize| co[blk * 64 + nn] as i32;
-                let l = lb.map(|x| at(x, n)).unwrap_or(0);
-                let a = ab.map(|x| at(x, n)).unwrap_or(0);
-                let al = match (lb, ab) {
-                    (Some(_), Some(_)) => at(b - bw - 1, n),
-                    _ => 0,
-                };
-                let y = yb.map(|x| j.coef[0][x * 64 + n] as i32).unwrap_or(0);
+                let (l, a, al, y) = j.near_coef(nb, n);
                 if j.esc > 0 {
                     let ck = (n as u32) << 2 | c as u32;
                     for (i, o) in out.iter_mut().enumerate().take(NC_JPG) {
@@ -343,7 +360,7 @@ impl Predictor {
                     out[11] = (ck, qc(y) | qc(l) << 4 | qc(a) << 8 | 0x20000);
                     out[12] = (ck, (al.clamp(-7, 7) + 8) as u32 | qc(l) << 4 | qc(a) << 8);
                     out[13] = (ck, sa | nz << 4 | j.run.min(15) << 8);
-                    let pnz = (lnz + anz + 1) / 2;
+                    let pnz = (lnz + anz).div_ceil(2);
                     out[14] = (ck, bk(pnz) | nz << 4 | 0x30000);
                     out[15] = (ck, (nzy >> 2) | (j.nz as u32) << 4 | 0x40000);
                     out[16] = (ck, qc(a + l - al) | qc(up) << 4 | 0x50000);
@@ -412,27 +429,17 @@ impl JState {
         }
         let (c, b) = (j.c, j.b);
         let bw = j.bw[c];
-        let (bx, by) = (b % bw, b / bw);
         let co = &j.coef[c];
-        let lb = if bx > 0 { Some(b - 1) } else { None };
-        let ab = if by > 0 { Some(b - bw) } else { None };
-        let yb = if c > 0 && j.nc > 1 {
-            let (rx, ry) = ((j.bw[0] / bw).max(1), (j.bh[0] / j.bh[c]).max(1));
-            let yb = (by * ry) * j.bw[0] + bx * rx;
-            if yb < j.bw[0] * j.bh[0] { Some(yb) } else { None }
-        } else {
-            None
-        };
-        let nzl = lb.map(|x| j.nzs[c][x] as u64).unwrap_or(0);
-        let nza = ab.map(|x| j.nzs[c][x] as u64).unwrap_or(0);
-        let nzy = yb.map(|x| j.nzs[0][x] as u64).unwrap_or(0);
+        let nb = j.near();
+        let (nzl, nza, nzy) = j.around(&j.nzs, nb);
+        let (nzl, nza, nzy) = (nzl as u64, nza as u64, nzy as u64);
         let bk = |v: u64| if v == 0 { 0 } else { v.ilog2() as u64 + 1 };
         let q = |v: i32| qc(v) as u64;
         match j.part {
             JPart::Nz => {
                 let t = 0xEB00_0000u64 | c as u64;
-                let dl = lb.map(|x| j.dcr[c][x] as u64).unwrap_or(0);
-                let da = ab.map(|x| j.dcr[c][x] as u64).unwrap_or(0);
+                let (dl, da, _) = j.around(&j.dcr, nb);
+                let (dl, da) = (dl as u64, da as u64);
                 let v = [
                     0,
                     nzl | nza << 8,
@@ -451,9 +458,8 @@ impl JState {
                 1 + c.min(1)
             }
             JPart::Dc => {
-                let dl = lb.map(|x| j.dcr[c][x] as u64).unwrap_or(0);
-                let da = ab.map(|x| j.dcr[c][x] as u64).unwrap_or(0);
-                let dy = yb.map(|x| j.dcr[0][x] as u64).unwrap_or(0);
+                let (dl, da, dy) = j.around(&j.dcr, nb);
+                let (dl, da, dy) = (dl as u64, da as u64, dy as u64);
                 let hi = if j.i == 1 { j.dc_hi as u64 | 0x100 } else { 0 };
                 let et = crate::precomp::jpeg::edge_pred(co, &j.q[c], b, bw, true, 0);
                 let el = crate::precomp::jpeg::edge_pred(co, &j.q[c], b, bw, false, 0);
@@ -484,13 +490,7 @@ impl JState {
                 let n = j.cur_n();
                 let (r, col) = (n / 8, n % 8);
                 let at = |blk: usize, nn: usize| co[blk * 64 + nn] as i32;
-                let l = lb.map(|x| at(x, n)).unwrap_or(0);
-                let a = ab.map(|x| at(x, n)).unwrap_or(0);
-                let al = match (lb, ab) {
-                    (Some(_), Some(_)) => at(b - bw - 1, n),
-                    _ => 0,
-                };
-                let y = yb.map(|x| j.coef[0][x * 64 + n] as i32).unwrap_or(0);
+                let (l, a, al, y) = j.near_coef(nb, n);
                 if j.esc > 0 {
                     let ck = (n as u64) << 2 | c as u64;
                     for (i, o) in out.iter_mut().enumerate() {

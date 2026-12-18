@@ -11,6 +11,7 @@
 //! so new methods can be added without touching old ones. A CM method's params start with the model revision;
 //! a decoder refuses revisions it does not implement instead of producing garbage.
 
+use crate::archive::part;
 use crate::cm;
 use crate::model::{Params, MODEL_REV};
 
@@ -50,6 +51,9 @@ pub const M_FSTAG: u64 = 16;
 /// Quick sample coder (exp 224, `pix.rs`): image pixels and audio residuals of the fastest profile.
 /// Params / payload: see `pix.rs`.
 pub const M_PIX: u64 = 17;
+/// Bilevel image coder (exp 316, `bilevel.rs`): JBIG2 generic regions of scanned PDFs (`precomp::jbig2`) as their
+/// one-bit pages. Params / payload: see `bilevel.rs`.
+pub const M_BILEVEL: u64 = 18;
 mod decode;
 pub use decode::{current_name, decode_retry, decode_stream, leaves};
 
@@ -189,6 +193,28 @@ pub(crate) fn lz_probe(data: &[u8]) -> [f64; 4] {
     r
 }
 
+/// Order-0 entropy of `w` in bits a byte (8: every byte value as likely).
+fn bits_per_byte(w: &[u8]) -> f64 {
+    let mut c = [0u32; 256];
+    for &b in w {
+        c[b as usize] += 1;
+    }
+    let n = w.len().max(1) as f64;
+    c.iter().filter(|&&k| k > 0).map(|&k| { let p = k as f64 / n; -p * p.log2() }).sum()
+}
+
+/// Bytes an order-0 coder would save on the clearly compressible 64 KB windows of `data` (under 7.9 bits a byte;
+/// packed data, JPEG and video stay above). `lz_probe`'s four samples can all land in packed parts of a mixed
+/// block: a 104 MB block of PDF leftovers was stored whole, where LZ made it 92 % (the same files in another
+/// order put one sample on the compressible part).
+fn order0_saving(data: &[u8]) -> usize {
+    data.chunks(64 << 10)
+        .map(|w| (bits_per_byte(w), w.len()))
+        .filter(|&(h, _)| h < 7.9)
+        .map(|(h, n)| ((8.0 - h) / 8.0 * n as f64) as usize)
+        .sum()
+}
+
 /// Smallest piece of a stream cut for the main model's threads.
 pub(crate) const MP_MIN: usize = 8192 << 10;
 
@@ -209,13 +235,30 @@ fn mpar_cuts(len: usize) -> bool {
     len > piece + piece / 2
 }
 
-/// Gang coding for a stream of `len` bytes: only for text where `split` would cut the stream into independent pieces.
-/// The gang codes the same pieces on one shared model, smaller AND faster (enwik8 under ultra: 17,604,833 B / 730 s
-/// -> 16,761,433 B / 504 s), and nothing else changes (a stream that stays whole stays whole; `threads=1` keeps every
-/// stream whole). Not for binary data: a 27 MB ICU table came out 1.9 % larger than independent pieces (faster, but
-/// the pieces share little).
+/// Gang coding for a stream of `len` bytes: text where `split` would cut the stream into independent pieces (or a
+/// widened group), and large generic streams (`mpar_cuts`). The gang codes the pieces on one shared table + shared
+/// match model, smaller AND using far less memory than independent `M_SPLIT` pieces (enwik8 under ultra: 17,604,833 B
+/// / 730 s -> 16,761,433 B / 504 s; 24 MiB non-text git pack slice with chunk=1024: 4,604,860 B -> 4,390,086 B,
+/// -4.66 %). `threads=1` keeps every stream whole.
 pub(crate) fn gang_wanted(len: usize, text: bool) -> bool {
-    text && mpar_cuts(len)
+    if text {
+        mpar_cuts(len) || gang_alone(len)
+    } else {
+        mpar_cuts(len)
+    }
+}
+
+/// Exp 330: text in a block let past the usual cap (`archive::wide_block`: its group kept whole) is ganged from 4 MB
+/// when it would keep one core busy long after the others (over twice a core's share of the blocks coded beside it, or
+/// coded on its own), though `split` would leave it whole: an 8.3 MB block of .NFO files ran 90 s on one core, 31 s
+/// ganged. Not other streams of that length: a 6 MB code block alone came out 2.7 % larger ganged.
+fn gang_alone(len: usize) -> bool {
+    let s = crate::knobs::cfg();
+    if !s.split || crate::knobs::threads() < 2 || s.light_coders() || !crate::archive::wide_block() {
+        return false;
+    }
+    let share = crate::archive::batch_share() as usize;
+    len >= 4 << 20 && (share == 0 || len > 2 * share)
 }
 
 /// Text for the gang's purposes: a word-dictionary stream (its codes and case flags are not "printable") or texty.
@@ -228,8 +271,11 @@ fn main_pieces(data: &[u8], depth: u32, text: bool, hint: Option<(u32, u8)>) -> 
     if !crate::knobs::cfg().split || threads < 2 || crate::knobs::cfg().light_coders() {
         return None;
     }
-    // gang: the stream stays whole, its pieces share one table (cm::compress_gang)
-    if (text || hint.is_none()) && gang_wanted(data.len(), text || (hint.is_none() && text_stream(data))) {
+    // gang: the stream stays whole, its pieces share one table (cm::compress_gang).
+    // (skip for typed hints, and for pyc/.NET/sfnt streams which do not use the gang below)
+    if (text || (hint.is_none() && !crate::model::ttf::is_sfnt(data) && !crate::precomp::pym::is_skeleton(data) && !crate::precomp::net::is_net(data)))
+        && gang_wanted(data.len(), text || (hint.is_none() && text_stream(data)))
+    {
         return None;
     }
     // x86 / x64 code (exp 050): cut like untyped data, every piece keeps the code model (its instruction tracker
@@ -239,8 +285,11 @@ fn main_pieces(data: &[u8], depth: u32, text: bool, hint: Option<(u32, u8)>) -> 
         return None;
     }
     // (no shorter than a core's share of the blocks coded beside it either, `archive::batch_share`: several big
-    // files keep the cores busy with fewer, longer pieces)
-    let piece = (data.len() / threads).max(MP_MIN).max(crate::archive::batch_share() as usize);
+    // files keep the cores busy with fewer, longer pieces; capped so a huge slow block is never stranded on 1 core
+    // when compressed with few threads or inside a large batch, exp 336)
+    const MAIN_SHARE_CAP: usize = 16 << 20;
+    const MAIN_MAX_PIECE: usize = 32 << 20;
+    let piece = (data.len() / threads).max(MP_MIN).max((crate::archive::batch_share() as usize).min(MAIN_SHARE_CAP)).min(MAIN_MAX_PIECE);
     if data.len() <= piece + piece / 2 {
         return None;
     }
@@ -373,13 +422,7 @@ fn split_holes(data: &[u8], crc: u32, hint: Option<(u32, u8)>) -> Option<Stream>
             if w.len() < W {
                 return false;
             }
-            let mut c = [0u32; 256];
-            for &b in w {
-                c[b as usize] += 1;
-            }
-            let n = w.len() as f64;
-            let h: f64 = c.iter().filter(|&&k| k > 0).map(|&k| { let p = k as f64 / n; -p * p.log2() }).sum();
-            h >= 7.95
+            bits_per_byte(w) >= 7.95
         })
         .collect();
     // runs of hot windows (window index ranges), confirmed by a sample from the middle of each
@@ -431,7 +474,7 @@ fn split_holes(data: &[u8], crc: u32, hint: Option<(u32, u8)>) -> Option<Stream>
     };
     let coded = if crate::knobs::cfg().light_coders() {
         // the fast engine counts its models' memory itself (`fast::coder_slot`)
-        crate::archive::par_map(segs.len(), segs.len(), one)
+        crate::archive::par_map_work(segs.len(), segs.len(), one)
     } else {
         // the main model's segments need its memory each, as unpacking reserves it (`decode_stream`, M_SPLIT): all at
         // once, on one thread each, an SQLite database full of compressed blobs ran 11 models under one block's
@@ -470,9 +513,14 @@ fn main_packed(data: &[u8], crc: u32) -> Option<Stream> {
     if p1 <= lim || p3 <= lim {
         return None;
     }
+    // compressible stretches between the samples (`order0_saving`): the main model codes the stream (FLAC and 7z find
+    // nothing there and keep the shortcut)
+    if order0_saving(data) >= n / 100 {
+        return None;
+    }
     let piece = 16usize << 20;
     let parts: Vec<&[u8]> = data.chunks(piece).collect();
-    let coded = crate::archive::par_map(parts.len(), crate::archive::light_jobs(), |i| {
+    let coded = crate::archive::par_map_work(parts.len(), crate::archive::light_jobs(), |i| {
         let (params, payload) = crate::fast::compress(parts[i], 2, None);
         if payload.len() < parts[i].len() {
             Stream { method: M_FAST, params, raw_len: parts[i].len() as u64, crc: crc32(parts[i]), payload }
@@ -607,10 +655,11 @@ fn encode_stream_any(data: &[u8], depth: u32, hint: Option<(u32, u8)>) -> Stream
             let held = hold.as_ref().is_some_and(|h| h.is_set());
             let on = |i: usize| held && i == big;
             let (a, b, c, ims) = std::thread::scope(|sc| {
-                let ha = crate::knobs::paced(sc.spawn(crate::progress::carry(|| crate::archive::as_held_part(on(0), || encode_stream_d(&main, MAX_DEPTH)))));
-                let hc = crate::knobs::paced(sc.spawn(crate::progress::carry(|| crate::archive::as_held_part(on(2), || encode_stream_d(&recons, MAX_DEPTH)))));
-                let hi: Vec<_> = imgs.iter().enumerate().map(|(k, &(d, h))| crate::knobs::paced(sc.spawn(crate::progress::carry(move || crate::archive::as_held_part(on(3 + k), || encode_stream_h(d, MAX_DEPTH, Some(h))))))).collect();
+                let ha = crate::knobs::paced(sc.spawn(crate::progress::carry(part(|| crate::archive::as_held_part(on(0), || encode_stream_d(&main, MAX_DEPTH))))));
+                let hc = crate::knobs::paced(sc.spawn(crate::progress::carry(part(|| crate::archive::as_held_part(on(2), || encode_stream_d(&recons, MAX_DEPTH))))));
+                let hi: Vec<_> = imgs.iter().enumerate().map(|(k, &(d, h))| crate::knobs::paced(sc.spawn(crate::progress::carry(part(move || crate::archive::as_held_part(on(3 + k), || encode_stream_h(d, MAX_DEPTH, Some(h)))))))).collect();
                 let b = crate::archive::as_held_part(on(1), || encode_stream_d(&plains, depth + 1));
+                let _lent = crate::archive::lend_work_slot();
                 (ha.join().unwrap(), b, hc.join().unwrap(), hi.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>())
             });
             drop(hold);
@@ -632,7 +681,16 @@ fn encode_stream_any(data: &[u8], depth: u32, hint: Option<(u32, u8)>) -> Stream
             crate::progress::resized(0, data.len() as u64);
         }
     }
-let s = crate::knobs::cfg();
+    // JBIG2 pages (exp 316): their bitmaps through the bilevel coder in every profile (nothing else models them); a
+    // segment that does not come back from its bitmap leaves the unit to the coders below, as bytes
+    if let Some((_, crate::bilevel::JBIG2)) = hint {
+        if let Some((params, payload)) = crate::bilevel::compress_jbig2(data, 2) {
+            if payload.len() < data.len() {
+                return Stream { method: M_BILEVEL, params, raw_len: data.len() as u64, crc, payload };
+            }
+        }
+    }
+    let s = crate::knobs::cfg();
     let fast = s.fast;
     // the LZ profiles: untyped data and, with `x86`, machine code go to the LZ engine; under fastest every typed
     // stream but JPEG and MP3 values, which go to the fast engine's models for them as in the other LZ profiles (only
@@ -643,11 +701,12 @@ let s = crate::knobs::cfg();
         !data.is_empty() && (hint.is_none() || matches!(hint, Some((_, 0xE0..=0xE2))) && l.x86 || l.brotli.is_some() && !matches!(hint, Some((_, 0xA3 | 0xD0))))
     });
     let mut piece = FAST_PIECE;
-    // already-compressed data: two 64 KB samples that do not shrink mean the stream is stored (not with brotli: it is quick on packed data and its four samples could all land in packed files of a mixed block, storing
-    // the parts that would shrink)
+    // already-compressed data: four 32 KB samples that do not shrink, and no compressible stretch between them
+    // (`order0_saving`), mean the stream is stored (not with brotli: it is quick on packed data and its four samples
+    // could all land in packed files of a mixed block, storing the parts that would shrink)
     if lz_here && data.len() > 1 << 20 && brotli.is_none() {
         let pr = lz_probe(data);
-        if pr[0] > 0.985 {
+        if pr[0] > 0.985 && order0_saving(data) < data.len() / 100 {
             crate::progress::credit(data.len() as u64);
             return Stream { method: M_STORED, params: vec![], raw_len: data.len() as u64, crc, payload: data.to_vec() };
         }
@@ -674,12 +733,13 @@ let s = crate::knobs::cfg();
             // 6 vs 8, then 16 only where 8 won, then 24 only where 16 won.
             let q = |o: u8| crate::progress::quiet(|| crate::ppm::compress(data, o));
             let (main, alt, long, longer, (lp, lc), lzm) = std::thread::scope(|sc| {
-                let alt = sc.spawn(move || q(if order == 6 { 8 } else { 6 }));
-                let long = sc.spawn(move || q(crate::ppm::ORDER_LONG));
-                let longer = sc.spawn(move || q(crate::ppm::ORDER_LONGER));
-                let lzh = sc.spawn(|| crate::progress::quiet(|| crate::lz::compress(data, lz as u8)));
-                let lzmh = lzma_pre.map(|preset| sc.spawn(move || crate::progress::quiet(|| lzma_pack(data, preset))));
+                let alt = sc.spawn(part(move || q(if order == 6 { 8 } else { 6 })));
+                let long = sc.spawn(part(move || q(crate::ppm::ORDER_LONG)));
+                let longer = sc.spawn(part(move || q(crate::ppm::ORDER_LONGER)));
+                let lzh = sc.spawn(part(|| crate::progress::quiet(|| crate::lz::compress(data, lz as u8))));
+                let lzmh = lzma_pre.map(|preset| sc.spawn(part(move || crate::progress::quiet(|| lzma_pack(data, preset)))));
                 let main = crate::ppm::compress(data, order);
+                let _lent = crate::archive::lend_work_slot();
                 (main, alt.join().unwrap(), long.join().unwrap(), longer.join().unwrap(), lzh.join().unwrap(), lzmh.map(|h| h.join().unwrap()))
             });
             let (mut pp, mut pc) = main;
@@ -718,9 +778,10 @@ let s = crate::knobs::cfg();
             let hs: Vec<_> = jobs
                 .iter()
                 .map(|&(k, o)| {
-                    sc.spawn(move || crate::progress::quiet(|| if o == 0 { crate::lz::compress(sample(k), 0).1.len() } else { crate::ppm::compress(sample(k), o).1.len() }))
+                    sc.spawn(part(move || crate::progress::quiet(|| if o == 0 { crate::lz::compress(sample(k), 0).1.len() } else { crate::ppm::compress(sample(k), o).1.len() })))
                 })
                 .collect();
+            let _lent = crate::archive::lend_work_slot();
             hs.into_iter().map(|h| h.join().unwrap()).collect()
         });
         let sum = |o: u8| jobs.iter().zip(&sizes).filter(|((_, jo), _)| *jo == o).map(|(_, &s)| s).sum::<usize>();
@@ -811,7 +872,7 @@ let s = crate::knobs::cfg();
             return one(data);
         }
         let parts: Vec<&[u8]> = data.chunks(pp).collect();
-        let coded = crate::archive::par_map(parts.len(), crate::archive::light_jobs(), |k| one(parts[k]));
+        let coded = crate::archive::par_map_work(parts.len(), crate::archive::light_jobs(), |k| one(parts[k]));
         let mut payload = Vec::new();
         put_var(&mut payload, coded.len() as u64);
         for s in &coded {
@@ -828,8 +889,10 @@ let s = crate::knobs::cfg();
         // (up to 32 MB: LZMA2 runs on one core)
         let drawn = p[1] == 0 && brotli.is_some() && data.len() <= 32 << 20 && drawn_image(data, p[6] as usize);
         let (px, lzm) = std::thread::scope(|sc| {
-            let h = drawn.then(|| sc.spawn(|| crate::progress::quiet(|| lzma_pack(data, 5))));
-            (crate::pix::compress(&p, data), h.map(|h| h.join().unwrap()))
+            let h = drawn.then(|| sc.spawn(part(|| crate::progress::quiet(|| lzma_pack(data, 5)))));
+            let px = crate::pix::compress(&p, data);
+            let _lent = crate::archive::lend_work_slot();
+            (px, h.map(|h| h.join().unwrap()))
         });
         if let Some((lp, lb)) = lzm {
             if lb.len() < data.len() && px.as_ref().map_or(true, |x| lb.len() < x.len()) {
@@ -871,7 +934,7 @@ let s = crate::knobs::cfg();
             return one(data);
         }
         let parts: Vec<&[u8]> = data.chunks(pp).collect();
-        let coded = crate::archive::par_map(parts.len(), crate::archive::light_jobs(), |k| one(parts[k]));
+        let coded = crate::archive::par_map_work(parts.len(), crate::archive::light_jobs(), |k| one(parts[k]));
         let mut payload = Vec::new();
         put_var(&mut payload, coded.len() as u64);
         for s in &coded {
@@ -924,7 +987,7 @@ let s = crate::knobs::cfg();
             }
             let ss: Vec<&[u8]> = (0..4).map(|k| &data[(data.len() - SAMPLE) * (2 * k + 1) / 8..][..SAMPLE]).collect();
             let (b, c) = crate::progress::quiet(|| {
-                let v = crate::archive::par_map(8, crate::archive::light_jobs(), |k| {
+                let v = crate::archive::par_map_work(8, crate::archive::light_jobs(), |k| {
                     let s = ss[k / 2];
                     if k % 2 == 0 { crate::bwt::compress(s).1.len() } else { encode_stream_h(s, MAX_DEPTH, None).payload.len() }
                 });
@@ -969,7 +1032,18 @@ let s = crate::knobs::cfg();
         } else {
             piece
         };
-        let (piece, h2) = if code || aud { (aud_piece, hint) } else { (piece, None) };
+        // large images (`ch` in 1..=4, `st` = row stride): cut into row-aligned horizontal bands of at least 32 MB
+        // (> 48 MB total) so giant textures do not straggle alone on one core without hurting normal-sized images
+        let img_split = !lz_here && crate::knobs::threads() > 1 && matches!(hint, Some((st, ch)) if (1..=4).contains(&ch) && st > 0) && !crate::fast::in_piece();
+        let (piece, h2) = if img_split {
+            let st = hint.unwrap().0 as usize;
+            let band = piece.max(32 << 20);
+            (band.div_ceil(st) * st, hint)
+        } else if code || aud {
+            (aud_piece, hint)
+        } else {
+            (piece, None)
+        };
         // word-dictionary text (exp 176): its pieces keep the kind, so the fast engine finds word boundaries in codes
         let h2 = if h2.is_none() && !lz_here && hint.is_none() && crate::fast::lv_on(fast, crate::fast::Extra::Dictionary) && data.starts_with(crate::precomp::wdict::MAGIC) { Some((0, 0x57)) } else { h2 };
         // big text (exp 182): staggered fork, members that start from copies of one model (`fast::stag_members`;
@@ -977,7 +1051,7 @@ let s = crate::knobs::cfg();
         // with 2 GB tables and the local-vocabulary contexts 17.43 MB in 116 s)
         let stag_n = if data.len() > stag_piece + stag_piece / 2 { crate::fast::stag_members(data.len()) } else { 0 };
         if !lz_here && hint.is_none() && fast == 2 && stag_n >= 2 && data.len() > stag_piece + stag_piece / 2 {
-            let kind = if crate::fast::lv_on(fast, crate::fast::Extra::Dictionary) && data.starts_with(crate::precomp::wdict::MAGIC) { 0x57 } else if crate::fast::lv_on(fast, crate::fast::Extra::Text) && texty(data) { 0x43 } else { 0 };
+            let kind = if crate::fast::lv_on(fast, crate::fast::Extra::Dictionary) && data.starts_with(crate::precomp::wdict::MAGIC) { 0x57 } else if crate::fast::lv_on(fast, crate::fast::Extra::Text) && texty(data) { if pdf_text(data) { 0x50 } else { 0x43 } } else { 0 };
             if kind > 0 {
                 let n = stag_n;
                 let shape = crate::fast::STAG_SHAPE;
@@ -987,9 +1061,9 @@ let s = crate::knobs::cfg();
                 }
             }
         }
-        if (hint.is_none() || lz_here || code || aud) && data.len() > piece + piece / 2 {
+        if (hint.is_none() || lz_here || code || aud || img_split) && data.len() > piece + piece / 2 {
             let parts: Vec<&[u8]> = data.chunks(piece).collect();
-            let coded = crate::archive::par_map(parts.len(), crate::archive::light_jobs(), |k| crate::fast::without_helper(|| encode_stream_h(parts[k], MAX_DEPTH, h2)));
+            let coded = crate::archive::par_map_work(parts.len(), crate::archive::light_jobs(), |k| crate::fast::without_helper(|| encode_stream_h(parts[k], MAX_DEPTH, h2)));
             let mut payload = Vec::new();
             put_var(&mut payload, coded.len() as u64);
             for s in &coded {
@@ -1013,6 +1087,8 @@ let s = crate::knobs::cfg();
             Some((_, 0x57)) => Some((0, 0x57)), // word-dictionary text (a piece of it)
             None if crate::fast::lv_on(fast, crate::fast::Extra::Dictionary) && data.starts_with(crate::precomp::wdict::MAGIC) => Some((0, 0x57)),
             // text and source code: + the code-structure tracker (fast engine rev 5, exp 176)
+            // a PDF page's text: + its strings' letters (exp 319)
+            None if crate::fast::lv_on(fast, crate::fast::Extra::Text) && texty(data) && pdf_text(data) => Some((0, 0x50)),
             None if crate::fast::lv_on(fast, crate::fast::Extra::Text) && texty(data) && numy(data) => Some((0, 0x4E)),
             None if crate::fast::lv_on(fast, crate::fast::Extra::Text) && texty(data) => Some((0, 0x43)),
             // fonts: the sfnt tracker (fast engine rev 5, level 2; exp 176)
@@ -1022,17 +1098,18 @@ let s = crate::knobs::cfg();
         // already-compressed data (7z, zip members that stayed packed, video...): two 256 KB samples that do not
         // shrink by 1.5% mean the whole stream is stored without being modelled
         // (text kinds too: `texty` passes random bytes, ~62 % of them are printable or >= 0xC2; exp 176)
-        if matches!(img, None | Some((_, 0x43 | 0x4E))) {
+        if matches!(img, None | Some((_, 0x43 | 0x4E | 0x50))) {
             if let Some(s) = split_holes(data, crc, hint) {
                 return s;
             }
         }
-        if data.len() > 1 << 20 && matches!(img, None | Some((_, 0x43 | 0x4E))) {
+        if data.len() > 1 << 20 && matches!(img, None | Some((_, 0x43 | 0x4E | 0x50))) {
             let probe = |at: usize| {
                 let d = &data[at..(at + (256 << 10)).min(data.len())];
                 crate::progress::quiet(|| crate::fast::compress(d, 1, None)).1.len() as f64 / d.len() as f64
             };
-            if probe(0) > 0.985 && probe(data.len() / 2) > 0.985 {
+            // (and no compressible stretch elsewhere: `order0_saving`, as for the LZ profiles)
+            if probe(0) > 0.985 && probe(data.len() / 2) > 0.985 && order0_saving(data) < data.len() / 100 {
                 crate::progress::credit(data.len() as u64);
                 return Stream { method: M_STORED, params: vec![], raw_len: data.len() as u64, crc, payload: data.to_vec() };
             }
@@ -1111,7 +1188,8 @@ let s = crate::knobs::cfg();
             1
         };
         prm.ppmx = prm.text && gang_n == 1 && crate::knobs::cfg().ppm_mixer;
-        let gang = |p: Params| cm::compress_gang(data, p, gang_n, if img_rows > 0 { img_rows } else { 256 }, img_rows > 0);
+        let chunk = if img_rows > 0 { img_rows } else if prm.text { 256 } else { 1024 };
+        let gang = |p: Params| cm::compress_gang(data, p, gang_n, chunk, img_rows > 0);
         let payload = if gang_n > 1 { gang(prm) } else { cm::compress(data, prm) };
         if payload.len() < data.len() {
             let mut params = vec![MODEL_REV, prm.tbits, prm.mmbits | (prm.num as u8) << 7 | (prm.ppmx as u8) << 6];
@@ -1184,6 +1262,25 @@ pub fn codey(d: &[u8]) -> bool {
         k += matches!(b, b'{' | b'}' | b'(' | b')' | b';' | b'=' | b'[' | b']' | b'_') as usize;
     }
     k * 1000 >= n * 15
+}
+
+/// A PDF page's text (sampled, exp 319): show-text operators (`TJ`, `Tj`) at least once per 2 KB.
+fn pdf_text(d: &[u8]) -> bool {
+    if d.len() < 4096 {
+        return false;
+    }
+    // up to 16 pieces of 64 KB across the data
+    let (piece, k) = (64usize << 10, 16usize);
+    let step = (d.len() / k).max(piece);
+    let (mut n, mut ops) = (0usize, 0usize);
+    let mut at = 0;
+    while at < d.len() {
+        let s = &d[at..(at + piece).min(d.len())];
+        n += s.len();
+        ops += s.windows(2).filter(|w| w[0] == b'T' && (w[1] == b'J' || w[1] == b'j')).count();
+        at += step;
+    }
+    ops * 2048 >= n
 }
 
 /// Text with many digits (sampled): tables, logs, coordinate lists - the numeric model pays there.
@@ -1420,26 +1517,36 @@ fn drawn_image(d: &[u8], bpp: usize) -> bool {
 /// +0.4 s).
 const FASTEST_PPM_ORDER: u8 = 10;
 
-/// A piece that reads as text: nine in ten of its first 64 KB are printable ASCII, tabs, line ends or the lead bytes
-/// of UTF-8 characters. (Pieces of packed or binary data that pass to PPMd made fastest 40 % slower, exp 234.)
+/// Up to four 64 KB samples of `d`, spread from its start to its end (all of it when it is no longer).
+fn spread_samples(d: &[u8]) -> impl Iterator<Item = &[u8]> {
+    const W: usize = 65536;
+    let starts: Vec<usize> = if d.len() <= W { vec![0] } else { (0..4).map(|i| i * (d.len() - W) / 3).collect() };
+    starts.into_iter().map(move |p| &d[p..(p + W).min(d.len())])
+}
+
+/// A piece that reads as text: nine in ten of the bytes of its samples (`spread_samples`) are printable ASCII, tabs,
+/// line ends or the lead bytes of UTF-8 characters. (Pieces of packed or binary data that pass to PPMd made fastest
+/// 40 % slower, exp 234. The first 64 KB alone decided a 4 MB piece: text in front of packed data sent all of it to
+/// PPMd, a binary header in front of text sent the text to brotli.)
 fn text_like(d: &[u8]) -> bool {
-    let w = &d[..d.len().min(1 << 16)];
-    let n = w.iter().filter(|&&b| (32..127).contains(&b) || b == 9 || b == 10 || b == 13 || b >= 0xC0).count();
-    !w.is_empty() && n * 100 >= w.len() * 85
+    let (mut n, mut all) = (0, 0);
+    for w in spread_samples(d) {
+        n += w.iter().filter(|&&b| (32..127).contains(&b) || b == 9 || b == 10 || b == 13 || b >= 0xC0).count();
+        all += w.len();
+    }
+    all > 0 && n * 100 >= all * 85
 }
 
 /// Fastest profile, exp 105: binary data LZMA2 models better than brotli. Up to four 64 KB samples: under 85 %
 /// printable (text, source and tars of them go to PPMd or brotli) and order-0 entropy under 7.2 bits (packed data -
 /// JPEG, deflate, FLAC - gains next to nothing from LZMA and is its slow path; exp 236 tried other limits).
 fn lzma_suits(d: &[u8]) -> bool {
-    const W: usize = 65536;
-    let starts: Vec<usize> = if d.len() <= W { vec![0] } else { (0..4).map(|i| i * (d.len() - W) / 3).collect() };
     let (mut h, mut n, mut pr) = ([0u64; 256], 0u64, 0u64);
-    for p in starts {
-        for &b in &d[p..(p + W).min(d.len())] {
+    for w in spread_samples(d) {
+        for &b in w {
             h[b as usize] += 1;
             n += 1;
-            pr += (b >= 32 && b < 127 || b == 10 || b == 13 || b == 9) as u64;
+            pr += ((32..127).contains(&b) || b == 10 || b == 13 || b == 9) as u64;
         }
     }
     if n == 0 {
@@ -1455,8 +1562,10 @@ fn lzma_suits(d: &[u8]) -> bool {
 fn lzma_beats_fast(d: &[u8], preset: u32) -> bool {
     const W: usize = 256 << 10;
     let (mut l, mut f) = (0usize, 0usize);
-    for k in [1, 2] {
-        let at = (d.len() / 3 * k).min(d.len().saturating_sub(W));
+    let starts = [1, 2].map(|k| (d.len() / 3 * k).min(d.len().saturating_sub(W)));
+    // up to 384 KB both samples are the same bytes: coded once (both sums halve, the comparison is the same)
+    let n = if starts[0] == starts[1] { 1 } else { 2 };
+    for &at in &starts[..n] {
         let s = &d[at..(at + W).min(d.len())];
         crate::progress::quiet(|| {
             l += lzma_pack(s, preset).1.len();
@@ -1521,5 +1630,12 @@ mod tests {
         let bin: Vec<u8> = (0..70000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
         assert!(!super::text_like(&bin));
         assert!(!super::text_like(&[]));
+        // a 4 MB piece is judged over its length, not by its first 64 KB
+        let text = "A line of plain text.\r\n\tAnd another: déjà vu.\n".repeat(90_000).into_bytes();
+        let noise: Vec<u8> = (0..4u32 << 20).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+        let text_first = [&text[..128 << 10], &noise[..]].concat();
+        assert!(!super::text_like(&text_first), "128 KB of text in front of 4 MB of packed data");
+        let binary_first = [&noise[..96 << 10], &text[..]].concat();
+        assert!(super::text_like(&binary_first), "96 KB of binary in front of 4 MB of text");
     }
 }

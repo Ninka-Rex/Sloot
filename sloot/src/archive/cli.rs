@@ -975,6 +975,20 @@ fn batch_cap(f: f64, first: bool, held: u64) -> u64 {
     if TEST_BATCH.with(|b| b.get()) > 0 {
         return TEST_BATCH.with(|b| b.get()); // tests force tiny batches (bytes)
     }
+    batch_room(f, first, held).clamp(min_batch(), 32 << 30)
+}
+
+/// The smallest batch `batch_cap` gives.
+fn min_batch() -> u64 {
+    if crate::knobs::cfg().memory_limit_mb > 0 { (super::pool::mem_cap() / 8).clamp(16 << 20, 256 << 20) } else { 256 << 20 }
+}
+
+/// File bytes a batch could hold in the memory left now (`batch_cap` before its bounds).
+fn batch_room(f: f64, first: bool, held: u64) -> u64 {
+    #[cfg(test)]
+    if TEST_BATCH.with(|b| b.get()) > 0 {
+        return u64::MAX;
+    }
     let (total, free) = super::pool::physical_memory();
     if free == 0 {
         return 1 << 30;
@@ -1001,9 +1015,13 @@ fn batch_cap(f: f64, first: bool, held: u64) -> u64 {
     // a PC can have 32 GB of RAM free and ~32 GB of commit left), keeping 1/16 of the machine (at least 2 GB) free
     let c = super::pool::commit_free().saturating_sub((total / 16).max(2 << 30) + if first { coders } else { 0 });
     let room = a.min(b).min(c);
-    let min_batch = if crate::knobs::cfg().memory_limit_mb > 0 { (super::pool::mem_cap() / 8).clamp(16 << 20, 256 << 20) } else { 256 << 20 };
-    ((room as f64 / (f.max(1.0) * 1.5)) as u64).clamp(min_batch, 32 << 30)
+    (room as f64 / (f.max(1.0) * 1.5)) as u64
 }
+
+/// Batches held while the next one is prepared (being coded, or coded and waiting to be written in order): up to
+/// `HELD_MAX` while memory allows (exp 331), and `HELD_MIN` whatever the memory, as before.
+const HELD_MAX: usize = 16;
+const HELD_MIN: usize = 2;
 
 /// End of the batch that starts at `start` and holds about `cap` bytes of file data (at least one entry).
 /// `sizes`: of each entry, as listed (0 for folders).
@@ -1030,12 +1048,16 @@ const U0: f64 = 5.0;
 fn prepare_measured(list: &[super::Item], sizes: &[u64], prior: Option<&super::Prior>, opt: &Options) -> Result<(super::Prep, f64), String> {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
     let bytes: u64 = sizes.iter().sum();
-    let base = super::pool::process_memory();
+    // the process less what the coders of the batches being coded hold (exp 331: their models, taken while a batch
+    // was prepared beside them, counted as the batch's own: a Unity project measured 47 bytes a file byte after the
+    // first batch's 10.5, and every later batch was cut to the smallest size)
+    let own = || super::pool::process_memory().saturating_sub(crate::fast::held() + super::pool::pool_used());
+    let base = own();
     let (stop, peak) = (AtomicBool::new(false), AtomicU64::new(base));
     let p = std::thread::scope(|sc| {
         sc.spawn(|| {
             while !stop.load(Relaxed) {
-                peak.fetch_max(super::pool::process_memory(), Relaxed);
+                peak.fetch_max(own(), Relaxed);
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
         });
@@ -1043,7 +1065,7 @@ fn prepare_measured(list: &[super::Item], sizes: &[u64], prior: Option<&super::P
         stop.store(true, Relaxed);
         r
     })?;
-    let grew = peak.load(Relaxed).max(super::pool::process_memory()).saturating_sub(base) as f64;
+    let grew = peak.load(Relaxed).max(own()).saturating_sub(base) as f64;
     let f = if bytes >= 64 << 20 { grew / bytes as f64 } else { 0.0 };
     Ok((p, f))
 }
@@ -1099,10 +1121,14 @@ fn batched(out: &Path, list: &[super::Item], sizes: &[u64], first: std::ops::Ran
             (None, 0, p.len())
         }
     };
-    // Pipeline (exp 174): batch k+1 is read and prepared while batch k is coded, and its blocks start as soon as
-    // batch k's last block has started, on the cores its tail leaves idle. Batches are still written in order, each
-    // like `sloot a` on the archive so far; a batch is deduplicated against the ones before it (the one still
-    // being coded from memory, the others from the file).
+    // Pipeline (exp 174, 331): batch k+1 is read and prepared while batch k is coded, and starts coding as soon as it
+    // is ready; the blocks of all batches being coded take free cores longest first (`par_blocks_by`). Before exp 331
+    // a batch began only once the batch before had started its last block, and the next was prepared only then: a
+    // long block of a late batch ran alone at the end, and with three batches held the main thread waited for the
+    // oldest one's last block before reading more (a Unity project in 256 MB batches: minutes of 1 to 4 busy cores,
+    // 0 B/s while the next batch was read). Batches are still written in order, each like `sloot a` on the archive so
+    // far; a batch is deduplicated against the ones before it (those not written yet from memory, the others from
+    // the file).
     let key = opt.key;
     // block b of what is on disk (`blocks`: the index so far)
     let disk = |blocks: Vec<super::Block>| {
@@ -1119,19 +1145,6 @@ fn batched(out: &Path, list: &[super::Item], sizes: &[u64], first: std::ops::Ran
         after[i] = after[i + 1] + sizes[i];
     }
     let rest_bytes = |end: usize| -> u64 { after[end.min(sizes.len())] };
-    struct Flag(std::sync::Mutex<bool>, std::sync::Condvar);
-    impl Flag {
-        fn set(&self) {
-            *self.0.lock().unwrap() = true;
-            self.1.notify_all();
-        }
-        fn wait(&self) {
-            let mut g = self.0.lock().unwrap();
-            while !*g {
-                g = self.1.wait(g).unwrap();
-            }
-        }
-    }
     crate::progress::phase("batch 1");
     crate::progress::rest(rest_bytes(first.end));
     let mut cur = first.clone();
@@ -1148,13 +1161,13 @@ fn batched(out: &Path, list: &[super::Item], sizes: &[u64], first: std::ops::Ran
         }
         Some(p)
     };
-    type Running<'s> = (std::thread::ScopedJoinHandle<'s, Vec<crate::container::Stream>>, std::sync::Arc<super::Prep>, std::sync::Arc<Flag>);
+    type Running<'s> = (std::thread::ScopedJoinHandle<'s, Vec<crate::container::Stream>>, std::sync::Arc<super::Prep>);
     std::thread::scope(|sc| -> Result<(), String> {
         // batches coded or being coded, not yet written, in order
         let mut pending: std::collections::VecDeque<Running<'_>> = std::collections::VecDeque::new();
         // write the oldest pending batch (waits for its coding to end)
         let mut write_front = |pending: &mut std::collections::VecDeque<Running<'_>>, ix: &mut Option<super::Index>, body: &mut usize| -> Result<(), String> {
-            let (h, p, _) = pending.pop_front().unwrap();
+            let (h, p) = pending.pop_front().unwrap();
             let streams = h.join().map_err(|_| "internal error while coding".to_string())?;
             let p = std::sync::Arc::try_unwrap(p).map_err(|_| "internal error: batch still in use".to_string())?;
             let (records, s, i) = super::assemble(p, streams, ix.take(), *body, opt)?;
@@ -1165,33 +1178,47 @@ fn batched(out: &Path, list: &[super::Item], sizes: &[u64], first: std::ops::Ran
             Ok(())
         };
         for k in 0.. {
-            // start coding batch k once the batch before has started its last block
-            if let Some((_, _, d)) = pending.back() {
-                d.wait();
-            }
+            // batch k starts coding now, beside the batches before it
             let p = std::sync::Arc::new(prep.take().unwrap());
-
-            let flag = std::sync::Arc::new(Flag(std::sync::Mutex::new(false), std::sync::Condvar::new()));
-            let (pc, fc) = (p.clone(), flag.clone());
-            pending.push_back((sc.spawn(crate::progress::carry(move || super::code(&pc, &|| fc.set()))), p, flag));
-            // write what has finished (in order); keep at most two batches in memory besides the one coded now
-            while pending.len() > 1 && (pending[0].0.is_finished() || pending.len() > 2) {
+            let pc = p.clone();
+            pending.push_back((sc.spawn(crate::progress::carry(move || super::code(&pc, &|| {}))), p));
+            // unwrapped data of the batches not written yet (held until they are)
+            let held_of = |pending: &std::collections::VecDeque<Running<'_>>| -> u64 { pending.iter().map(|(_, p)| p.raws.iter().map(|r| r.0.len() as u64).sum::<u64>()).sum() };
+            let cur_bytes: u64 = sizes[cur.clone()].iter().sum();
+            // write what has finished (in order). Two batches are held besides the next one, as before exp 331; more
+            // (up to HELD_MAX) only while the memory left would still take a batch as large as this one beside them
+            loop {
+                while pending.len() > 1 && pending[0].0.is_finished() {
+                    write_front(&mut pending, &mut ix, &mut body)?;
+                }
+                // a coded batch waiting for one before it lets go of its unwrapped data: the batches after it find
+                // its chunks by their full hash (`Prior::trusted`) without reading its blocks
+                for (h, p) in pending.iter_mut() {
+                    if h.is_finished() {
+                        if let Some(p) = std::sync::Arc::get_mut(p) {
+                            p.raws.iter_mut().for_each(|r| r.0 = Vec::new());
+                        }
+                    }
+                }
+                let more = pending.len() < HELD_MAX && batch_room(u, false, held_of(&pending)) >= cur_bytes.max(min_batch());
+                if pending.len() <= HELD_MIN || more || cur.end >= list.len() {
+                    break;
+                }
                 write_front(&mut pending, &mut ix, &mut body)?;
             }
             if cur.end >= list.len() {
                 break;
             }
-            // unwrapped data of the batches not written yet (held until they are)
-            let held: u64 = pending.iter().map(|(_, p, _)| p.raws.iter().map(|r| r.0.len() as u64).sum::<u64>()).sum();
+            let held = held_of(&pending);
             let next = cur.end..batch_end(sizes, cur.end, batch_cap(u, false, held));
-            // prepare batch k+1 now, while batch k (and the tail of the one before) is coded: deduplicated against
-            // the file and against every batch not written yet (from memory)
+            // prepare batch k+1 now, while the batches before it are coded: deduplicated against the file and against
+            // every batch not written yet (from memory)
             crate::progress::phase(&format!("batch {}", k + 2));
             let next_rest = rest_bytes(next.end);
             let on_disk = ix.as_ref().map_or(0, |i| i.blocks.len() as u64);
             let mut starts = Vec::new();
             let mut nb = on_disk;
-            for (_, p, _) in &pending {
+            for (_, p) in &pending {
                 starts.push((nb, p.clone()));
                 nb += p.raws.len() as u64;
             }
@@ -1399,20 +1426,35 @@ fn list(inp: &Path, f: &Flags) -> Result<(), String> {
         // text weighs 1.3 KB, not 30. (Shares by the bytes referenced charged it the block's average rate on all 30 KB:
         // listed at 6.9 KB, five times its size, while unwrapping saved it two thirds.) A file then shows more than
         // its size only where its blocks came out bigger than the files in them.
-        let weight = |e: &super::Entry, len: u64| -> f64 {
+        // The skeleton (the bytes outside the embedded streams, the first unit) stands for itself byte for byte; only
+        // the unwrapped units share the rest of the file's size. (Scaling every extent alike gave a 51 MB PDF of
+        // packed images 102 %: its 15 MB of inflated text stood for 3 MB of the file, so its 50 MB skeleton was
+        // weighed as 41 MB and charged a larger share of the block it was in than the bytes it had there.)
+        let weights = |e: &super::Entry| -> Vec<f64> {
             let all: u64 = e.extents.iter().map(|x| x.2).sum();
-            if all == 0 { 0.0 } else { len as f64 * e.size as f64 / all as f64 }
+            let skel = super::unwrap::skeleton_len(&e.recipe).unwrap_or(0).min(all).min(e.size);
+            let rate = if all > skel { (e.size - skel) as f64 / (all - skel) as f64 } else { 0.0 };
+            let mut at = 0;
+            e.extents
+                .iter()
+                .map(|&(_, _, len)| {
+                    let own = skel.saturating_sub(at).min(len);
+                    at += len;
+                    own as f64 + (len - own) as f64 * rate
+                })
+                .collect()
         };
+        let ws: Vec<Vec<f64>> = ix.entries.iter().map(weights).collect();
         let (mut refd, mut wsum) = (vec![0u64; ix.blocks.len()], vec![0f64; ix.blocks.len()]);
-        for e in &ix.entries {
-            for &(blk, _, len) in &e.extents {
+        for (e, w) in ix.entries.iter().zip(&ws) {
+            for (&(blk, _, len), &w) in e.extents.iter().zip(w) {
                 if let Some(r) = refd.get_mut(blk as usize) {
                     *r += len;
-                    wsum[blk as usize] += weight(e, len);
+                    wsum[blk as usize] += w;
                 }
             }
         }
-        for e in &ix.entries {
+        for (e, w) in ix.entries.iter().zip(&ws) {
             let t = entry_time(e.mtime_ms);
             if e.dir {
                 println!("D	0	0			{t}	{}", printable(&e.path, &[]));
@@ -1421,11 +1463,11 @@ fn list(inp: &Path, f: &Flags) -> Result<(), String> {
             // packed size: the entry's share of each block it uses (by weight, above), so the shares sum to the archive
             // (a block only partly in use, after a delete, charges only that part)
             let (mut packed, mut by): (f64, Vec<(u64, u64)>) = (0.0, Vec::new());
-            for &(blk, _, len) in &e.extents {
+            for (&(blk, _, len), &mine) in e.extents.iter().zip(w) {
                 if let Some(k) = ix.blocks.get(blk as usize) {
                     let (r, w) = (refd[blk as usize], wsum[blk as usize]);
                     if w > 0.0 {
-                        packed += k.len as f64 * weight(e, len) / w * r as f64 / r.max(k.raw).max(1) as f64;
+                        packed += k.len as f64 * mine / w * r as f64 / r.max(k.raw).max(1) as f64;
                     }
                     match by.iter_mut().find(|x| x.0 == blk) {
                         Some(x) => x.1 += len,

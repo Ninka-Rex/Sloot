@@ -195,9 +195,10 @@ impl<'a> StMatchFinder<'a> {
         }
     }
 
-    /// GetMatchesSpec1 (binary tree).
+    /// GetMatchesSpec1 (`GET`: the matches longer than `max_len` are written to `d`) and SkipMatchesSpec (`!GET`:
+    /// nothing is written): walk the binary tree from `cur_match` and hang it below the current position.
     #[inline(always)]
-    unsafe fn bt_get_matches(&mut self, len_limit: u32, mut cur_match: u32, d: *mut u32, mut max_len: u32) -> *mut u32 {
+    unsafe fn bt_walk<const GET: bool>(&mut self, len_limit: u32, mut cur_match: u32, d: *mut u32, mut max_len: u32) -> *mut u32 {
         unsafe {
             let mut d = d;
             let pos = self.pos;
@@ -220,25 +221,24 @@ impl<'a> StMatchFinder<'a> {
                     let pair0 = *pair;
                     if *pb.add(len as usize) == *cur.add(len as usize) {
                         len += 1;
-                        if len != len_limit && *pb.add(len as usize) == *cur.add(len as usize) {
+                        while len != len_limit && *pb.add(len as usize) == *cur.add(len as usize) {
                             len += 1;
-                            while len != len_limit {
-                                if *pb.add(len as usize) != *cur.add(len as usize) {
-                                    break;
-                                }
-                                len += 1;
+                        }
+                        // a skip stops at a full match; a search, at a full match that is also the longest so far
+                        let mut full = len == len_limit;
+                        if GET {
+                            full &= max_len < len;
+                            if max_len < len {
+                                max_len = len;
+                                *d = len;
+                                *d.add(1) = delta - 1;
+                                d = d.add(2);
                             }
                         }
-                        if max_len < len {
-                            max_len = len;
-                            *d = len;
-                            *d.add(1) = delta - 1;
-                            d = d.add(2);
-                            if len == len_limit {
-                                *ptr1 = pair0;
-                                *ptr0 = *pair.add(1);
-                                return d;
-                            }
+                        if full {
+                            *ptr1 = pair0;
+                            *ptr0 = *pair.add(1);
+                            return d;
                         }
                     }
                     if *pb.add(len as usize) < *cur.add(len as usize) {
@@ -264,62 +264,21 @@ impl<'a> StMatchFinder<'a> {
         }
     }
 
-    /// SkipMatchesSpec.
     #[inline(always)]
-    unsafe fn bt_skip(&mut self, len_limit: u32, mut cur_match: u32) {
+    unsafe fn bt_get_matches(&mut self, len_limit: u32, cur_match: u32, d: *mut u32, max_len: u32) -> *mut u32 {
+        unsafe { self.bt_walk::<true>(len_limit, cur_match, d, max_len) }
+    }
+
+    /// The current position goes into the structures without a search: re-hang the tree (binary tree modes) or link
+    /// the chain to `cur_match` (hash chain modes).
+    #[inline(always)]
+    unsafe fn insert_only(&mut self, len_limit: u32, cur_match: u32) {
         unsafe {
-            let pos = self.pos;
-            let cur = self.data.as_ptr().add(pos as usize - 1);
-            let son = self.son.as_mut_ptr();
-            let cbp = self.cyclic_pos as usize;
-            let cbs = self.cyclic_size;
-            let mut ptr0 = son.add((cbp << 1) + 1);
-            let mut ptr1 = son.add(cbp << 1);
-            let mut len0 = 0u32;
-            let mut len1 = 0u32;
-            let mut cut = self.cut_value;
-            let cm_check = pos.saturating_sub(cbs);
-            if cm_check < cur_match {
-                loop {
-                    let delta = pos - cur_match;
-                    let pair = son.add(((cbp as isize - delta as isize + if (cbp as u32) < delta { cbs as isize } else { 0 }) as usize) << 1);
-                    let pb = cur.sub(delta as usize);
-                    let mut len = len0.min(len1);
-                    if *pb.add(len as usize) == *cur.add(len as usize) {
-                        loop {
-                            len += 1;
-                            if len == len_limit {
-                                break;
-                            }
-                            if *pb.add(len as usize) != *cur.add(len as usize) {
-                                break;
-                            }
-                        }
-                        if len == len_limit {
-                            *ptr1 = *pair;
-                            *ptr0 = *pair.add(1);
-                            return;
-                        }
-                    }
-                    if *pb.add(len as usize) < *cur.add(len as usize) {
-                        *ptr1 = cur_match;
-                        cur_match = *pair.add(1);
-                        ptr1 = pair.add(1);
-                        len1 = len;
-                    } else {
-                        *ptr0 = cur_match;
-                        cur_match = *pair;
-                        ptr0 = pair;
-                        len0 = len;
-                    }
-                    cut -= 1;
-                    if cut == 0 || cm_check >= cur_match {
-                        break;
-                    }
-                }
+            if self.mf_type.is_bt() {
+                self.bt_walk::<false>(len_limit, cur_match, std::ptr::null_mut(), 0);
+            } else {
+                *self.son.as_mut_ptr().add(self.cyclic_pos as usize) = cur_match;
             }
-            *ptr0 = 0;
-            *ptr1 = 0;
         }
     }
 
@@ -376,17 +335,46 @@ impl<'a> StMatchFinder<'a> {
         }
     }
 
-    /// Main hash slot index (FIX4 + hv) of data index `i` (hash chain modes).
+    /// The hash slots of the bytes at `cur` (HASH2_CALC .. HASH5_CALC), as indices into `hash`: the 2-byte slot, the
+    /// 3-byte slot and the main slot. A finder without the 2- or 3-byte table gets 0 there (see `put_slots`).
+    #[inline(always)]
+    unsafe fn slots(&self, cur: *const u8) -> (usize, usize, usize) {
+        unsafe {
+            if self.mf_type == MfType::Bt2 {
+                return (0, 0, (*cur as u32 | (*cur.add(1) as u32) << 8) as usize);
+            }
+            let crc = &self.crc;
+            let t2 = crc[*cur as usize] ^ *cur.add(1) as u32;
+            let h2 = (t2 & (HASH2_SIZE as u32 - 1)) as usize;
+            let t3 = t2 ^ ((*cur.add(2) as u32) << 8);
+            if self.mf_type == MfType::Bt3 {
+                return (h2, 0, FIX3_HASH_SIZE + (t3 & self.hash_mask) as usize);
+            }
+            let h3 = FIX3_HASH_SIZE + (t3 & (HASH3_SIZE as u32 - 1)) as usize;
+            let t4 = t3 ^ (crc[*cur.add(3) as usize] << CRC_SHIFT_1);
+            let hv = if self.mf_type.num_hash_bytes() == 5 { t4 ^ (crc[*cur.add(4) as usize] << CRC_SHIFT_2) } else { t4 };
+            (h2, h3, FIX4_HASH_SIZE + (hv & self.hash_mask) as usize)
+        }
+    }
+
+    /// Main hash slot index of data index `i` (hash chain modes).
     #[inline(always)]
     unsafe fn hc_slot(&self, i: usize) -> usize {
+        unsafe { self.slots(self.data.as_ptr().add(i)).2 }
+    }
+
+    /// The current position into the hash tables at `slots`.
+    #[inline(always)]
+    unsafe fn put_slots(&mut self, (h2, h3, main): (usize, usize, usize)) {
+        let (hash, pos, nhb) = (self.hash.as_mut_ptr(), self.pos, self.mf_type.num_hash_bytes());
         unsafe {
-            let cur = self.data.as_ptr().add(i);
-            let crc = &self.crc;
-            let temp = crc[*cur as usize] ^ *cur.add(1) as u32;
-            let temp = temp ^ ((*cur.add(2) as u32) << 8);
-            let temp = temp ^ (crc[*cur.add(3) as usize] << CRC_SHIFT_1);
-            let hv = if self.mf_type == MfType::Hc5 { temp ^ (crc[*cur.add(4) as usize] << CRC_SHIFT_2) } else { temp };
-            FIX4_HASH_SIZE + (hv & self.hash_mask) as usize
+            if nhb > 2 {
+                *hash.add(h2) = pos;
+            }
+            if nhb > 3 {
+                *hash.add(h3) = pos;
+            }
+            *hash.add(main) = pos;
         }
     }
 
@@ -421,12 +409,6 @@ impl<'a> StMatchFinder<'a> {
             }
         }
     }
-
-    #[inline(always)]
-    fn h2(&self) -> u32 {
-        let c = &self.data[self.pos as usize - 1..];
-        c[0] as u32 | ((c[1] as u32) << 8)
-    }
 }
 
 impl<'a> MatchFinder for StMatchFinder<'a> {
@@ -447,10 +429,9 @@ impl<'a> MatchFinder for StMatchFinder<'a> {
     fn get_matches(&mut self, dist: &mut [u32]) -> usize {
         let len_limit = self.len_limit();
         let nhb = self.mf_type.num_hash_bytes();
-        let min_len = if self.mf_type == MfType::Bt2 { 2 } else { nhb };
         // (the threaded finder's hash matches go on to the last four bytes, where a 5 byte tree has stopped)
         let tail_mix = self.mt && self.mf_type == MfType::Bt5 && self.end - self.pos >= 4;
-        if len_limit < min_len && !tail_mix {
+        if len_limit < nhb && !tail_mix {
             self.move_pos();
             return 0;
         }
@@ -461,24 +442,20 @@ impl<'a> MatchFinder for StMatchFinder<'a> {
             let d0 = dist.as_mut_ptr();
             let cur = self.data.as_ptr().add(self.pos as usize - 1);
             let pos = self.pos;
-            let crc = &self.crc;
-            let hash = self.hash.as_mut_ptr();
+            let hash = self.hash.as_ptr();
+            let slots = self.slots(cur);
+            let (h2, h3, main) = slots;
             let d_end;
             match self.mf_type {
                 MfType::Bt2 => {
-                    let hv = self.h2() as usize;
-                    let cm = *hash.add(hv);
-                    *hash.add(hv) = pos;
+                    let cm = *hash.add(main);
+                    self.put_slots(slots);
                     d_end = self.bt_get_matches(len_limit, cm, d0, 1);
                 }
                 MfType::Bt3 => {
-                    let temp = crc[*cur as usize] ^ *cur.add(1) as u32;
-                    let h2 = (temp & (HASH2_SIZE as u32 - 1)) as usize;
-                    let hv = ((temp ^ ((*cur.add(2) as u32) << 8)) & self.hash_mask) as usize;
                     let d2 = pos.wrapping_sub(*hash.add(h2));
-                    let cm = *hash.add(FIX3_HASH_SIZE + hv);
-                    *hash.add(h2) = pos;
-                    *hash.add(FIX3_HASH_SIZE + hv) = pos;
+                    let cm = *hash.add(main);
+                    self.put_slots(slots);
                     let mmm = self.cyclic_size.min(pos);
                     let mut max_len = 2u32;
                     let mut d = d0;
@@ -488,7 +465,7 @@ impl<'a> MatchFinder for StMatchFinder<'a> {
                         *d.add(1) = d2 - 1;
                         d = d.add(2);
                         if max_len == len_limit {
-                            self.bt_skip(len_limit, cm);
+                            self.insert_only(len_limit, cm);
                             self.move_pos();
                             return d.offset_from(d0) as usize;
                         }
@@ -502,85 +479,49 @@ impl<'a> MatchFinder for StMatchFinder<'a> {
                     // up to what the hash covers, however long they really are. The two finders agree until the cut
                     // value runs out in the tree and the longer match of a hash was not reached: the one thread
                     // finder lists it, this one does not.
-                    let temp = crc[*cur as usize] ^ *cur.add(1) as u32;
-                    let h2 = (temp & (HASH2_SIZE as u32 - 1)) as usize;
-                    let temp3 = temp ^ ((*cur.add(2) as u32) << 8);
-                    let h3 = (temp3 & (HASH3_SIZE as u32 - 1)) as usize;
-                    let (slot, start_len) = match self.mf_type {
-                        MfType::Bt4 => (FIX4_HASH_SIZE + ((temp3 ^ (crc[*cur.add(3) as usize] << CRC_SHIFT_1)) & self.hash_mask) as usize, 3),
-                        _ => {
-                            let t = temp3 ^ (crc[*cur.add(3) as usize] << CRC_SHIFT_1);
-                            (FIX4_HASH_SIZE + ((t ^ (crc[*cur.add(4) as usize] << CRC_SHIFT_2)) & self.hash_mask) as usize, 4)
-                        }
-                    };
-                    let (c2, c3, cm) = (*hash.add(h2), *hash.add(FIX3_HASH_SIZE + h3), *hash.add(slot));
-                    *hash.add(slot) = pos;
+                    let start_len = nhb - 1;
+                    let (c2, c3, cm) = (*hash.add(h2), *hash.add(h3), *hash.add(main));
+                    *self.hash.as_mut_ptr().add(main) = pos;
                     let mut tree = [0u32; MATCH_LEN_MAX * 2 + 2];
                     // (the tree has no search where fewer bytes than its hash are left)
-                    let tree_end = if len_limit >= min_len { self.bt_get_matches(len_limit, cm, tree.as_mut_ptr(), start_len) } else { tree.as_mut_ptr() };
+                    let tree_end = if len_limit >= nhb { self.bt_get_matches(len_limit, cm, tree.as_mut_ptr(), start_len) } else { tree.as_mut_ptr() };
                     let nt = tree_end.offset_from(tree.as_ptr()) as usize;
                     // (and the shorter hashes are looked at only with a tree match, or with four bytes left)
                     if nt == 0 && self.end - pos < 4 {
                         self.move_pos();
                         return 0;
                     }
-                    *hash.add(h2) = pos;
-                    *hash.add(FIX3_HASH_SIZE + h3) = pos;
+                    self.put_slots(slots);
                     let history = self.cyclic_size - 1;
                     let min_pos = if nt == 0 { if pos > history { pos - history } else { 1 } } else { pos - tree[1] };
                     let mut d = d0;
                     let at = |c: u32| cur.sub((pos - c) as usize);
-                    match self.mf_type {
-                        MfType::Bt4 => {
-                            let mut done = false;
-                            if c2 >= min_pos && *at(c2) == *cur {
-                                *d.add(1) = pos - c2 - 1;
-                                done = *at(c2).add(2) == *cur.add(2);
-                                *d = if done { 3 } else { 2 };
-                                d = d.add(2);
-                            }
-                            if !done && c3 >= min_pos && *at(c3) == *cur {
-                                *d = 3;
-                                *d.add(1) = pos - c3 - 1;
-                                d = d.add(2);
-                            }
-                        }
-                        _ => {
-                            let mut done = false;
-                            if c2 >= min_pos && *at(c2) == *cur {
-                                *d.add(1) = pos - c2 - 1;
-                                if *at(c2).add(2) == *cur.add(2) {
-                                    *d = if *at(c2).add(3) == *cur.add(3) { 4 } else { 3 };
-                                    done = true;
-                                } else {
-                                    *d = 2;
-                                }
-                                d = d.add(2);
-                            }
-                            if !done && c3 >= min_pos && *at(c3) == *cur {
-                                *d.add(1) = pos - c3 - 1;
-                                *d = if *at(c3).add(3) == *cur.add(3) { 4 } else { 3 };
-                                d = d.add(2);
-                            }
-                        }
+                    let mut done = false;
+                    if c2 >= min_pos && *at(c2) == *cur {
+                        *d.add(1) = pos - c2 - 1;
+                        *d = if *at(c2).add(2) != *cur.add(2) {
+                            2
+                        } else {
+                            done = true;
+                            if nhb == 5 && *at(c2).add(3) == *cur.add(3) { 4 } else { 3 }
+                        };
+                        d = d.add(2);
+                    }
+                    if !done && c3 >= min_pos && *at(c3) == *cur {
+                        *d.add(1) = pos - c3 - 1;
+                        *d = if nhb == 5 && *at(c3).add(3) == *cur.add(3) { 4 } else { 3 };
+                        d = d.add(2);
                     }
                     std::ptr::copy_nonoverlapping(tree.as_ptr(), d, nt);
                     d_end = d.add(nt);
                 }
-                MfType::Bt4 | MfType::Hc4 => {
-                    let temp = crc[*cur as usize] ^ *cur.add(1) as u32;
-                    let h2 = (temp & (HASH2_SIZE as u32 - 1)) as usize;
-                    let temp = temp ^ ((*cur.add(2) as u32) << 8);
-                    let h3 = (temp & (HASH3_SIZE as u32 - 1)) as usize;
-                    let hv = ((temp ^ (crc[*cur.add(3) as usize] << CRC_SHIFT_1)) & self.hash_mask) as usize;
+                MfType::Bt4 | MfType::Hc4 | MfType::Bt5 | MfType::Hc5 => {
                     let mut d2 = pos.wrapping_sub(*hash.add(h2));
-                    let d3 = pos.wrapping_sub(*hash.add(FIX3_HASH_SIZE + h3));
-                    let cm = *hash.add(FIX4_HASH_SIZE + hv);
-                    *hash.add(h2) = pos;
-                    *hash.add(FIX3_HASH_SIZE + h3) = pos;
-                    *hash.add(FIX4_HASH_SIZE + hv) = pos;
+                    let d3 = pos.wrapping_sub(*hash.add(h3));
+                    let cm = *hash.add(main);
+                    self.put_slots(slots);
                     let mmm = self.cyclic_size.min(pos);
-                    let mut max_len = 3u32;
+                    let mut max_len = nhb - 1;
                     let mut d = d0;
                     let mut found = false;
                     if d2 < mmm && *cur.sub(d2 as usize) == *cur {
@@ -602,80 +543,24 @@ impl<'a> MatchFinder for StMatchFinder<'a> {
                         found = true;
                     }
                     if found {
-                        max_len = update_max_len(cur, d2, max_len, len_limit);
-                        *d.sub(2) = max_len;
-                        if max_len == len_limit {
-                            if self.mf_type == MfType::Bt4 {
-                                self.bt_skip(len_limit, cm);
-                            } else {
-                                *self.son.as_mut_ptr().add(self.cyclic_pos as usize) = cm;
-                            }
-                            self.move_pos();
-                            return d.offset_from(d0) as usize;
-                        }
-                    }
-                    if self.mf_type == MfType::Bt4 {
-                        d_end = self.bt_get_matches(len_limit, cm, d, max_len);
-                    } else {
-                        d_end = self.hc_get_matches(len_limit, cm, d, max_len);
-                    }
-                }
-                MfType::Bt5 | MfType::Hc5 => {
-                    let temp = crc[*cur as usize] ^ *cur.add(1) as u32;
-                    let h2 = (temp & (HASH2_SIZE as u32 - 1)) as usize;
-                    let temp = temp ^ ((*cur.add(2) as u32) << 8);
-                    let h3 = (temp & (HASH3_SIZE as u32 - 1)) as usize;
-                    let temp = temp ^ (crc[*cur.add(3) as usize] << CRC_SHIFT_1);
-                    let hv = ((temp ^ (crc[*cur.add(4) as usize] << CRC_SHIFT_2)) & self.hash_mask) as usize;
-                    let mut d2 = pos.wrapping_sub(*hash.add(h2));
-                    let d3 = pos.wrapping_sub(*hash.add(FIX3_HASH_SIZE + h3));
-                    let cm = *hash.add(FIX4_HASH_SIZE + hv);
-                    *hash.add(h2) = pos;
-                    *hash.add(FIX3_HASH_SIZE + h3) = pos;
-                    *hash.add(FIX4_HASH_SIZE + hv) = pos;
-                    let mmm = self.cyclic_size.min(pos);
-                    let mut max_len = 4u32;
-                    let mut d = d0;
-                    let mut found = false;
-                    if d2 < mmm && *cur.sub(d2 as usize) == *cur {
-                        *d = 2;
-                        *d.add(1) = d2 - 1;
-                        d = d.add(2);
-                        if *cur.sub(d2 as usize).add(2) == *cur.add(2) {
-                            found = true;
-                        } else if d3 < mmm && *cur.sub(d3 as usize) == *cur {
-                            *d.add(1) = d3 - 1;
-                            d = d.add(2);
-                            d2 = d3;
-                            found = true;
-                        }
-                    } else if d3 < mmm && *cur.sub(d3 as usize) == *cur {
-                        *d.add(1) = d3 - 1;
-                        d = d.add(2);
-                        d2 = d3;
-                        found = true;
-                    }
-                    if found {
-                        *d.sub(2) = 3;
-                        if *cur.sub(d2 as usize).add(3) == *cur.add(3) {
+                        // a 5-byte finder lists a 3-byte match as such and extends it only from 4 equal bytes
+                        let extend = if nhb == 5 {
+                            *d.sub(2) = 3;
+                            *cur.sub(d2 as usize).add(3) == *cur.add(3)
+                        } else {
+                            true
+                        };
+                        if extend {
                             max_len = update_max_len(cur, d2, max_len, len_limit);
                             *d.sub(2) = max_len;
                             if max_len == len_limit {
-                                if self.mf_type == MfType::Bt5 {
-                                    self.bt_skip(len_limit, cm);
-                                } else {
-                                    *self.son.as_mut_ptr().add(self.cyclic_pos as usize) = cm;
-                                }
+                                self.insert_only(len_limit, cm);
                                 self.move_pos();
                                 return d.offset_from(d0) as usize;
                             }
                         }
                     }
-                    if self.mf_type == MfType::Bt5 {
-                        d_end = self.bt_get_matches(len_limit, cm, d, max_len);
-                    } else {
-                        d_end = self.hc_get_matches(len_limit, cm, d, max_len);
-                    }
+                    d_end = if self.mf_type.is_bt() { self.bt_get_matches(len_limit, cm, d, max_len) } else { self.hc_get_matches(len_limit, cm, d, max_len) };
                 }
             }
             self.move_pos();
@@ -685,10 +570,9 @@ impl<'a> MatchFinder for StMatchFinder<'a> {
 
     fn skip(&mut self, num: u32) {
         let nhb = self.mf_type.num_hash_bytes();
-        let min_len = if self.mf_type == MfType::Bt2 { 2 } else { nhb };
         for _ in 0..num {
             let len_limit = self.len_limit();
-            if len_limit < min_len {
+            if len_limit < nhb {
                 self.move_pos();
                 continue;
             }
@@ -696,54 +580,10 @@ impl<'a> MatchFinder for StMatchFinder<'a> {
                 self.hc_prefetch();
             }
             unsafe {
-                let cur = self.data.as_ptr().add(self.pos as usize - 1);
-                let pos = self.pos;
-                let crc = &self.crc;
-                let hash = self.hash.as_mut_ptr();
-                let cm;
-                match self.mf_type {
-                    MfType::Bt2 => {
-                        let hv = self.h2() as usize;
-                        cm = *hash.add(hv);
-                        *hash.add(hv) = pos;
-                    }
-                    MfType::Bt3 => {
-                        let temp = crc[*cur as usize] ^ *cur.add(1) as u32;
-                        let h2 = (temp & (HASH2_SIZE as u32 - 1)) as usize;
-                        let hv = ((temp ^ ((*cur.add(2) as u32) << 8)) & self.hash_mask) as usize;
-                        cm = *hash.add(FIX3_HASH_SIZE + hv);
-                        *hash.add(h2) = pos;
-                        *hash.add(FIX3_HASH_SIZE + hv) = pos;
-                    }
-                    MfType::Bt4 | MfType::Hc4 => {
-                        let temp = crc[*cur as usize] ^ *cur.add(1) as u32;
-                        let h2 = (temp & (HASH2_SIZE as u32 - 1)) as usize;
-                        let temp = temp ^ ((*cur.add(2) as u32) << 8);
-                        let h3 = (temp & (HASH3_SIZE as u32 - 1)) as usize;
-                        let hv = ((temp ^ (crc[*cur.add(3) as usize] << CRC_SHIFT_1)) & self.hash_mask) as usize;
-                        cm = *hash.add(FIX4_HASH_SIZE + hv);
-                        *hash.add(h2) = pos;
-                        *hash.add(FIX3_HASH_SIZE + h3) = pos;
-                        *hash.add(FIX4_HASH_SIZE + hv) = pos;
-                    }
-                    MfType::Bt5 | MfType::Hc5 => {
-                        let temp = crc[*cur as usize] ^ *cur.add(1) as u32;
-                        let h2 = (temp & (HASH2_SIZE as u32 - 1)) as usize;
-                        let temp = temp ^ ((*cur.add(2) as u32) << 8);
-                        let h3 = (temp & (HASH3_SIZE as u32 - 1)) as usize;
-                        let temp = temp ^ (crc[*cur.add(3) as usize] << CRC_SHIFT_1);
-                        let hv = ((temp ^ (crc[*cur.add(4) as usize] << CRC_SHIFT_2)) & self.hash_mask) as usize;
-                        cm = *hash.add(FIX4_HASH_SIZE + hv);
-                        *hash.add(h2) = pos;
-                        *hash.add(FIX3_HASH_SIZE + h3) = pos;
-                        *hash.add(FIX4_HASH_SIZE + hv) = pos;
-                    }
-                }
-                if self.mf_type.is_bt() {
-                    self.bt_skip(len_limit, cm);
-                } else {
-                    *self.son.as_mut_ptr().add(self.cyclic_pos as usize) = cm;
-                }
+                let slots = self.slots(self.data.as_ptr().add(self.pos as usize - 1));
+                let cm = *self.hash.as_ptr().add(slots.2);
+                self.put_slots(slots);
+                self.insert_only(len_limit, cm);
             }
             self.move_pos();
         }

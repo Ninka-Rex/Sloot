@@ -117,7 +117,7 @@ pub const GROUPS: &[(&str, &[KnobDef])] = &[
                 label: "Extra text predictor",
                 help: "A second kind of text prediction (PPM) is added to the model: about 0.2% smaller, about 8% slower.",
                 kind: Kind::Flag,
-                defaults: [0; 6],
+                defaults: [1; 6],
                 profiles: CM,
             },
         ],

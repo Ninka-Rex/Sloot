@@ -3,8 +3,8 @@
 The design of the compressor. Change it in the same commit as a design change. Where each part lives is in
 [`sloot/README.md`](../sloot/README.md).
 
-Format numbers: archive `BUILD_REV` 97 · CM model `MODEL_REV` 33 · deflate layer 3 · fast engine 13 · LZ 2 ·
-PPMd 2 · BWT 1 · sample coder 2.
+Format numbers: archive `BUILD_REV` 107 · CM model `MODEL_REV` 34 · deflate layer 3 · fast engine 15 · LZ 2 ·
+PPMd 2 · BWT 1 · sample coder 2 · bilevel coder 4.
 
 ## 1. Pipeline
 
@@ -111,7 +111,12 @@ archive= "SLT" 2 | block records | index | index_pos:u64 index_len:u64 crc32:u32
   against the time coding is assumed to take (`progress.rs`, `Overall`); coding fills the rest. It never goes back.
   File sizes for batches and progress come from the folder listing (no file is opened for them).
 - **Blocks.** Small units share solid blocks (by extension, or by kind of content with `group_by_kind`); larger ones stand
-  alone. LZ profiles put whole files together in large blocks. Blocks are independent.
+  alone. LZ profiles put whole files together in large blocks. Blocks are independent. Near copies of a text (a
+  book as .mobi and as .epub) are found by sketches of their 8-word phrases and share a block, side by side, up to
+  64 MB (`near_copies`). Under the main model a group of one kind is otherwise capped so every thread gets a block,
+  except a group that repeats itself or is text: it stays whole, up to 64 MB, and the gang codes it on all cores
+  (`cross_repeats`; a folder of .NFO files 36 % smaller). Blocks are started by their expected coding time, not their size (scanned pages are slow
+  for their size). The layout is read from the index, so it can change without a format change.
 - **One index.** Always packed with Brotli, whatever the profile, so listing is quick. A file holds exactly one
   index. Every change writes a complete new file beside the old one and renames it into place, so an interrupted
   change leaves the old archive, and there is no earlier state inside a file. The cost: a change needs free space
@@ -122,7 +127,9 @@ archive= "SLT" 2 | block records | index | index_pos:u64 index_len:u64 crc32:u32
 - **Delete.** `rm` takes files out of the index; their data stays until `compact`. `rm --purge` removes it at once.
   `compact` and `rm --purge` recompress blocks that are only partly in use, and check them by decoding.
 - **Unpack and test** work in rounds sized by memory: decode the blocks the next files need, write those files,
-  drop blocks nothing else uses. A damaged block costs only the files in it: the rest are written, the damaged
+  drop blocks nothing else uses. Blocks joined by a file that spans them form a group; the slowest groups come
+  first (main-model blocks decode up to 100 times slower per byte than LZ), so no slow block straggles at the end,
+  and the files of a group stay together, so no block is held long for one late file. A damaged block costs only the files in it: the rest are written, the damaged
   ones are named and nothing is written under their names. A file is written whole or not at all.
 - **Metadata.** Times to the nanosecond the system keeps (NTFS: 100 ns; milliseconds before format 94), last access
   times with `--atime`, attributes or mode bits (restored on the same kind of system; never set-user-id or
@@ -159,7 +166,12 @@ archive= "SLT" 2 | block records | index | index_pos:u64 index_len:u64 crc32:u32
   `sloot repair` fixes the file and keeps the old one. Bytes inserted or missing before the record (up to 1 MB in
   all) are handled when the record still ends the file: each shard is found again by its CRC near its place, and
   only the shards the change falls into are rebuilt. Damage to the record's own header copies is found and rewritten.
-- **Batches.** Large inputs are read and compressed in batches, so memory follows the batch size.
+- **Batches.** Large inputs are read and compressed in batches, so memory follows the batch size. The next batch is
+  read and unwrapped while the ones before it are coded, as far ahead as memory allows (at least two, at most 16
+  held), and starts coding as soon as it is ready. A free core goes to the longest waiting block of any batch.
+  Unwrapping never waits for the coders' worker slots (`archive::unslotted`), and a coded batch lets go of its
+  unwrapped data while it waits to be written in order (exp 331: a Unity project in 256 MB batches went from
+  ~1,400 s with stops at 0 B/s to 1,290 s with every core busy).
 - **Self-extracting** (`a --sfx`): the program with the archive appended. It cannot be changed afterwards.
 - **Limits.** Changing an archive and building a recovery record read the whole archive into memory (a split one is
   joined in memory too). Streams of folders are not stored, nor the streams of an earlier version. Hard links are
@@ -174,12 +186,13 @@ parser mistake costs compression, not data.
 
 | Area | Files |
 |---|---|
-| Deflate and images | `deflate`, `redeflate`, `png`, `gif`, `psd`, `raster`, `planes` |
+| Deflate and images | `deflate`, `redeflate`, `png`, `gif`, `psd`, `raster`, `planes`, `jbig2` |
 | Sound, video, photos | `jpeg`, `mp3`, `wav`, `flac`, `lms`, `mp4` |
 | Other packers and containers | `bz2`, `lz4`, `qtlz4`, `relzma`, `xzenc`, `sevenz`, `zstd`, `tar` |
 | Programs and system files | `exe`, `net`, `nls`, `pym`, `bitcode`, `mcbits` |
-| Text | `wiki`, `wdict`, `eol`, `utf16`, `b64`, `csvcol`, `pdfpath` |
+| Text | `wiki`, `wdict`, `eol`, `utf16`, `b64`, `csvcol`, `pdfpath`, `palmdoc` |
 | Databases, model files, fonts | `sqlite`, `hdf5`, `gguf`, `type1` |
+| Version control | `gitdelta` |
 
 Whole-file transforms (MediaWiki dump, tar, the word dictionary, .NET tables) run first; the scan of their result
 does the rest. `fastest` skips the formats that are slow to rebuild (LZMA, bzip2, FLAC). A `.sloot` file is never opened up.
@@ -206,8 +219,19 @@ value (the stream is then left as it is). Tested against 7-Zip's C code (`tools/
 Zstandard frames (and contiguous multi-frame seekable Zstandard files such as Blender `.blend` saves) into their
 uncompressed data plus a compact columnar recipe driven by a deterministic `doubleFast` sequence predictor.
 
+`jbig2` decodes the generic regions of JBIG2 pages (scanned books in PDFs: the MQ coder, templates 0 to 3, typical
+prediction) to their pixels and re-encodes them, keeping a short tail of the original code when the encoder that made
+it ended differently; the pixels go to the bilevel coder. `palmdoc` unpacks the PalmDOC text records of Mobipocket
+books and packs them again exactly (the packer Calibre uses).
+
+`gitdelta` splits the deltas of a git pack (an inflated zlib stream that parses exactly as one: two sizes, then copy
+and insert instructions that end at its end and add up to the result) into the inserted bytes, which become the
+segment's plain data, and the instructions, which go into its recipe (`recon` kind 45, wrapping the zlib one). The
+inserted bytes are new code or text; the instructions are numbers, and those of a file's deltas share a stream. A pack
+of 29 program builds and their source on high: -6.4 % (exp 332).
+
 Typed parts carry a hint so the right model is picked: image rows, x86 or ARM64 code, JPEG coefficients, MP3
-values, audio residuals.
+values, audio residuals, scanned pages.
 
 ### Derived fields (`sloot/src/derive/`)
 
@@ -240,6 +264,13 @@ coded on every core: tens of MB/s a core, against a few for the fast engine, for
 some 20 % more on flat images. The unwrapping estimate uses the coder without its match model (exp 225: with it,
 the estimate unwrapped more for almost nothing, at 2 s of 9 on dev).
 
+### Bilevel coder (`bilevel.rs`)
+
+Black and white pages (from `jbig2`), method `M_BILEVEL`. A pixel is predicted from its neighbourhood: direct tables
+for small contexts, checked hash tables (cache lines of 16 entries, fetched two pixels ahead) for contexts of up to
+80 pixels, three mixers and two adjustment stages. White runs are coded 32 pixels to a decision. Pages of one file
+share a model, in groups of 64.
+
 ### Names of the context mixers
 
 `sloot info` and the Method column show the engine as `cm-<weight>-<what it holds>`. There are three weights:
@@ -251,7 +282,7 @@ the estimate unwrapped more for almost nothing, at 2 s of 9 on dev).
 | `cm-full` | the main model (`model/`, `cm/`) with its mixer network and secondary estimation | ultra |
 
 What it holds follows the weight: `-text` (also source code), `-image`, `-audio`, `-jpeg`, `-mp3`, `-x86`, `-arm64`,
-`-font`, `-numbers`, `-worddict`; the full model also has `-code`, `-dotnet` and `-pyc`. No suffix means generic data.
+`-font`, `-numbers`, `-worddict`, `-pdftext`; the full model also has `-code`, `-dotnet` and `-pyc`. No suffix means generic data.
 Before 0.1.5 these were `cm-fast-1`, `cm-fast-2` and plain `cm`, and archives made earlier keep the old names in
 their index (they are labels only; nothing reads them).
 
@@ -262,8 +293,11 @@ order-2 tables, a match model, one to three mixers and two or three probability 
 logistic domain. Levels add contexts. It has special contexts for images, JPEG, MP3 and machine code. In `high`:
 
 - a second, word-centred model runs one bit ahead on its own thread and feeds the final mixer;
-- big text is forked: one model codes the start, copies of it carry on with further pieces. For very large text the
+- big text is forked: one model codes the start, copies of it carry on with further pieces. The pieces are cut by
+  an estimate of their coding time (repeated text is quicker), so they finish together. For very large text the
   copies share a frozen table and write changes to their own overlays, merged in fixed rounds.
+- PDF page text has a kind of its own (`-pdftext`): contexts follow the letters inside the strings of `TJ` and `Tj`,
+  skipping the spacing numbers, and hex strings are read as glyph numbers (one or two bytes a glyph).
 
 Output is identical for any number of helper threads.
 
@@ -304,23 +338,27 @@ flowchart TB
 ```
 
 The merge order never depends on which core finished first, so decoding on any number of cores rebuilds the same
-table. Members also search each other's text for matches.
+table. Members also search each other's text for matches. Ultra gangs long text and, since 0.1.7, long untyped
+binary streams as well (merged in chunks of 1,024 bytes).
 
 ## 5. Determinism, threads and memory
 
 - Models use integer or fixed-order floating-point arithmetic. Every SIMD kernel has a plain version with the same
   results (`isa.rs`), so the choice of kernel never changes an archive, and neither do helper threads.
 - The number of cores can: LZ profiles cut one piece per thread, and large streams are cut or forked into as many
-  parts as the threads need, no shorter than a thread's share of the files being coded at that time (a gang has no
-  more members than threads). Archives of the same files may differ a little between machines; any machine can
+  parts as the threads need, no shorter than a thread's share of the files being coded at that time (at most 16 MB
+  of that share counts, and a main-model piece is at most 32 MB, so a big block is not left on one core; a gang has
+  no more members than threads). Archives of the same files may differ a little between machines; any machine can
   unpack them, because the layout is stored.
 - `threads=N` keeps the process to N processors (one per physical core first, performance cores first), so work
-  started inside other work cannot keep more cores busy than that. High's word helper then gets a thread of its own
+  started inside other work cannot keep more cores busy than that. Without `threads`, the context-mixing profiles
+  run at most one coder per physical core (their models are limited by memory speed, not by the core). High's word helper then gets a thread of its own
   only where the coders leave a processor free; otherwise it runs in line with its coder (same output): a helper
   and a coder spinning on one processor wait for each other.
-- Solid blocks are coded side by side, longest first, as far as a memory budget allows (about half the machine for
-  the main model, two thirds for the light engines, and never more than `memory_limit`). The budgets follow the
-  memory free during the run: what other programs free is used, and what they take is given up as work ends.
+- Solid blocks are coded side by side, longest first (across the batches being coded too), as far as a memory
+  budget allows (about half the machine for the main model, two thirds for the light engines, and never more than
+  `memory_limit`). The budgets follow the memory free during the run: what other programs free is used, and what
+  they take is given up as work ends.
   Choices inside a block, such as the number of gang members, depend only on a fixed per-machine bound. The files
   are read in batches of at least 256 MB, sized by the memory free, and each batch is cut into blocks (and its long
   streams into pieces) on its own: with more files than one batch, two runs on one machine can lay the archive out
@@ -333,4 +371,6 @@ table. Members also search each other's text for matches.
 
 Archives store the profile and knobs they were made with, and the decoder uses them. Any change to how data is decoded needs
 a `BUILD_REV` bump, plus the engine's own revision when its predictions change. This is experimental software: old
-formats are dropped, not carried along (`OLDEST_REV`, now 89).
+formats are dropped, not carried along (`OLDEST_REV`, now 89). One gap inside that range: ultra archives of 0.1.5 and
+0.1.6 made with `ppm_mixer=1` used a floating-point PPM input that rev 34 replaced; their text streams are refused
+with a message naming 0.1.6 rather than unpacked wrong.

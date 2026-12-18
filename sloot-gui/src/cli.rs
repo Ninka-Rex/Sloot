@@ -629,7 +629,8 @@ struct Shared {
     done: Option<Finish>,
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+/// The guard of `m`, also when a thread that held it panicked.
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -668,6 +669,11 @@ pub struct Job {
     low_priority: bool,
     /// Window hidden, process at idle priority; the main window's status bar shows the progress.
     pub background: bool,
+    /// Window hidden until the job ends, priority unchanged (a test right after creating, while the new archive is
+    /// open); the status bar shows the progress and a Show button, like `background`.
+    pub aside: bool,
+    /// The password the command was given (a test chained after creating an encrypted archive needs it too).
+    password: Option<Secret>,
     paused_at: Option<Instant>,
     paused_for: Duration,
     /// Adaptive, straggler-fused, anti-jitter ETA tracker.
@@ -1155,7 +1161,7 @@ fn dsize(n: f64) -> String {
 }
 
 /// "910,123,456"
-fn grouped(n: u64) -> String {
+pub fn grouped(n: u64) -> String {
     let s = n.to_string();
     let mut o = String::new();
     for (k, c) in s.chars().enumerate() {
@@ -1379,6 +1385,8 @@ impl Job {
             started: Instant::now(),
             low_priority,
             background: false,
+            aside: false,
+            password: None,
             paused_at: None,
             paused_for: Duration::ZERO,
             eta: EtaTracker::default(),
@@ -1412,6 +1420,37 @@ impl Job {
         self.pending.is_none() && self.finish().is_none()
     }
 
+    /// Continue this same window with a follow-up command (e.g. testing an archive right after creating it):
+    /// resets progress to 0 and launches immediately, so only one window and one completion are shown.
+    pub fn chain(&mut self, title: String, tag: JobTag, cmd: Cmd) {
+        let mut next = Shared::default();
+        {
+            let prev = lock(&self.shared);
+            next.skipped = prev.skipped.clone();
+            next.left_out = prev.left_out.clone();
+            if let Some(f) = &prev.done
+                && !f.message.is_empty()
+            {
+                next.tail.push(f.message.clone());
+            }
+        }
+        let step = NEXT_JOB.fetch_add(1, Ordering::Relaxed);
+        self.control = std::env::temp_dir().join(format!("sloot-gui-{}-job{}.txt", std::process::id(), step));
+        self.ask = std::env::temp_dir().join(format!("sloot-gui-{}-job{}.ask", std::process::id(), step));
+        self.title = title;
+        self.tag = tag;
+        self.handled = false;
+        self.close_req = false;
+        self.cancel_ask = false;
+        self.paused_at = None;
+        self.paused_for = Duration::ZERO;
+        self.eta = EtaTracker::default();
+        self.cancelled.store(false, Ordering::Relaxed);
+        self.shared = Arc::new(Mutex::new(next));
+        self.pending = Some((cmd, None));
+        self.launch();
+    }
+
     /// Start it now (from the queue, or "Start now").
     pub fn launch(&mut self) {
         let Some((cmd, part)) = self.pending.take() else { return };
@@ -1420,6 +1459,7 @@ impl Job {
         let (sh, ch, ca, ctx) = (self.shared.clone(), self.child.clone(), self.cancelled.clone(), self.ctx.clone());
         let (exe, low_priority, control, temps, keep_written) = (self.exe.clone(), self.low_priority, self.control.clone(), self.temps.clone(), self.keep_written);
         let no_password = cmd.env.iter().any(|(k, v)| *k == "SLOOT_PASSWORD" && v.as_str() == NO_PASSWORD);
+        self.password = cmd.env.iter().find(|(k, v)| *k == "SLOOT_PASSWORD" && v.as_str() != NO_PASSWORD).map(|(_, v)| v.clone());
         let creates = matches!(self.tag, JobTag::Create(..));
         let ask_file = self.ask.clone();
         {
@@ -1638,6 +1678,16 @@ impl Job {
         }
     }
 
+    /// The password the command was given, if any.
+    pub fn password(&self) -> Option<&str> {
+        self.password.as_ref().map(|p| p.as_str())
+    }
+
+    /// Without its window until it ends: in the background, or set aside.
+    pub fn behind(&self) -> bool {
+        self.background || self.aside
+    }
+
     /// Hide the window and drop the process to idle priority, or bring both back.
     pub fn set_background(&mut self, on: bool) {
         if self.background != on {
@@ -1646,6 +1696,7 @@ impl Job {
         }
         if !on {
             self.hidden = false;
+            self.aside = false;
         }
         if self.pending.is_none() {
             self.write_control();
@@ -1725,7 +1776,7 @@ impl Job {
     pub fn window(&mut self, ctx: &egui::Context, me: &JobRef) -> bool {
         // a question (a file that cannot be read) needs an answer: its window comes back, from the queue or the
         // background
-        if (self.hidden || self.background) && lock(&self.shared).question.is_some() {
+        if (self.hidden || self.behind()) && lock(&self.shared).question.is_some() {
             self.hidden = false;
             self.set_background(false);
         }
@@ -1736,9 +1787,9 @@ impl Job {
             }
             return std::mem::take(&mut self.close_req);
         }
-        if self.background {
+        if self.behind() {
             if self.finish().is_some() {
-                self.background = false; // the result is shown
+                (self.background, self.aside) = (false, false); // the result is shown
             } else {
                 ctx.request_repaint_after(Duration::from_millis(500));
                 return false;
@@ -2244,6 +2295,32 @@ mod tests {
         let f = job_lock(&c).finish().unwrap();
         assert!(f.cancelled);
         assert!(!job_lock(&c).running() && !job_lock(&c).waiting());
+    }
+
+    /// The test chained after creating an encrypted archive gets the password it was made with (it used to run
+    /// without one and always failed); without a password none is passed on. A job set aside counts as behind the
+    /// main window until Show brings it back.
+    #[test]
+    fn chained_test_keeps_the_password_and_aside_comes_back() {
+        let ctx = egui::Context::default();
+        let exe = PathBuf::from("no-such-sloot-program-for-the-test");
+        let has = |c: &Cmd, want: &str| c.env.iter().any(|(k, v)| *k == "SLOOT_PASSWORD" && v.as_str() == want);
+        let made_with = |env: Vec<(&'static str, Secret)>| {
+            let mut j = Job::new(&ctx, "c".into(), JobTag::Test, exe.clone(), Cmd { args: vec![], env }, false, None);
+            j.launch();
+            j
+        };
+        let mut j = made_with(pw_env(Some("pw 1")));
+        assert_eq!(j.password(), Some("pw 1"));
+        assert!(has(&test_cmd(Path::new("a.sloot"), j.password()), "pw 1"));
+        let k = made_with(pw_env(None));
+        assert_eq!(k.password(), None);
+        assert!(has(&test_cmd(Path::new("a.sloot"), k.password()), NO_PASSWORD));
+        assert!(!j.behind());
+        j.aside = true;
+        assert!(j.behind() && !j.background, "aside hides the window but keeps the priority");
+        j.set_background(false);
+        assert!(!j.behind(), "Show brings it back");
     }
 
     /// Left-out paths go before `--`, one `--exclude=` each, and nothing is added without them.

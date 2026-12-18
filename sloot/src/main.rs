@@ -20,6 +20,7 @@ mod alloc;
 mod archive;
 #[cfg(any(windows, target_os = "linux"))]
 mod bigpage;
+mod bilevel;
 mod bwt;
 mod cm;
 mod container;

@@ -7,7 +7,8 @@ impl Predictor {
         let e = &mut self.cr_t[self.cr_idx];
         let n = *e & 1023;
         let p = (*e >> 10) as i64;
-        let np = p + ((((y as i64) << 22) - p) * ((1i64 << 17) / (2 * n as i64 + 3)) >> 16);
+        // DT[n] = 2^17 / (2n + 3) (n <= CR_LIM = 1023): a table read instead of a division on every bit
+        let np = p + ((((y as i64) << 22) - p) * crate::cm::statemap::DT[n as usize] as i64 >> 16);
         *e = ((np.clamp(0, (1 << 22) - 1) as u32) << 10) | (n + (n < CR_LIM) as u32);
         self.mm.update_len(y);
     }

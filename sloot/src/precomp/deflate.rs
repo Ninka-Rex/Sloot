@@ -288,7 +288,7 @@ fn read_dyn_header_into(r: &mut BitRd, lens: &mut [u8; 316]) -> Result<(usize, u
 }
 
 fn copy_bits(s: &[u8], from: usize, to: usize) -> Vec<u8> {
-    let mut o = vec![0u8; (to - from + 7) / 8];
+    let mut o = vec![0u8; (to - from).div_ceil(8)];
     for k in 0..to - from {
         let p = from + k;
         if (s[p >> 3] >> (p & 7)) & 1 != 0 {

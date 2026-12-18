@@ -136,9 +136,8 @@ impl Oracle {
         }
         if self.on {
             let e = self.exp as u8;
-            if b == e {
-                self.advance();
-            } else if self.len == 0 && self.kind == 1 && (b ^ e) == 0x20 && b.is_ascii_alphabetic() {
+            // (a link's first letter may differ in case: `[[foo]]` is the page Foo)
+            if b == e || (self.len == 0 && self.kind == 1 && (b ^ e) == 0x20 && b.is_ascii_alphabetic()) {
                 self.advance();
             } else if self.len == 0 && self.kind == 1 {
                 // the label may start after a namespace or at a section name: `[[Wikipedia:Foo|Foo]]`, `[[A#B|B]]`

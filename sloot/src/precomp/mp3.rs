@@ -155,15 +155,15 @@ pub(crate) fn sf_widths(x: &Gr, gr: usize, scfsi: &[bool; 4]) -> Vec<u8> {
     let mut w = Vec::new();
     if x.ws && x.bt == 2 {
         if x.mixed {
-            w.extend(std::iter::repeat(s1).take(8 + 9));
+            w.extend(std::iter::repeat_n(s1, 8 + 9));
         } else {
-            w.extend(std::iter::repeat(s1).take(18));
+            w.extend(std::iter::repeat_n(s1, 18));
         }
-        w.extend(std::iter::repeat(s2).take(18));
+        w.extend(std::iter::repeat_n(s2, 18));
     } else {
         for (band, n) in [6usize, 5, 5, 5].iter().enumerate() {
             if gr == 0 || !scfsi[band] {
-                w.extend(std::iter::repeat(if band < 2 { s1 } else { s2 }).take(*n));
+                w.extend(std::iter::repeat_n(if band < 2 { s1 } else { s2 }, *n));
             }
         }
     }

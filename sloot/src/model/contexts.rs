@@ -301,11 +301,15 @@ impl Predictor {
         }
         // remember the byte just seen in each previous context (run model)
         if !self.buf.is_empty() {
-            let b = (c4 & 0xff) as u32;
+            let b = c4 & 0xff;
+            let rmask = self.rmask;
+            debug_assert!(rmask < self.rh.len());
             for i in 0..nc {
                 let h = self.hctx[i];
-                let ri = (h as usize ^ (self.hx[i] as usize) << 20) & self.rmask;
-                let pair = self.rh[ri];
+                let ri = (h as usize ^ (self.hx[i] as usize) << 20) & rmask;
+                // SAFETY: ri <= rmask < self.rh.len()
+                let cell = unsafe { self.rh.get_unchecked_mut(ri) };
+                let pair = *cell;
                 let e = pair as u32;
                 let mut hv = (pair >> 32) as u32;
                 let chk = h >> 16;
@@ -316,16 +320,19 @@ impl Predictor {
                 }
                 let cnt = if e >> 16 == chk && e & 0xff == b { ((e >> 8) & 0xff).min(254) + 1 } else { 1 };
                 let ne = chk << 16 | cnt << 8 | b;
-                self.rh[ri] = ne as u64 | (hv as u64) << 32;
+                *cell = ne as u64 | (hv as u64) << 32;
             }
         }
+        let rmask = self.rmask;
+        debug_assert!(rmask < self.rh.len());
         for i in 0..nc {
             let h = nh[i];
             self.hctx[i] = h;
             self.hx[i] = nx[i];
             self.slot[i] = self.ht.find_i(h, nx[i], i);
-            let ri = (h as usize ^ (nx[i] as usize) << 20) & self.rmask;
-            let pair = self.rh[ri];
+            let ri = (h as usize ^ (nx[i] as usize) << 20) & rmask;
+            // SAFETY: ri <= rmask < self.rh.len()
+            let pair = unsafe { *self.rh.get_unchecked(ri) };
             let e = pair as u32;
             if e >> 16 == h >> 16 {
                 self.run[i] = e & 0xffff;
@@ -346,18 +353,25 @@ impl Predictor {
     pub(super) fn fctx(&self, mask: u64, k: u32, _f16: Option<u32>, f20: Option<u32>) -> (u32, u32) {
         let c4 = self.c4;
         let n = self.buf.len();
-        let cls = |c: u32| -> u32 {
-            match c as u8 {
-                b'a'..=b'z' => 0,
-                b'A'..=b'Z' => 1,
-                b'0'..=b'9' => 2,
-                b' ' => 3,
-                10 | 13 | 9 => 4,
-                0x80..=0xff => 5,
-                b'.' | b',' | b';' | b':' | b'!' | b'?' => 6,
-                _ => 7,
+        const FCLS_LUT: [u8; 256] = {
+            let mut t = [7u8; 256];
+            let mut i = 0usize;
+            while i < 256 {
+                t[i] = match i as u8 {
+                    b'a'..=b'z' => 0,
+                    b'A'..=b'Z' => 1,
+                    b'0'..=b'9' => 2,
+                    b' ' => 3,
+                    10 | 13 | 9 => 4,
+                    0x80..=0xff => 5,
+                    b'.' | b',' | b';' | b':' | b'!' | b'?' => 6,
+                    _ => 7,
+                };
+                i += 1;
             }
+            t
         };
+        let cls = |c: u32| -> u32 { FCLS_LUT[(c & 0xff) as usize] as u32 };
         let mut h = k.wrapping_mul(0x9E37_79B1);
         let mut rem = mask as u32;
         while rem != 0 {

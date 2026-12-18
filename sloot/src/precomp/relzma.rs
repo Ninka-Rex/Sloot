@@ -843,7 +843,7 @@ impl Predictor {
                 Tok::Lit => 1,
                 Tok::Rep { len, .. } | Tok::Match { len, .. } => len as usize,
             };
-            if plen >= 2 && plen < 64 && pos + 1 < chunk_end {
+            if (2..64).contains(&plen) && pos + 1 < chunk_end {
                 let mut c2 = [0u32; 16];
                 let (_, next_gain, _) = self.best(plain, pos + 1, dict_start, chunk_end, reps, &mut c2, PRED_DEPTH_V1);
                 if next_gain > best_gain + 112 {
