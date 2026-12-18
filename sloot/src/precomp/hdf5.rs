@@ -12,6 +12,11 @@
 //! left over from freed space may turn up too; that is harmless (only bytes move), except that chunks must not
 //! overlap - a chain that overlaps an earlier one is dropped.
 //!
+//! The plain starts with the skeleton, and so with the HDF5 signature: scanned again (the plain is a unit of its own,
+//! scanned one level down), it was taken for an HDF5 file a second time and its chunks were moved by addresses that
+//! no longer held, which scattered the textures (exp 350). So the signature's first byte is cleared in the plain,
+//! and the rebuild puts it back.
+//!
 //! Recon: `[32, chains:var { chunks:var { address delta:zigzag var, size:var } }]` in plain order.
 
 use crate::container::{put_var, Rd};
@@ -73,8 +78,7 @@ fn chains(d: &[u8]) -> Vec<Vec<(usize, usize)>> {
     }
     let mut starts: Vec<u64> = leaves.iter().filter(|(_, l)| l.0 == UNDEF).map(|(&a, _)| a).collect();
     starts.sort_unstable();
-    let mut taken: Vec<(usize, usize)> = Vec::new(); // every chunk so far, for the overlap test
-    let mut out = Vec::new();
+    let mut all_chains: Vec<(u64, Vec<(usize, usize)>)> = Vec::new();
     for s in starts {
         let mut ch: Vec<(Vec<u64>, usize, usize)> = Vec::new();
         let mut q = s;
@@ -86,16 +90,25 @@ fn chains(d: &[u8]) -> Vec<Vec<(usize, usize)>> {
             hops += 1;
         }
         ch.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut mine: Vec<(usize, usize)> = ch.iter().map(|c| (c.1, c.2)).collect();
+        all_chains.push((s, ch.iter().map(|c| (c.1, c.2)).collect()));
+    }
+    // overlapping chains: the longest is taken (a leftover from freed space is a shorter, older copy of part of a
+    // dataset; taken in file order, such copies kept 27 % of a 763 MB project's chunks out, exp 350)
+    all_chains.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+    let mut taken: Vec<(usize, usize)> = Vec::new(); // every chunk so far (sorted), for the overlap test
+    let mut kept = Vec::new();
+    for (s, mine) in all_chains {
         let mut all: Vec<(usize, usize)> = taken.iter().chain(mine.iter()).copied().collect();
         all.sort_unstable();
         if all.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
             continue;
         }
-        taken.append(&mut mine.clone());
-        out.push(std::mem::take(&mut mine));
+        taken = all;
+        kept.push((s, mine));
     }
-    out
+    // (in file order in the plain, as before)
+    kept.sort_by_key(|k| k.0);
+    kept.into_iter().map(|k| k.1).collect()
 }
 
 /// An HDF5 file at `d[0]` with chunked datasets: (plain, recon).
@@ -107,7 +120,9 @@ pub fn analyse(d: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     if cs.is_empty() {
         return None;
     }
-    Some(gather(d, &cs))
+    let (mut plain, recon) = gather(d, &cs);
+    plain[0] = 0;
+    Some((plain, recon))
 }
 
 /// plain = skeleton + chunks of each chain; recon = the chunk list.
@@ -138,6 +153,13 @@ fn gather(d: &[u8], cs: &[Vec<(usize, usize)>]) -> (Vec<u8>, Vec<u8>) {
 }
 
 pub fn rebuild(plain: &[u8], recon: &[u8]) -> Option<Vec<u8>> {
+    let mut out = scatter(plain, recon)?;
+    *out.first_mut()? = 0x89;
+    Some(out)
+}
+
+/// The chunks back at their addresses, the skeleton around them.
+fn scatter(plain: &[u8], recon: &[u8]) -> Option<Vec<u8>> {
     let mut r = Rd::new(recon.get(1..)?);
     let nc = r.var().ok()? as usize;
     let mut chunks = Vec::new();
@@ -194,6 +216,18 @@ mod tests {
         let (plain, recon) = gather(&d, &cs);
         assert_eq!(plain.len(), d.len());
         assert_eq!(&plain[145..175], &d[120..150]);
+        assert_eq!(scatter(&plain, &recon).unwrap(), d);
+    }
+
+    /// The plain does not start with the signature (so it is not taken for an HDF5 file again), and the
+    /// rebuild puts it back.
+    #[test]
+    fn the_plain_hides_the_signature() {
+        let mut d = b"\x89HDF\r\n\x1a\n".to_vec();
+        d.extend((0..200u32).map(|k| (k * 7 % 251) as u8));
+        let (mut plain, recon) = gather(&d, &[vec![(120, 30), (10, 20)]]);
+        plain[0] = 0;
+        assert_ne!(&plain[..4], b"\x89HDF");
         assert_eq!(rebuild(&plain, &recon).unwrap(), d);
     }
 }

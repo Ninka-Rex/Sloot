@@ -5,18 +5,18 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ninka-Rex/Sloot/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Ninka-Rex/Sloot?include_prereleases&label=release&style=flat&labelColor=1b2e26&color=2bb673"></a>
-  <a href="https://github.com/Ninka-Rex/Sloot/releases"><img alt="Release date" src="https://img.shields.io/github/release-date/Ninka-Rex/Sloot?style=flat&labelColor=1b2e26&color=38c98a"></a>
-  <a href="https://github.com/Ninka-Rex/Sloot/releases"><img alt="Total downloads" src="https://img.shields.io/github/downloads/Ninka-Rex/Sloot/total?style=flat&labelColor=1b2e26&color=43c4a0"></a>
+  <a href="https://github.com/Ninka-Rex/Sloot/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Ninka-Rex/Sloot?include_prereleases&label=release&style=flat&labelColor=1b2e26&color=319565"></a>
+  <a href="https://github.com/Ninka-Rex/Sloot/releases"><img alt="Release date" src="https://img.shields.io/github/release-date/Ninka-Rex/Sloot?style=flat&labelColor=1b2e26&color=3ca678"></a>
+  <a href="https://github.com/Ninka-Rex/Sloot/releases"><img alt="Total downloads" src="https://img.shields.io/github/downloads/Ninka-Rex/Sloot/total?style=flat&labelColor=1b2e26&color=42a58a"></a>
   <a href="https://github.com/Ninka-Rex/Sloot/actions/workflows/build.yml"><img alt="Build status (main)" src="https://img.shields.io/github/actions/workflow/status/Ninka-Rex/Sloot/.github/workflows/ci.yml?branch=main&label=CI&style=flat&labelColor=1b2e26"></a>
-  <a href="https://github.com/Ninka-Rex/Sloot/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/Ninka-Rex/Sloot?style=flat&labelColor=1b2e26&color=7ed957"></a>
-  <a href="https://github.com/Ninka-Rex/Sloot/watchers"><img alt="Watchers" src="https://img.shields.io/github/watchers/Ninka-Rex/Sloot?style=flat&labelColor=1b2e26&color=5ec962"></a>
-  <a href="https://github.com/Ninka-Rex/Sloot/issues"><img alt="Open issues" src="https://img.shields.io/github/issues/Ninka-Rex/Sloot?style=flat&labelColor=1b2e26&color=a3e048"></a>
+  <a href="https://github.com/Ninka-Rex/Sloot/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/Ninka-Rex/Sloot?style=flat&labelColor=1b2e26&color=6dc447"></a>
+  <a href="https://github.com/Ninka-Rex/Sloot/watchers"><img alt="Watchers" src="https://img.shields.io/github/watchers/Ninka-Rex/Sloot?style=flat&labelColor=1b2e26&color=4fb553"></a>
+  <a href="https://github.com/Ninka-Rex/Sloot/issues"><img alt="Open issues" src="https://img.shields.io/github/issues/Ninka-Rex/Sloot?style=flat&labelColor=1b2e26&color=84bb35"></a>
   <br>
-  <a href="https://github.com/Ninka-Rex/Sloot"><img alt="Repo size" src="https://img.shields.io/github/repo-size/Ninka-Rex/Sloot?style=flat&labelColor=1b2e26&color=26a69a"></a>
-  <a href="https://github.com/Ninka-Rex/Sloot"><img alt="File count" src="https://img.shields.io/github/directory-file-count/Ninka-Rex/Sloot?style=flat&labelColor=1b2e26&color=34b89a"></a>
-  <a href="https://github.com/Ninka-Rex/Sloot"><img alt="GitHub license" src="https://img.shields.io/github/license/Ninka-Rex/Sloot?style=flat&labelColor=1b2e26&color=4ecdc4"></a>
-  <a href="https://sloot.stellar.moe"><img alt="Website" src="https://img.shields.io/badge/website-sloot.stellar.moe-43c4a0?style=flat&labelColor=1b2e26"></a>
+  <a href="https://github.com/Ninka-Rex/Sloot"><img alt="Repo size" src="https://img.shields.io/github/repo-size/Ninka-Rex/Sloot?style=flat&labelColor=1b2e26&color=2c887f"></a>
+  <a href="https://github.com/Ninka-Rex/Sloot"><img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-389782?style=flat&labelColor=1b2e26"></a>
+  <a href="https://github.com/Ninka-Rex/Sloot"><img alt="GitHub license" src="https://img.shields.io/github/license/Ninka-Rex/Sloot?style=flat&labelColor=1b2e26&color=43b6ae"></a>
+  <a href="https://sloot.stellar.moe"><img alt="Website" src="https://img.shields.io/badge/website-sloot.stellar.moe-42a58a?style=flat&labelColor=1b2e26"></a>
 </p>
 
 <p align="center">

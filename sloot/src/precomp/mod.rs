@@ -17,6 +17,7 @@ pub mod bz2;
 pub mod gguf;
 pub mod lz4;
 pub mod hdf5;
+pub mod px16;
 pub mod qtlz4;
 pub mod bitcode;
 pub mod pdfpath;
@@ -1147,9 +1148,7 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
             }
         }
         // HDF5 (Substance Painter projects): chunked datasets gathered (kind 32)
-        if w[0] == 0x89 && w[1..8] == *b"HDF
-
-" {
+        if w[0] == 0x89 && w[1..8] == *b"HDF\r\n\x1a\n" {
             if let Some((plain, recon)) = crate::precomp::hdf5::analyse(w) {
                 if rebuild(&plain, &recon).map(|b| b == w).unwrap_or(false) {
                     out.push(Seg { pos: i, clen: w.len(), plain, recon, hint: None });
@@ -1168,8 +1167,8 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
         }
         // LZ4 behind a Qt QVariantMap header (Substance textures, kind 33)
         if w[0] == 0 && w[1] == 0 && w[2] == 0 && (2..=40).contains(&w[3]) && w[4] == 0 && w[5] == 0 && w[6] == 0 && w.len() > 9 && w[8] == 0 {
-            if let Some((off, len, plain, recon)) = crate::precomp::qtlz4::analyse(w) {
-                out.push(Seg { pos: i + off, clen: len, plain, recon, hint: None });
+            if let Some((off, len, plain, recon, hint)) = crate::precomp::qtlz4::analyse(w) {
+                out.push(Seg { pos: i + off, clen: len, plain, recon, hint });
                 i += off + len;
                 continue;
             }

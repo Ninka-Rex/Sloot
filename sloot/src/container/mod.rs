@@ -614,7 +614,7 @@ fn encode_stream_any(data: &[u8], depth: u32, hint: Option<(u32, u8)>) -> Stream
         if depth == 0 {
             crate::progress::phase_stream("scanning formats");
         }
-        let segs = crate::precomp::find(data);
+        let mut segs = crate::precomp::find(data);
         if depth == 0 {
             crate::progress::phase_stream(&format!("{} embedded streams", segs.len()));
         }
@@ -622,8 +622,10 @@ fn encode_stream_any(data: &[u8], depth: u32, hint: Option<(u32, u8)>) -> Stream
             let (mut main, mut plains, mut recons, mut hdr) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             put_var(&mut hdr, segs.len() as u64);
             let mut last = 0;
-            let mut imgs = Vec::new();
-            for s in &segs {
+            // each segment's plain is moved (an image) or freed once copied (the rest): they stayed beside the streams
+            // made of them, twice the unwrapped data while it was coded (exp 350: a 1.2 GB Substance project's 16 GB)
+            let mut imgs: Vec<(Vec<u8>, (u32, u8))> = Vec::new();
+            for s in segs.iter_mut() {
                 main.extend_from_slice(&data[last..s.pos]);
                 put_var(&mut hdr, (s.pos - last) as u64);
                 put_var(&mut hdr, s.plain.len() as u64);
@@ -633,11 +635,12 @@ fn encode_stream_any(data: &[u8], depth: u32, hint: Option<(u32, u8)>) -> Stream
                         hdr.push(1);
                         hdr.push(ch);
                         put_var(&mut hdr, stride as u64);
-                        imgs.push((&s.plain[..], (stride, ch)));
+                        imgs.push((std::mem::take(&mut s.plain), (stride, ch)));
                     }
                     None => {
                         hdr.push(0);
                         plains.extend_from_slice(&s.plain);
+                        s.plain = Vec::new();
                     }
                 }
                 recons.extend_from_slice(&s.recon);
@@ -657,7 +660,7 @@ fn encode_stream_any(data: &[u8], depth: u32, hint: Option<(u32, u8)>) -> Stream
             let (a, b, c, ims) = std::thread::scope(|sc| {
                 let ha = crate::knobs::paced(sc.spawn(crate::progress::carry(part(|| crate::archive::as_held_part(on(0), || encode_stream_d(&main, MAX_DEPTH))))));
                 let hc = crate::knobs::paced(sc.spawn(crate::progress::carry(part(|| crate::archive::as_held_part(on(2), || encode_stream_d(&recons, MAX_DEPTH))))));
-                let hi: Vec<_> = imgs.iter().enumerate().map(|(k, &(d, h))| crate::knobs::paced(sc.spawn(crate::progress::carry(part(move || crate::archive::as_held_part(on(3 + k), || encode_stream_h(d, MAX_DEPTH, Some(h)))))))).collect();
+                let hi: Vec<_> = imgs.iter().enumerate().map(|(k, (d, h))| crate::knobs::paced(sc.spawn(crate::progress::carry(part(move || crate::archive::as_held_part(on(3 + k), || encode_stream_h(d, MAX_DEPTH, Some(*h)))))))).collect();
                 let b = crate::archive::as_held_part(on(1), || encode_stream_d(&plains, depth + 1));
                 let _lent = crate::archive::lend_work_slot();
                 (ha.join().unwrap(), b, hc.join().unwrap(), hi.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>())
@@ -1035,9 +1038,15 @@ fn encode_stream_any(data: &[u8], depth: u32, hint: Option<(u32, u8)>) -> Stream
         // large images (`ch` in 1..=4, `st` = row stride): cut into row-aligned horizontal bands of at least 32 MB
         // (> 48 MB total) so giant textures do not straggle alone on one core without hurting normal-sized images
         let img_split = !lz_here && crate::knobs::threads() > 1 && matches!(hint, Some((st, ch)) if (1..=4).contains(&ch) && st > 0) && !crate::fast::in_piece();
+        // The LZ profiles code pixels with the light image model, ~2.5 MB/s on a core: there bands of 16 MB from 24 MB
+        // (exp 350: a Substance project's 32 MB textures ran one per core, the last ones alone; normal 19 -> 13 s,
+        // +1 KB. Bands of 8 MB: 11 s, but dev under fast +63 KB)
+        let (band, img_split) = match crate::knobs::cfg().lz {
+            Some(_) => (16 << 20, img_split && data.len() > 24 << 20),
+            None => (piece.max(32 << 20), img_split),
+        };
         let (piece, h2) = if img_split {
             let st = hint.unwrap().0 as usize;
-            let band = piece.max(32 << 20);
             (band.div_ceil(st) * st, hint)
         } else if code || aud {
             (aud_piece, hint)

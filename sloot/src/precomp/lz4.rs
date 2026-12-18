@@ -3,8 +3,10 @@
 //! Two table variants: `small = false` is the 32-bit table (hash of 5 bytes, 2^12 entries), which
 //! `LZ4_compress_default` uses from 64 KB + 11 up and which python-lz4 1.9.4 was seen to use at every size
 //! (10 / 10 reference outputs identical, 16 MB Substance textures among them); `small = true` is the 16-bit table
-//! (hash of 4 bytes, 2^13 entries) of the C library's small-input path (no reference output tested). Tables start
-//! zeroed, as in a fresh stream.
+//! (hash of 4 bytes, 2^13 entries) of the C library's small-input path (no reference output tested). Variant 2 is
+//! the 32-bit table hashed on 4 bytes at every size, as 32-bit builds and older releases do: the textures of older
+//! Substance Painter projects (exp 350: 1.7 GB of a folder's projects stayed packed, none matched variants 0 or 1).
+//! Tables start zeroed, as in a fresh stream.
 
 const MINMATCH: usize = 4;
 const MFLIMIT: usize = 12;
@@ -25,8 +27,13 @@ fn r64(d: &[u8], p: usize) -> u64 {
     u64::from_le_bytes(d[p..p + 8].try_into().unwrap())
 }
 
+/// The encoder variants `compress` reproduces (see the module text).
+pub const VARIANTS: u8 = 3;
+
 struct Table {
     small: bool,
+    /// 4-byte hash on the 32-bit table (variant 2)
+    hash4: bool,
     t: Vec<u32>,
 }
 
@@ -35,6 +42,8 @@ impl Table {
     fn hash(&self, d: &[u8], p: usize) -> usize {
         if self.small {
             ((r32(d, p).wrapping_mul(2_654_435_761)) >> (32 - 13)) as usize
+        } else if self.hash4 {
+            ((r32(d, p).wrapping_mul(2_654_435_761)) >> (32 - 12)) as usize
         } else {
             (((r64(d, p) << 24).wrapping_mul(889_523_592_379)) >> (64 - 12)) as usize
         }
@@ -58,8 +67,8 @@ fn put_len(o: &mut Vec<u8>, mut n: usize) {
     o.push(n as u8);
 }
 
-/// LZ4 fast mode, table variant `small` (see the module text; `small` only applies under 64 KB + 11).
-pub fn compress(src: &[u8], small: bool) -> Vec<u8> {
+/// LZ4 fast mode, encoder variant `v` (see the module text; 1, the small-input table, only applies under 64 KB + 11).
+pub fn compress(src: &[u8], v: u8) -> Vec<u8> {
     let n = src.len();
     let mut o = Vec::with_capacity(n / 2 + 16);
     let mut anchor = 0usize;
@@ -77,8 +86,8 @@ pub fn compress(src: &[u8], small: bool) -> Vec<u8> {
         last(&mut o, 0);
         return o;
     }
-    let small = small && n < LIMIT_64K;
-    let mut tb = Table { small, t: vec![0u32; if small { 1 << 13 } else { 1 << 12 }] };
+    let small = v == 1 && n < LIMIT_64K;
+    let mut tb = Table { small, hash4: v == 2, t: vec![0u32; if small { 1 << 13 } else { 1 << 12 }] };
     let mflimit_plus_one = n - MFLIMIT + 1;
     let matchlimit = n - LASTLITERALS;
     let mut ip = 0usize;
@@ -241,7 +250,7 @@ mod tests {
             d.push(((k / 7) % 13) as u8 ^ (k % 251 == 0) as u8);
         }
         for n in [0, 5, 13, 100, 70_000, d.len()] {
-            let c = compress(&d[..n], n % 2 == 0);
+            let c = compress(&d[..n], (n % 3) as u8);
             assert_eq!(decompress(&c, n).unwrap(), d[..n]);
         }
         // reference outputs (python lz4 1.9.4) when present
@@ -252,7 +261,7 @@ mod tests {
                 if p.extension().is_some_and(|x| x == "raw") {
                     let raw = std::fs::read(&p).unwrap();
                     let lz = std::fs::read(p.with_extension("lz4")).unwrap();
-                    bad += (compress(&raw, false) != lz) as usize;
+                    bad += (compress(&raw, 0) != lz) as usize;
                 }
             }
             assert_eq!(bad, 0);
