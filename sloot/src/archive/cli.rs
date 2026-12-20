@@ -768,6 +768,14 @@ fn create(out: &Path, inputs: &[String], f: &Flags) -> Result<(), String> {
             commit(out, &[head, &new], rr, key.as_ref(), false).map(|n| (st, n))
         })
     } else {
+        // Schedule the largest remaining files into early batches so giant containers (e.g. multi-GB .spp/.blend)
+        // prepare in parallel with earlier batches instead of straggling near the end of an alphabetical walk.
+        let mut tail: Vec<_> = list.drain(first.end..).zip(sizes.drain(first.end..)).collect();
+        tail.sort_by_key(|x| std::cmp::Reverse(x.1));
+        for (it, sz) in tail {
+            list.push(it);
+            sizes.push(sz);
+        }
         // written in batches into a temporary file, which gets the archive's name only when it is whole
         let (file, part) = temp_for(out)?;
         drop(file);

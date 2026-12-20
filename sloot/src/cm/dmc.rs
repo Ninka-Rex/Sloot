@@ -13,6 +13,20 @@ pub struct Dmc {
     pub p: i32,
 }
 
+/// Exact `ceil(2^48 / (160 + 256*m))` for non-cloned DMC denominators (`n0, n1 = 64 + 256*k`, `m = 0..=255`).
+/// `(n1 + 16) < 2^16` and `inv < 2^41`, so `(n1 + 16) * inv < 2^57 < u64::MAX`, and `((n1 + 16) * r) < 2^32 << 2^48`
+/// ensures `(((n1 + 16) * inv) >> 36) == (((n1 + 16) << 12) / den)` bit-for-bit.
+static DMC_RECIP: [u64; 256] = {
+    let mut t = [0u64; 256];
+    let mut m = 0usize;
+    while m < 256 {
+        let d = (160 + 256 * m) as u64;
+        t[m] = (1u64 << 48).div_ceil(d);
+        m += 1;
+    }
+    t
+};
+
 impl Dmc {
     pub fn new(limit: usize, t1: u32, t2: u32) -> Self {
         let mut d = Dmc { nodes: Vec::new(), cur: 1, limit: limit.max(1024), t1: t1 << 8, t2: t2 << 8, p: 2048 };
@@ -38,7 +52,13 @@ impl Dmc {
         // SAFETY: cur < nodes.len() is maintained by reset() and update()
         let node = unsafe { *self.nodes.get_unchecked(self.cur) };
         let (n0, n1) = (node[2], node[3]);
-        let p = (((n1 + 16) << 12) / (n0 + n1 + 32)).clamp(1, 4095) as i32;
+        let den = n0 + n1 + 32;
+        let q = if (den & 255) == 160 && den <= 65440 {
+            (((n1 + 16) as u64 * unsafe { *DMC_RECIP.get_unchecked((den >> 8) as usize) }) >> 36) as u32
+        } else {
+            ((n1 + 16) << 12) / den
+        };
+        let p = q.clamp(1, 4095) as i32;
         self.p = p;
         let conf = ((n0 + n1) >> 8).clamp(1, 1023).ilog2() as i32;
         (p, conf)
@@ -92,5 +112,26 @@ impl Dmc {
 impl crate::cm::snap::Snap for Dmc {
     fn snap(&mut self, s: &mut crate::cm::snap::Snapper) {
         crate::snap_fields!(self, s, nodes, cur, limit, t1, t2, p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recip_matches_exact_div() {
+        for m in 0u32..256 {
+            let den = 160 + 256 * m;
+            let inv = DMC_RECIP[m as usize];
+            let max_n1 = den - 32;
+            for n1 in (0..=max_n1).step_by(7) {
+                let num = (n1 + 16) << 12;
+                let q = (((n1 + 16) as u64 * inv) >> 36) as u32;
+                assert_eq!(q, num / den, "mismatch m={m} n1={n1} den={den}");
+            }
+            let num = (max_n1 + 16) << 12;
+            assert_eq!((((max_n1 + 16) as u64 * inv) >> 36) as u32, num / den);
+        }
     }
 }

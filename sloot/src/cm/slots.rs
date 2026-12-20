@@ -165,25 +165,44 @@ impl SlotTable {
     /// Merge every member's entries of region `r` into the shared table.
     /// Safety: all members are parked after `gang_bin`; no two threads merge the same region.
     pub unsafe fn gang_merge(members: &[*const SlotTable], r: usize) {
+        #[cfg(target_arch = "x86_64")]
+        let keep0 = std::arch::x86_64::_mm_setr_epi8(-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         for &m in members {
             let m = &*m;
             let g = m.gang.as_ref().unwrap();
             let sh = g.sh as *mut [u8; 16];
             let bin = &g.bins[r];
-            for (k, &i) in bin.iter().enumerate() {
-                if let Some(&j) = bin.get(k + 8) {
-                    prefetch(sh.add((g.key[j as usize] as usize) << 2) as *const u8);
+            let bp = bin.as_ptr();
+            let blen = bin.len();
+            let kp = g.key.as_ptr();
+            let tp = m.t.as_ptr();
+            let basep = g.base.as_ptr();
+            for k in 0..blen {
+                if k + 32 < blen {
+                    let j = *bp.add(k + 32) as usize;
+                    prefetch(kp.add(j) as *const u8);
+                    prefetch(tp.add(j) as *const u8);
+                    prefetch(basep.add(j) as *const u8);
                 }
-                let i = i as usize;
-                let (e, bs) = (m.t[i], g.base[i]);
-                let p = sh.add((g.key[i] as usize) << 2);
-                let mut at = 4;
-                for j in 0..4 {
-                    if (*p.add(j))[0] == e[0] {
-                        at = j;
-                        break;
-                    }
+                if k + 16 < blen {
+                    let j = *bp.add(k + 16) as usize;
+                    prefetch(sh.add((*kp.add(j) as usize) << 2) as *const u8);
                 }
+                let i = *bp.add(k) as usize;
+                let (e, bs) = (*tp.add(i), *basep.add(i));
+                let p = sh.add((*kp.add(i) as usize) << 2);
+                let chk = e[0];
+                let at = if (*p)[0] == chk {
+                    0
+                } else if (*p.add(1))[0] == chk {
+                    1
+                } else if (*p.add(2))[0] == chk {
+                    2
+                } else if (*p.add(3))[0] == chk {
+                    3
+                } else {
+                    4
+                };
                 if at < 4 {
                     let d = &mut *p.add(at);
                     #[cfg(target_arch = "x86_64")]
@@ -193,7 +212,7 @@ impl SlotTable {
                         let vbs = _mm_loadu_si128(bs.as_ptr() as *const __m128i);
                         let vd = _mm_loadu_si128(d.as_ptr() as *const __m128i);
                         // keep byte 0 from d; for bytes 1..15 take e where e != bs else d
-                        let eq = _mm_or_si128(_mm_cmpeq_epi8(ve, vbs), _mm_setr_epi8(-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+                        let eq = _mm_or_si128(_mm_cmpeq_epi8(ve, vbs), keep0);
                         let merged = _mm_or_si128(_mm_and_si128(eq, vd), _mm_andnot_si128(eq, ve));
                         _mm_storeu_si128(d.as_mut_ptr() as *mut __m128i, merged);
                     }
@@ -204,14 +223,14 @@ impl SlotTable {
                         }
                     }
                 } else {
-                    let (mut best, mut bp) = (0, u32::MAX);
-                    for j in 0..4 {
-                        let pr = priority((*p.add(j))[1]);
-                        if pr < bp {
-                            bp = pr;
-                            best = j;
-                        }
-                    }
+                    let p0 = priority((*p)[1]);
+                    let p1 = priority((*p.add(1))[1]);
+                    let p2 = priority((*p.add(2))[1]);
+                    let p3 = priority((*p.add(3))[1]);
+                    let (mut best, mut bpv) = (0, p0);
+                    if p1 < bpv { bpv = p1; best = 1; }
+                    if p2 < bpv { bpv = p2; best = 2; }
+                    if p3 < bpv { best = 3; }
                     *p.add(best) = e;
                 }
             }
@@ -228,6 +247,11 @@ impl SlotTable {
         for b in g.bins.iter_mut() {
             b.clear();
         }
+    }
+
+    #[inline(always)]
+    pub fn is_gang(&self) -> bool {
+        self.thin.is_empty()
     }
 
     /// Lookup for context number i (one live slot per context): the fat table first, then the thin tier.

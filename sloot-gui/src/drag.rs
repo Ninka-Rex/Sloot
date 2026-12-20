@@ -191,6 +191,45 @@ pub fn file_uri(p: &Path) -> String {
     o
 }
 
+/// Decode a `file://` URI (e.g. from XDS `XdndDirectSave0`) into a local path.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn parse_file_uri(uri: &str) -> Option<PathBuf> {
+    let s = uri.trim_end_matches(['\r', '\n', '\0']).strip_prefix("file://")?;
+    let s = s.strip_prefix("localhost").unwrap_or(s);
+    if !s.starts_with('/') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(out)))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(PathBuf::from(String::from_utf8_lossy(&out).into_owned()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// Dragged rows are named as `sloot x` writes them.
@@ -235,6 +274,9 @@ mod tests {
     #[test]
     fn uri_escapes() {
         assert_eq!(file_uri(Path::new("/tmp/a b/ü#1.txt")), "file:///tmp/a%20b/%C3%BC%231.txt");
+        assert_eq!(parse_file_uri("file:///tmp/a%20b/%C3%BC%231.txt\r\n"), Some(PathBuf::from("/tmp/a b/ü#1.txt")));
+        assert_eq!(parse_file_uri("file://localhost/home/u/Desktop/sloot-drop"), Some(PathBuf::from("/home/u/Desktop/sloot-drop")));
+        assert_eq!(parse_file_uri("http://example.com/a"), None);
     }
 
     #[test]

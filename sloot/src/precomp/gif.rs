@@ -214,6 +214,7 @@ pub(crate) fn try_gif(data: &[u8], i: usize, out: &mut Vec<Seg>) -> Option<usize
                             for rule in 0..6u8 {
                                 let recon = vec![26u8, mcs as u8, rule];
                                 if rebuild(&px, &recon).as_deref() == Some(&w[st..p]) {
+                                    super::record_rebuilt(&px, &recon, &w[st..p]);
                                     out.push(Seg { pos: i + st, clen: p - st, plain: px, recon, hint: Some((width as u32, 1)) });
                                     end = Some(i + p);
                                     break;

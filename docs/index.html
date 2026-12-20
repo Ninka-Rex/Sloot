@@ -14,9 +14,9 @@
 <meta property="og:url" content="https://sloot.stellar.moe/">
 <meta name="theme-color" content="#43c4a0">
 <style>
-body { font-family: Sans-Serif; max-width: 820px; margin: 0 auto; padding: 0 16px 40px; line-height: 1.5; color: #222; background: #ffeee3; }
+body { font-family: Sans-Serif; max-width: 820px; margin: 0 auto; padding: 0 16px 40px; line-height: 1.5; color: #222; background: #ffffff; }
 .centered { text-align: center; }
-pre { font-family: Monospace, "Courier New"; font-size: 13px; overflow-x: auto; background: #ffeee3; padding: 10px 12px; border-radius: 6px; }
+pre { font-family: Monospace, "Courier New"; font-size: 13px; overflow-x: auto; background: #ffffff; padding: 10px 12px; border-radius: 6px; }
 code { background: #f4f4f4; padding: 1px 4px; border-radius: 3px; }
 table { border-collapse: collapse; margin: 8px 0 16px; }
 td, th { padding: 4px 12px 4px 0; text-align: left; vertical-align: top; }
@@ -72,7 +72,7 @@ Unpacks zip/PDF/PNG   P
 Neural network (LSTM)        N      N
 Free / open source    F O    F O    F O    F O    F O           F O    F O
 </pre>
-<p class="centered"><img src="sizes.svg" alt="Size on disk of each compressor's command line program: xz is the smallest and sloot, at 6.2 MB, the largest" width="800"></p>
+<p class="centered"><img src="sizes.svg" alt="Size on disk of each compressor's command line program: xz is the smallest and sloot, at 6.8 MB, the largest" width="800"></p>
 <p class="small centered">The program itself, Windows 64-bit, command line only (sloot-gui not included).</p>
 <Br>
 <h2>Benchmarks</h2>
@@ -84,12 +84,12 @@ original files.</p>
 <p><b>Mixed files</b>: 311 MB of text, source code, programs, photos, audio, PDFs and office documents.</p>
 <div class="wrap"><table>
 <tr><th></th><th class="n">size</th><th class="n">compress</th><th class="n">decompress</th></tr>
-<tr class="me"><td>sloot ultra</td><td class="n">40.7 %</td><td class="n">19 min</td><td class="n">19 min</td></tr>
-<tr class="me"><td>sloot high</td><td class="n">42.1 %</td><td class="n">163 s</td><td class="n">150 s</td></tr>
-<tr class="me"><td>sloot medium</td><td class="n">44.0 %</td><td class="n">74 s</td><td class="n">67 s</td></tr>
-<tr class="me"><td>sloot normal</td><td class="n">46.8 %</td><td class="n">45 s</td><td class="n">34 s</td></tr>
-<tr class="me"><td>sloot fast</td><td class="n">49.5 %</td><td class="n">29 s</td><td class="n">18 s</td></tr>
-<tr class="me"><td>sloot fastest</td><td class="n">52.2 %</td><td class="n">10 s</td><td class="n">3.2 s</td></tr>
+<tr class="me"><td>sloot ultra</td><td class="n">40.6 %</td><td class="n">19 min</td><td class="n">18 min</td></tr>
+<tr class="me"><td>sloot high</td><td class="n">42.1 %</td><td class="n">158 s</td><td class="n">151 s</td></tr>
+<tr class="me"><td>sloot medium</td><td class="n">44.0 %</td><td class="n">79 s</td><td class="n">61 s</td></tr>
+<tr class="me"><td>sloot normal</td><td class="n">46.5 %</td><td class="n">43 s</td><td class="n">30 s</td></tr>
+<tr class="me"><td>sloot fast</td><td class="n">48.9 %</td><td class="n">29 s</td><td class="n">18 s</td></tr>
+<tr class="me"><td>sloot fastest</td><td class="n">51.8 %</td><td class="n">10 s</td><td class="n">3.1 s</td></tr>
 <tr><td>zpaq -m5</td><td class="n">57.4 %</td><td class="n">187 s</td><td class="n">188 s</td></tr>
 <tr><td>7-Zip -mx9</td><td class="n">59.8 %</td><td class="n">28 s</td><td class="n">2.7 s</td></tr>
 <tr><td>xz -9e</td><td class="n">60.1 %</td><td class="n">65 s</td><td class="n">2.4 s</td></tr>
@@ -119,8 +119,8 @@ original files.</p>
 <tr><th></th><th class="n">size</th><th class="n">compress</th><th class="n">decompress</th></tr>
 <tr><td>cmix v21</td><td class="n">14.62 MB</td><td class="n">days</td><td class="n">days</td></tr>
 <tr><td>paq8px</td><td class="n">15.85 MB</td><td class="n">days</td><td class="n">days</td></tr>
-<tr class="me"><td>sloot ultra</td><td class="n">16.50 MB</td><td class="n">284 s</td><td class="n">282 s</td></tr>
-<tr class="me"><td>sloot high</td><td class="n">17.01 MB</td><td class="n">96 s</td><td class="n">92 s</td></tr>
+<tr class="me"><td>sloot ultra</td><td class="n">16.50 MB</td><td class="n">255 s</td><td class="n">243 s</td></tr>
+<tr class="me"><td>sloot high</td><td class="n">17.03 MB</td><td class="n">103 s</td><td class="n">103 s</td></tr>
 <tr><td>zpaq -m5</td><td class="n">19.6 MB</td><td class="n">104 s</td><td class="n">105 s</td></tr>
 <tr><td>7-Zip PPMd</td><td class="n">23.2 MB</td><td class="n">14 s</td><td class="n">15 s</td></tr>
 <tr><td>xz -9e</td><td class="n">24.8 MB</td><td class="n">57 s</td><td class="n">0.7 s</td></tr>

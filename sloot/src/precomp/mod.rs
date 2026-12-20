@@ -97,6 +97,30 @@ thread_local! {
     static NOCAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What the buffer being scanned does with its small `.xz` streams (`small_xz`).
     static SMALL_XZ: std::cell::Cell<SmallXz> = const { std::cell::Cell::new(SmallXz::Judge) };
+    /// When set by `find_streaming`, image segments >= 1 MB are encoded as they are discovered and their raw pixel
+    /// buffers dropped immediately, keeping peak RAM bounded on huge Substance / texture containers.
+    static STREAM_CODED: std::cell::RefCell<Option<std::collections::HashMap<usize, crate::container::Stream>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn stream_img(seg: &mut Seg) {
+    let Some(h) = seg.hint else { return };
+    if seg.plain.len() < 1 << 20 {
+        return;
+    }
+    let active = STREAM_CODED.with(|c| c.borrow().is_some());
+    if !active {
+        return;
+    }
+    let raw = std::mem::take(&mut seg.plain);
+    crate::progress::resized(0, raw.len() as u64);
+    let saved = STREAM_CODED.with(|c| c.borrow_mut().take());
+    let coded = crate::container::encode_stream_h(&raw, crate::container::MAX_DEPTH, Some(h));
+    drop(raw);
+    STREAM_CODED.with(|c| {
+        let mut m = saved.unwrap();
+        m.insert(seg.pos, coded);
+        *c.borrow_mut() = Some(m);
+    });
 }
 
 /// A buffer holding at least this many `.xz` streams is a container of small blocks (a squashfs filesystem has tens
@@ -797,6 +821,12 @@ pub fn find(data: &[u8]) -> Vec<Seg> {
     find_r(data, false)
 }
 
+/// Like `find`, but encodes image segments (>= 1 MB) as they are discovered and drops their raw pixel buffers
+/// immediately, returning `(segs, precoded_by_pos)` so multi-GB texture containers never hold all raw pixels at once.
+pub fn find_streaming(data: &[u8]) -> (Vec<Seg>, std::collections::HashMap<usize, crate::container::Stream>) {
+    find_inner(data, false, true)
+}
+
 /// Does `data` start like a sloot archive or stream (settings header, packed settings or the bare format)?
 pub(crate) fn is_sloot(data: &[u8]) -> bool {
     data.starts_with(b"SLR") || data.starts_with(b"SLZ") || data.starts_with(b"SLT\x02")
@@ -804,12 +834,16 @@ pub(crate) fn is_sloot(data: &[u8]) -> bool {
 
 /// `report`: scanned bytes go to the progress line (the unwrapping stage of a folder archive).
 pub fn find_r(data: &[u8], report: bool) -> Vec<Seg> {
+    find_inner(data, report, false).0
+}
+
+fn find_inner(data: &[u8], report: bool, stream_imgs: bool) -> (Vec<Seg>, std::collections::HashMap<usize, crate::container::Stream>) {
     // a sloot archive is left as it is: what it holds is compressed (or encrypted) by sloot already
     if is_sloot(data) {
         if report {
             crate::progress::scanned(data.len() as u64);
         }
-        return Vec::new();
+        return (Vec::new(), std::collections::HashMap::new());
     }
     memo_clear();
     MEMO_ON.with(|m| m.set(data.len() < 512 << 10));
@@ -818,7 +852,7 @@ pub fn find_r(data: &[u8], report: bool) -> Vec<Seg> {
         if report {
             crate::progress::scanned(n as u64);
         }
-        v
+        (v, std::collections::HashMap::new())
     };
     // transforms of the whole file; the nested scan of the plain does the rest: MediaWiki dump (kind 22), tar
     // archive (36), class-coded word dictionary (19, large texts; knob dictionary), .NET metadata tables (18, in place)
@@ -841,12 +875,12 @@ pub fn find_r(data: &[u8], report: bool) -> Vec<Seg> {
     if code.is_empty() {
         code = crate::precomp::raster::elf_code_ranges(data);
     }
-    let mut segs = scan_all(data, &code, report);
+    let (mut segs, precoded) = scan_all(data, &code, report, stream_imgs);
     // PDF content streams with outlined text: glyph coordinates made relative (kind 35 wraps the segment)
     let cands: Vec<usize> = (0..segs.len()).filter(|&k| segs[k].hint.is_none() && segs[k].plain.len() >= 4096).collect();
     if !cands.is_empty() {
         let wrapped: Vec<Option<(Vec<u8>, Vec<u8>)>> =
-            crate::archive::par_map(cands.len(), crate::knobs::threads(), |j| {
+            crate::archive::par_map_work(cands.len(), crate::knobs::threads(), |j| {
                 let s = &segs[cands[j]];
                 crate::precomp::pdfpath::wrap(&s.plain, &s.recon)
             });
@@ -864,55 +898,95 @@ pub fn find_r(data: &[u8], report: bool) -> Vec<Seg> {
             s.recon = r;
         }
     }
-    segs
+    (segs, precoded)
 }
 
 /// The scan in parallel: workers scan 4 MB chunks, then the pieces are joined exactly as one pass would have made
 /// them. A scan position's outcome depends only on the position (not on what came before), so wherever the joined
 /// result arrives at a position a worker also visited, that worker's segments from there on are the same ones.
 #[allow(non_snake_case)]
-fn scan_all(data: &[u8], code: &[(usize, usize, u32, u8)], report: bool) -> Vec<Seg> {
+fn scan_all(data: &[u8], code: &[(usize, usize, u32, u8)], report: bool, stream_imgs: bool) -> (Vec<Seg>, std::collections::HashMap<usize, crate::container::Stream>) {
     let threads = crate::knobs::threads();
     // chunk size (exp 111): fixed 4 MB gave a 7.7 MB block of unwrapped PDF / zip contents two workers, and that
     // block's nested scan ran alone at the end of corpus/dev (14 s): n / (threads x 4), at least 256 KB. At most
     // 4 MB (exp 243): a 3 GB disk image gave chunks of 64 MB, about a minute each when they hold thousands of .xz
     // streams, and the last few ran alone. The join below gives the same segments for any chunk size.
-    scan_chunks(data, code, report, (data.len() / (threads * 4)).clamp(256 << 10, 4 << 20))
+    scan_chunks_s(data, code, report, (data.len() / (threads * 4)).clamp(256 << 10, 4 << 20), stream_imgs)
 }
 
-/// `scan_all` with the chunk size given.
+/// `scan_all` with the chunk size given (kept for tests).
 #[allow(non_snake_case)]
+#[cfg(test)]
 fn scan_chunks(data: &[u8], code: &[(usize, usize, u32, u8)], report: bool, CH: usize) -> Vec<Seg> {
+    scan_chunks_s(data, code, report, CH, false).0
+}
+
+#[allow(non_snake_case)]
+fn scan_chunks_s(data: &[u8], code: &[(usize, usize, u32, u8)], report: bool, CH: usize, stream_imgs: bool) -> (Vec<Seg>, std::collections::HashMap<usize, crate::container::Stream>) {
     let guard = ScanGuard::enter();
     let n = data.len();
     let threads = crate::knobs::threads();
     let mut out = Vec::new();
+    let mut coded_all = std::collections::HashMap::new();
     let nocap = crate::knobs::cfg().unpack_limit > 0 && crate::derive::mcr::chunks(data).is_some();
     let xz = small_xz(data);
+    let run_scan = |start: usize, stop: usize, o: &mut Vec<Seg>, rep: bool| -> (usize, std::collections::HashMap<usize, crate::container::Stream>) {
+        if stream_imgs {
+            STREAM_CODED.with(|c| *c.borrow_mut() = Some(std::collections::HashMap::new()));
+        }
+        let e = scan(data, code, start, stop, o, rep, (nocap, xz));
+        let map = if stream_imgs { STREAM_CODED.with(|c| c.borrow_mut().take()).unwrap_or_default() } else { std::collections::HashMap::new() };
+        (e, map)
+    };
     if n < 2 * CH || threads < 2 {
-        scan(data, code, 0, n, &mut out, report, (nocap, xz));
-        return out;
+        let (_, map) = run_scan(0, n, &mut out, report);
+        return (out, map);
     }
-    let chunks = n.div_ceil(CH);
-    let mut res: Vec<(Vec<Seg>, usize)> = crate::archive::par_map(chunks, threads, |k| {
+    // Check offset 0 first: whole-file formats (multi-frame zstd / .blend, sqlite, mp4, flac, tiff, standalone .lzma,
+    // utf16, eol) cover all or nearly all of `data`. Handling `0..1` before fanning out prevents parallel chunk workers
+    // from scanning inside that segment (e.g. 189 inner zstd frames + CM trials in a 155 MB .blend) only to discard
+    // all of their work.
+    let (head, map0) = guard.work(|| run_scan(0, 1, &mut out, report));
+    coded_all.extend(map0);
+    if head + 8 > n {
+        return (out, coded_all);
+    }
+    let rem = n - head;
+    if rem < 2 * CH {
+        let (_, map1) = guard.work(|| run_scan(head, n, &mut out, report));
+        coded_all.extend(map1);
+        return (out, coded_all);
+    }
+    let chunks = rem.div_ceil(CH);
+    let mut res: Vec<(Vec<Seg>, usize, std::collections::HashMap<usize, crate::container::Stream>)> = crate::archive::par_map_work(chunks, threads, |k| {
         let mut o = Vec::new();
-        let e = guard.work(|| scan(data, code, k * CH, ((k + 1) * CH).min(n), &mut o, report, (nocap, xz)));
-        (o, e)
+        let s = head + k * CH;
+        let (e, map) = guard.work(|| run_scan(s, (s + CH).min(n), &mut o, report));
+        (o, e, map)
     });
-    let mut i = 0;
+    let mut i = head;
     while i + 8 <= n {
-        let j = i / CH;
+        let j = (i - head) / CH;
         let visited = i < res[j].1 && !res[j].0.iter().any(|s| s.pos < i && i < s.pos + s.clen);
         if visited {
-            let (segs, end) = std::mem::take(&mut res[j]);
-            out.extend(segs.into_iter().filter(|s| s.pos >= i));
+            let (segs, end, mut map) = std::mem::take(&mut res[j]);
+            for s in segs {
+                if s.pos >= i {
+                    if let Some(c) = map.remove(&s.pos) {
+                        coded_all.insert(s.pos, c);
+                    }
+                    out.push(s);
+                }
+            }
             i = end;
         } else {
             // inside something a worker started mid-way took for a segment: step on until the two agree again
-            i = scan(data, code, i, i + 1, &mut out, false, (nocap, xz));
+            let (next_i, map) = run_scan(i, i + 1, &mut out, false);
+            coded_all.extend(map);
+            i = next_i;
         }
     }
-    out
+    (out, coded_all)
 }
 
 /// One pass over data[start..], until the position reaches `stop` (a segment may end beyond it). Returns the end
@@ -929,6 +1003,7 @@ fn scan(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, stop: usi
     // a segment's buffers keep only what they hold: a reader that sized one from the data after it would otherwise
     // keep that reservation for as long as the segment lives (sloot-lab: ~450 MB per bitcode member, 180 GB)
     for s in &mut out[before..] {
+        stream_img(s);
         if s.plain.capacity() > s.plain.len() + (s.plain.len() >> 3) + 4096 {
             s.plain.shrink_to_fit();
         }
@@ -1121,6 +1196,7 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
         // bzip2 stream from the reference encoder (kind 29): the analysis re-encodes and compares
         if slow && w[0] == b'B' && w[1] == b'Z' && w[2] == b'h' {
             if let Some((used, plain, recon)) = crate::precomp::bz2::analyse(w) {
+                record_rebuilt(&plain, &recon, &w[..used]);
                 out.push(Seg { pos: i, clen: used, plain, recon, hint: None });
                 i += used;
                 continue;
@@ -1150,7 +1226,7 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
         // HDF5 (Substance Painter projects): chunked datasets gathered (kind 32)
         if w[0] == 0x89 && w[1..8] == *b"HDF\r\n\x1a\n" {
             if let Some((plain, recon)) = crate::precomp::hdf5::analyse(w) {
-                if rebuild(&plain, &recon).map(|b| b == w).unwrap_or(false) {
+                if crate::precomp::hdf5::verify(w, &plain, &recon) {
                     out.push(Seg { pos: i, clen: w.len(), plain, recon, hint: None });
                     i = n;
                     continue;
@@ -1160,6 +1236,7 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
         // LLVM bitcode (Rust LTO rlibs): bit-packed records -> byte-aligned values (kind 34)
         if w[0] == b'B' && w[1] == b'C' && w[2] == 0xC0 && w[3] == 0xDE {
             if let Some((off, len, plain, recon)) = crate::precomp::bitcode::analyse(w) {
+                record_rebuilt(&plain, &recon, &w[off..off + len]);
                 out.push(Seg { pos: i + off, clen: len, plain, recon, hint: None });
                 i += off + len;
                 continue;
@@ -1168,7 +1245,9 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
         // LZ4 behind a Qt QVariantMap header (Substance textures, kind 33)
         if w[0] == 0 && w[1] == 0 && w[2] == 0 && (2..=40).contains(&w[3]) && w[4] == 0 && w[5] == 0 && w[6] == 0 && w.len() > 9 && w[8] == 0 {
             if let Some((off, len, plain, recon, hint)) = crate::precomp::qtlz4::analyse(w) {
+                record_rebuilt(&plain, &recon, &w[off..off + len]);
                 out.push(Seg { pos: i + off, clen: len, plain, recon, hint });
+                stream_img(out.last_mut().unwrap());
                 i += off + len;
                 continue;
             }
@@ -1189,6 +1268,9 @@ fn scan_capped(data: &[u8], ranges: &[(usize, usize, u32, u8)], start: usize, st
             if !segs.is_empty() {
                 let mut end = i;
                 for mut s in segs {
+                    if s.recon.first() == Some(&31) {
+                        record_rebuilt(&s.plain, &s.recon, &w[s.pos..s.pos + s.clen]);
+                    }
                     s.pos += i;
                     end = s.pos + s.clen;
                     out.push(s);

@@ -132,13 +132,12 @@ pub fn analyse(w: &[u8]) -> Option<(usize, usize, Vec<u8>, Vec<u8>, Option<(u32,
     };
     let block = w.get(p..p.checked_add(len)?)?;
     let plain = crate::precomp::lz4::decompress(block, raw)?;
-    let v = (0..crate::precomp::lz4::VARIANTS).find(|&v| crate::precomp::lz4::compress(&plain, v) == block)?;
+    let v = (0..crate::precomp::lz4::VARIANTS).find(|&v| crate::precomp::lz4::matches(&plain, v, block))?;
     let mut recon = vec![33, v];
     match layout(&h) {
         Some((1, ch)) => return Some((p, len, plain, recon, Some(((h.width * ch) as u32, ch as u8)))),
         Some((2, ch)) => {
-            // (checked: the planes must give these pixels back)
-            if let Some(planes) = crate::precomp::px16::forward(&plain, h.width, ch).filter(|q| crate::precomp::px16::inverse(q, h.width, ch).as_deref() == Some(&plain[..])) {
+            if let Some(planes) = crate::precomp::px16::forward(&plain, h.width, ch) {
                 recon.extend_from_slice(&[1, ch as u8]);
                 crate::container::put_var(&mut recon, h.width as u64);
                 return Some((p, len, planes, recon, None));

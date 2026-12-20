@@ -376,6 +376,12 @@ pub fn transform(t: &[u8]) -> Bw {
     u[0] = t[n - 1];
     let (mut o, mut idx) = (1usize, 0u32);
     for (i, &s) in sa.iter().enumerate() {
+        if i + 16 < n {
+            let ps = unsafe { *sa.get_unchecked(i + 16) } as usize;
+            if ps != 0 {
+                crate::cm::prefetch(unsafe { t.as_ptr().add(ps - 1) });
+            }
+        }
         let s = s as usize;
         if s & r_mask == 0 {
             samples[s >> r_shift] = (i + 1) as u32;
@@ -392,23 +398,29 @@ pub fn transform(t: &[u8]) -> Bw {
 
 /// Inverse: the LF mapping built on every core (per-chunk byte counts), then every sample walks back to the one
 /// before it on its own thread.
-pub fn untransform(u: &[u8], idx: u32, r: usize, samples: &[u32]) -> Result<Vec<u8>, String> {
+fn untransform_t(u: &[u8], idx: u32, r: usize, samples: &[u32], t: usize) -> Result<Vec<u8>, String> {
     let n = u.len();
     let p = idx as usize;
     if n < 2 || p == 0 || p > n || r == 0 || samples.len() != (n - 1) / r + 1 || samples[0] != idx || samples.iter().any(|&x| x as usize > n) {
         return Err("damaged BWT block".into());
     }
     // L(row): rows 0..p-1 -> u[row], row p = marker, rows p+1..=n -> u[row-1]
-    let l = |row: usize| if row < p { u[row] } else { u[row - 1] };
     let rows = n + 1;
-    let t = crate::knobs::threads().max(1);
+    let t = t.max(1);
     let per = rows.div_ceil(t);
     let chunks: Vec<(usize, usize)> = (0..t).map(|k| (k * per, ((k + 1) * per).min(rows))).filter(|c| c.0 < c.1).collect();
     let hist: Vec<[u32; 256]> = crate::archive::par_map(chunks.len(), t, |k| {
+        let (a, b) = chunks[k];
         let mut h = [0u32; 256];
-        for row in chunks[k].0..chunks[k].1 {
-            if row != p {
-                h[l(row) as usize] += 1;
+        if a < p {
+            for &ch in &u[a..b.min(p)] {
+                h[ch as usize] += 1;
+            }
+        }
+        if b > p + 1 {
+            let s = a.max(p + 1) - 1;
+            for &ch in &u[s..b - 1] {
+                h[ch as usize] += 1;
             }
         }
         h
@@ -441,29 +453,38 @@ pub fn untransform(u: &[u8], idx: u32, r: usize, samples: &[u32]) -> Result<Vec<
             for ((a, part), st) in parts.into_iter().zip(starts) {
                 sc.spawn(move || {
                     let mut st = st;
-                    for (k, v) in part.iter_mut().enumerate() {
-                        let row = a + k;
-                        if row != p {
-                            let ch = l(row) as usize;
-                            *v = st[ch];
-                            st[ch] += 1;
+                    let b = a + part.len();
+                    if a < p {
+                        let hi = b.min(p);
+                        for (v, &ch) in part[..hi - a].iter_mut().zip(&u[a..hi]) {
+                            let c = ch as usize;
+                            *v = st[c];
+                            st[c] += 1;
+                        }
+                    }
+                    if b > p + 1 {
+                        let lo = a.max(p + 1);
+                        for (v, &ch) in part[lo - a..].iter_mut().zip(&u[lo - 1..b - 1]) {
+                            let c = ch as usize;
+                            *v = st[c];
+                            st[c] += 1;
                         }
                     }
                 });
             }
         });
     }
-    // segment k = text [k*r, min((k+1)*r, n)): walk 4 segments in lockstep per worker to expose DRAM MLP
+    // segment k = text [k*r, min((k+1)*r, n)): walk 8 segments in lockstep per worker to expose DRAM MLP
     let ns = samples.len();
     let lf = &lf;
-    let groups = ns.div_ceil(4);
+    let groups = ns.div_ceil(8);
     let seg_groups: Vec<Result<Vec<u8>, String>> = crate::archive::par_map(groups, t, |g| {
-        let k0 = g * 4;
-        let cnt = (ns - k0).min(4);
-        let mut a = [0usize; 4];
-        let mut e = [0usize; 4];
-        let mut row = [0usize; 4];
-        let mut rem = [0usize; 4];
+        let k0 = g * 8;
+        let cnt = (ns - k0).min(8);
+        let mut a = [0usize; 8];
+        let mut e = [0usize; 8];
+        let mut row = [0usize; 8];
+        let mut rem = [0usize; 8];
         let mut tot = 0usize;
         for m in 0..cnt {
             let k = k0 + m;
@@ -474,29 +495,33 @@ pub fn untransform(u: &[u8], idx: u32, r: usize, samples: &[u32]) -> Result<Vec<
             row[m] = if e[m] < n { samples[k + 1] as usize } else { 0 };
         }
         let mut out = vec![0u8; tot];
-        let mut off = [0usize; 4];
+        let mut off = [0usize; 8];
         for m in 1..cnt {
             off[m] = off[m - 1] + rem[m - 1];
         }
-        if cnt == 4 && rem[0] == rem[1] && rem[1] == rem[2] && rem[2] == rem[3] {
+        if cnt == 8 && rem[..8].iter().all(|&x| x == rem[0]) {
             let len = rem[0];
-            let (mut r0, mut r1, mut r2, mut r3) = (row[0], row[1], row[2], row[3]);
-            let (o0, o1, o2, o3) = (off[0], off[1], off[2], off[3]);
+            let mut rr = row;
+            let op = out.as_mut_ptr();
+            let up = u.as_ptr();
+            let lfp = lf.as_ptr();
             for j in (0..len).rev() {
-                if r0 == p || r1 == p || r2 == p || r3 == p {
-                    return Err("damaged BWT block".to_string());
+                for m in 0..8 {
+                    let rc = rr[m];
+                    if rc == p {
+                        return Err("damaged BWT block".to_string());
+                    }
+                    unsafe {
+                        *op.add(off[m] + j) = *up.add(rc - (rc > p) as usize);
+                        rr[m] = *lfp.add(rc) as usize;
+                    }
                 }
-                out[o0 + j] = l(r0);
-                out[o1 + j] = l(r1);
-                out[o2 + j] = l(r2);
-                out[o3 + j] = l(r3);
-                r0 = unsafe { *lf.get_unchecked(r0) } as usize;
-                r1 = unsafe { *lf.get_unchecked(r1) } as usize;
-                r2 = unsafe { *lf.get_unchecked(r2) } as usize;
-                r3 = unsafe { *lf.get_unchecked(r3) } as usize;
             }
-            row = [r0, r1, r2, r3];
+            row = rr;
         } else {
+            let op = out.as_mut_ptr();
+            let up = u.as_ptr();
+            let lfp = lf.as_ptr();
             for m in 0..cnt {
                 let mut r_cur = row[m];
                 let om = off[m];
@@ -504,8 +529,10 @@ pub fn untransform(u: &[u8], idx: u32, r: usize, samples: &[u32]) -> Result<Vec<
                     if r_cur == p {
                         return Err("damaged BWT block".to_string());
                     }
-                    out[om + j] = l(r_cur);
-                    r_cur = unsafe { *lf.get_unchecked(r_cur) } as usize;
+                    unsafe {
+                        *op.add(om + j) = *up.add(r_cur - (r_cur > p) as usize);
+                        r_cur = *lfp.add(r_cur) as usize;
+                    }
                 }
                 row[m] = r_cur;
             }
@@ -640,11 +667,12 @@ pub fn decompress(params: &[u8], payload: &[u8], len: usize) -> Result<Vec<u8>, 
         strs[s.0].extend_from_slice(&u);
     }
     let weights: Vec<u64> = blocks.iter().map(|b| b.0 as u64 * 6 + (1 << 20)).collect();
+    let t_each = (crate::knobs::threads() / blocks.len().max(1)).max(1);
     let parts: Vec<Result<Vec<u8>, String>> = crate::archive::par_map_mem(&weights, |k| {
         if blocks[k].0 < 2 {
             Ok(strs[k].clone())
         } else {
-            untransform(&strs[k], blocks[k].1, blocks[k].2, &blocks[k].3)
+            untransform_t(&strs[k], blocks[k].1, blocks[k].2, &blocks[k].3, t_each)
         }
     });
     let mut out = Vec::with_capacity(crate::container::cap(len as u64));

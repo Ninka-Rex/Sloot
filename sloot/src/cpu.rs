@@ -201,6 +201,7 @@ fn control(s: &str, l: Layout, all: u64) {
                 "low" => 1,
                 _ => 0,
             }),
+            "profile" => crate::knobs::set_live_profile(v.trim()),
             "cores" => {
                 let mut m = cores_mask(v, l, all);
                 // (a thread count stays: `limit_threads`)

@@ -21,6 +21,7 @@ pub(crate) struct TextX {
     pub mask2: u32,      // character types of the current word / gap, one byte each
     pub itok: Vec<u16>,  // [hash(token prefix)] -> last two bytes that followed it
     pub cur: u32,        // current token prefix (word or gap)
+    pub cur_i: usize,    // cached index into `itok` for `cur`
     pub htok: u32,       // itok[cur]
 }
 
@@ -62,6 +63,7 @@ impl TextX {
             mask2: 0,
             itok: vec![0; 1 << TB],
             cur: 0,
+            cur_i: (hash3(0, 0x7e, 0) >> (32 - TB)) as usize,
             htok: 0,
         }
     }
@@ -70,10 +72,12 @@ impl TextX {
     pub fn update(&mut self, b: u8, buf: &[u8], tok0: u32, gap0: u32, in_tok: bool) {
         let pos = buf.len();
         // indirect: the byte that followed the previous token prefix
-        let i = (hash3(self.cur, 0x7e, 0) >> (32 - TB)) as usize;
+        let i = self.cur_i;
         self.itok[i] = self.itok[i] << 8 | b as u16;
         self.cur = if in_tok { tok0 } else { gap0 ^ 0x5555 };
-        self.htok = self.itok[(hash3(self.cur, 0x7e, 0) >> (32 - TB)) as usize] as u32;
+        let ni = (hash3(self.cur, 0x7e, 0) >> (32 - TB)) as usize;
+        self.cur_i = ni;
+        self.htok = self.itok[ni] as u32;
         // lines
         if b == b'\n' {
             self.nl = [pos, self.nl[0], self.nl[1], self.nl[2]];
@@ -135,6 +139,6 @@ impl TextX {
 
 impl crate::cm::snap::Snap for TextX {
     fn snap(&mut self, s: &mut crate::cm::snap::Snapper) {
-        crate::snap_fields!(self, s, nl, lh0, lh1, lmatch, first, text0, w, wlen, wpos, wchk, dist, f4, mask2, itok, cur, htok);
+        crate::snap_fields!(self, s, nl, lh0, lh1, lmatch, first, text0, w, wlen, wpos, wchk, dist, f4, mask2, itok, cur, cur_i, htok);
     }
 }

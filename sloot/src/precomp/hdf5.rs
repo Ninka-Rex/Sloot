@@ -68,13 +68,38 @@ fn leaf(d: &[u8], p: usize) -> Option<Leaf> {
 /// The chunk chains of an HDF5 file: per dataset, (address, size) in logical order.
 fn chains(d: &[u8]) -> Vec<Vec<(usize, usize)>> {
     let mut leaves = std::collections::HashMap::new();
-    let mut p = 0;
-    while let Some(k) = d[p..].windows(4).position(|w| w == b"TREE") {
-        let at = p + k;
-        if let Some(l) = leaf(d, at) {
-            leaves.insert(at as u64, l);
+    let threads = crate::knobs::threads().max(1);
+    if threads > 1 && d.len() >= 16 << 20 {
+        let target = (threads * 2).max(2);
+        let csz = d.len().div_ceil(target);
+        let nc = d.len().div_ceil(csz);
+        let parts: Vec<Vec<(u64, Leaf)>> = crate::archive::par_map_work(nc, threads.min(nc), |ci| {
+            let lo = ci * csz;
+            let stop = (lo + csz).min(d.len());
+            let hi = (stop + 3).min(d.len());
+            let mut local = Vec::new();
+            for rel in memchr::memmem::find_iter(&d[lo..hi], b"TREE") {
+                let at = lo + rel;
+                if at >= stop {
+                    break;
+                }
+                if let Some(l) = leaf(d, at) {
+                    local.push((at as u64, l));
+                }
+            }
+            local
+        });
+        for part in parts {
+            for (at, l) in part {
+                leaves.insert(at, l);
+            }
         }
-        p = at + 4;
+    } else {
+        for at in memchr::memmem::find_iter(d, b"TREE") {
+            if let Some(l) = leaf(d, at) {
+                leaves.insert(at as u64, l);
+            }
+        }
     }
     let mut starts: Vec<u64> = leaves.iter().filter(|(_, l)| l.0 == UNDEF).map(|(&a, _)| a).collect();
     starts.sort_unstable();
@@ -95,15 +120,36 @@ fn chains(d: &[u8]) -> Vec<Vec<(usize, usize)>> {
     // overlapping chains: the longest is taken (a leftover from freed space is a shorter, older copy of part of a
     // dataset; taken in file order, such copies kept 27 % of a 763 MB project's chunks out, exp 350)
     all_chains.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
-    let mut taken: Vec<(usize, usize)> = Vec::new(); // every chunk so far (sorted), for the overlap test
+    let mut taken: Vec<(usize, usize)> = Vec::new(); // every chunk so far (sorted, non-overlapping)
     let mut kept = Vec::new();
     for (s, mine) in all_chains {
-        let mut all: Vec<(usize, usize)> = taken.iter().chain(mine.iter()).copied().collect();
-        all.sort_unstable();
-        if all.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
+        let mut sm = mine.clone();
+        sm.sort_unstable();
+        if sm.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
             continue;
         }
-        taken = all;
+        let overlaps = sm.iter().any(|&(a, sz)| {
+            let idx = taken.partition_point(|&(ta, _)| ta < a);
+            (idx > 0 && taken[idx - 1].0 + taken[idx - 1].1 > a) || (idx < taken.len() && a + sz > taken[idx].0)
+        });
+        if overlaps {
+            continue;
+        }
+        // merge two sorted non-overlapping slices in linear time
+        let mut merged = Vec::with_capacity(taken.len() + sm.len());
+        let (mut i, mut j) = (0, 0);
+        while i < taken.len() && j < sm.len() {
+            if taken[i].0 < sm[j].0 {
+                merged.push(taken[i]);
+                i += 1;
+            } else {
+                merged.push(sm[j]);
+                j += 1;
+            }
+        }
+        merged.extend_from_slice(&taken[i..]);
+        merged.extend_from_slice(&sm[j..]);
+        taken = merged;
         kept.push((s, mine));
     }
     // (in file order in the plain, as before)
@@ -156,6 +202,111 @@ pub fn rebuild(plain: &[u8], recon: &[u8]) -> Option<Vec<u8>> {
     let mut out = scatter(plain, recon)?;
     *out.first_mut()? = 0x89;
     Some(out)
+}
+
+/// Zero-allocation verification that `rebuild(plain, recon) == Some(orig.to_vec())`.
+/// Runs in parallel for large files, avoiding a second multi-GB allocation and scatter copy.
+pub fn verify(orig: &[u8], plain: &[u8], recon: &[u8]) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    if orig.len() != plain.len() || orig.first() != Some(&0x89) {
+        return false;
+    }
+    let Some(body) = recon.get(1..) else { return false };
+    let mut r = Rd::new(body);
+    let Ok(nc) = r.var() else { return false };
+    let nc = nc as usize;
+    let mut chunks = Vec::new();
+    let mut prev = 0i64;
+    let mut total = 0usize;
+    for _ in 0..nc.min(1 << 20) {
+        let Ok(n) = r.var() else { return false };
+        let n = n as usize;
+        for _ in 0..n.min(1 << 24) {
+            let (Ok(z), Ok(s)) = (r.var(), r.var()) else { return false };
+            let delta = (z >> 1) as i64 ^ -((z & 1) as i64);
+            let Some(a) = prev.checked_add(delta) else { return false };
+            let s = s as usize;
+            if a < 0 {
+                return false;
+            }
+            let Some(p2) = a.checked_add(s as i64) else { return false };
+            let Some(t2) = total.checked_add(s) else { return false };
+            chunks.push((a as usize, s));
+            prev = p2;
+            total = t2;
+        }
+    }
+    let Some(skel) = plain.len().checked_sub(total) else { return false };
+    // Build (orig_addr, size, plain_offset) for each chunk and validate bounds/non-overlap.
+    let mut q = skel;
+    let mut cmeta = Vec::with_capacity(chunks.len());
+    let mut sorted = Vec::with_capacity(chunks.len());
+    for (a, s) in chunks {
+        if a.checked_add(s).is_none_or(|e| e > orig.len()) {
+            return false;
+        }
+        cmeta.push((a, s, q));
+        sorted.push((a, s));
+        q += s;
+    }
+    sorted.sort_unstable();
+    let mut gaps = Vec::with_capacity(sorted.len() + 1);
+    let mut sp = 0usize;
+    let mut last = 0usize;
+    for (a, s) in sorted.into_iter().chain(std::iter::once((plain.len(), 0))) {
+        if a < last {
+            return false;
+        }
+        let gap = a - last;
+        if gap > 0 {
+            if sp.checked_add(gap).is_none_or(|e| e > skel) {
+                return false;
+            }
+            gaps.push((last, gap, sp));
+            sp += gap;
+        }
+        last = a + s;
+    }
+    if sp != skel {
+        return false;
+    }
+    let eq_at = |oa: usize, pa: usize, len: usize| -> bool {
+        if oa == 0 && len > 0 {
+            // `rebuild` always restores byte 0 to 0x89 (already checked against `orig[0]`).
+            orig[1..len] == plain[pa + 1..pa + len]
+        } else {
+            orig[oa..oa + len] == plain[pa..pa + len]
+        }
+    };
+    let threads = crate::knobs::threads().max(1);
+    if threads > 1 && orig.len() >= 16 << 20 && cmeta.len() >= 256 {
+        let ok = AtomicBool::new(true);
+        let target = (threads * 2).max(2);
+        let check_slice = |items: &[(usize, usize, usize)]| {
+            let csz = items.len().div_ceil(target);
+            let nc = items.len().div_ceil(csz);
+            crate::archive::par_map_work(nc, threads.min(nc), |ci| {
+                let lo = ci * csz;
+                let hi = (lo + csz).min(items.len());
+                for &(a, s, p) in &items[lo..hi] {
+                    if !ok.load(Relaxed) {
+                        break;
+                    }
+                    if !eq_at(a, p, s) {
+                        ok.store(false, Relaxed);
+                        break;
+                    }
+                }
+            });
+        };
+        check_slice(&cmeta);
+        if ok.load(Relaxed) {
+            check_slice(&gaps);
+        }
+        ok.load(Relaxed)
+    } else {
+        cmeta.iter().all(|&(a, s, p)| eq_at(a, p, s)) && gaps.iter().all(|&(a, s, p)| eq_at(a, p, s))
+    }
 }
 
 /// The chunks back at their addresses, the skeleton around them.
@@ -217,6 +368,17 @@ mod tests {
         assert_eq!(plain.len(), d.len());
         assert_eq!(&plain[145..175], &d[120..150]);
         assert_eq!(scatter(&plain, &recon).unwrap(), d);
+        let mut h = d.clone();
+        h[0] = 0x89;
+        let (mut hp, hr) = gather(&h, &cs);
+        hp[0] = 0;
+        assert!(verify(&h, &hp, &hr));
+        assert_eq!(rebuild(&hp, &hr).unwrap(), h);
+        hp[145] ^= 1;
+        assert!(!verify(&h, &hp, &hr));
+        hp[145] ^= 1;
+        h[0] = 0;
+        assert!(!verify(&h, &hp, &hr));
     }
 
     /// The plain does not start with the signature (so it is not taken for an HDF5 file again), and the

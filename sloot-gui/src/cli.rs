@@ -650,10 +650,12 @@ pub struct Job {
     ask: PathBuf,
     /// The box "Do this for all files that cannot be read" in the question.
     ask_all: bool,
-    /// Priority chosen in the window: 0 normal, 1 low, 2 lowest (Background runs at 2 without changing it).
+    /// Priority chosen in the window: 0 normal, 1 low, 2 lowest.
     pub prio: u8,
     /// Cores chosen in the window: `all`, `p`, `e`, `lpe`, or `all:N`.
     pub cores: String,
+    /// Live compression profile for `Create` jobs (changed via `SLOOT_CONTROL` for upcoming blocks).
+    pub profile: Option<String>,
     /// No Working window: it waited in the queue. The Jobs window and the status bar show it.
     pub hidden: bool,
     /// Jobs already on screen when this one started: its window opens that many steps down and right of the others.
@@ -1364,6 +1366,9 @@ impl Job {
             _ => low_priority as u8,
         };
         let cores = env("SLOOT_CORES").unwrap_or_else(|| "all".into());
+        let profile = matches!(tag, JobTag::Create(..))
+            .then(|| cmd.args.windows(2).find_map(|w| (w[0] == "-p").then(|| w[1].to_string_lossy().into_owned())))
+            .flatten();
         Job {
             id,
             ctx: ctx.clone(),
@@ -1374,6 +1379,7 @@ impl Job {
             ask_all: false,
             prio,
             cores,
+            profile,
             hidden: false,
             stack: 0,
             title,
@@ -1439,6 +1445,7 @@ impl Job {
         self.ask = std::env::temp_dir().join(format!("sloot-gui-{}-job{}.ask", std::process::id(), step));
         self.title = title;
         self.tag = tag;
+        self.profile = None;
         self.handled = false;
         self.close_req = false;
         self.cancel_ask = false;
@@ -1617,16 +1624,20 @@ impl Job {
         });
     }
 
-    /// The priority sloot runs at now: Background runs at the lowest.
+    /// The priority sloot runs at now.
     fn effective_prio(&self) -> u8 {
-        if self.background { 2 } else { self.prio }
+        self.prio
     }
 
-    /// Tell sloot the priority and cores (it reads the file twice a second; see sloot's cpu.rs). The priority is
-    /// also set from here, for sloot programs older than the file.
+    /// Tell sloot the priority, cores, and (for compression jobs) live profile (it reads the file twice a second;
+    /// see sloot's cpu.rs). The priority is also set from here, for sloot programs older than the file.
     fn write_control(&self) {
         let p = ["normal", "low", "idle"][self.effective_prio().min(2) as usize];
-        let _ = std::fs::write(&self.control, format!("priority={p}\ncores={}\n", self.cores));
+        let mut text = format!("priority={p}\ncores={}\n", self.cores);
+        if let Some(prof) = &self.profile {
+            text.push_str(&format!("profile={prof}\n"));
+        }
+        let _ = std::fs::write(&self.control, text);
         if let Some(c) = lock(&self.child).as_ref() {
             crate::procctl::priority(c, self.effective_prio());
         }
@@ -1644,6 +1655,14 @@ impl Job {
     pub fn set_cores(&mut self, c: &str) {
         if self.cores != c {
             self.cores = c.to_string();
+            self.eta.on_speed_change(self.working());
+            self.write_control();
+        }
+    }
+
+    pub fn set_profile(&mut self, p: &str) {
+        if self.profile.as_deref() != Some(p) {
+            self.profile = Some(p.to_string());
             self.eta.on_speed_change(self.working());
             self.write_control();
         }
@@ -1688,18 +1707,12 @@ impl Job {
         self.background || self.aside
     }
 
-    /// Hide the window and drop the process to idle priority, or bring both back.
+    /// Hide the progress window to the status bar, or bring it back (without overriding the chosen priority).
     pub fn set_background(&mut self, on: bool) {
-        if self.background != on {
-            self.background = on;
-            self.eta.on_speed_change(self.working());
-        }
+        self.background = on;
         if !on {
             self.hidden = false;
             self.aside = false;
-        }
-        if self.pending.is_none() {
-            self.write_control();
         }
     }
 
@@ -1772,8 +1785,9 @@ impl Job {
     }
 
     /// The Working window: its own window over the main one (not drawn while in the background). Returns true when
-    /// the user closes it after the end.
-    pub fn window(&mut self, ctx: &egui::Context, me: &JobRef) -> bool {
+    /// the user closes it after the end. When `quiet_done` is true (other jobs are still active or the Jobs window is
+    /// open), a backgrounded job that finishes cleanly stays in the Jobs window instead of popping up over other work.
+    pub fn window(&mut self, ctx: &egui::Context, me: &JobRef, quiet_done: bool) -> bool {
         // a question (a file that cannot be read) needs an answer: its window comes back, from the queue or the
         // background
         if (self.hidden || self.behind()) && lock(&self.shared).question.is_some() {
@@ -1788,7 +1802,16 @@ impl Job {
             return std::mem::take(&mut self.close_req);
         }
         if self.behind() {
-            if self.finish().is_some() {
+            if let Some(f) = self.finish() {
+                let clean = f.ok && !f.cancelled && {
+                    let s = lock(&self.shared);
+                    s.skipped.is_empty() && s.left_out.is_empty()
+                };
+                if quiet_done && clean {
+                    self.hidden = true;
+                    (self.background, self.aside) = (false, false);
+                    return false;
+                }
                 (self.background, self.aside) = (false, false); // the result is shown
             } else {
                 ctx.request_repaint_after(Duration::from_millis(500));
@@ -1887,7 +1910,8 @@ impl Job {
                 }
             }
         }
-        let (mut prio, mut cores) = (None, None);
+        let (mut prio, mut cores, mut profile) = (None, None, None);
+        let tip = if self.profile.is_some() { "Priority, cores, and profile" } else { "Priority and cores" };
         ui.menu_button("⏷", |ui| {
             // side by side, not one above the other: the progress window is short, and a popup cannot go past it
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -1914,15 +1938,37 @@ impl Job {
                         }
                     }
                 });
+                if let Some(cur) = self.profile.as_deref() {
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("Profile").weak())
+                            .on_hover_text("Compression profile for upcoming blocks (blocks already coding finish as they started)");
+                        for &(k, n) in &[
+                            ("fastest", "Fastest"),
+                            ("fast", "Fast"),
+                            ("normal", "Normal"),
+                            ("medium", "Medium"),
+                            ("high", "High"),
+                            ("ultra", "Ultra"),
+                        ] {
+                            if ui.radio(cur == k, n).clicked() {
+                                profile = Some(k.to_string());
+                            }
+                        }
+                    });
+                }
             });
         })
         .response
-        .on_hover_text("Priority and cores");
+        .on_hover_text(tip);
         if let Some(k) = prio {
             self.set_prio(k);
         }
         if let Some(k) = cores {
             self.set_cores(&k);
+        }
+        if let Some(k) = profile {
+            self.set_profile(&k);
         }
     }
 
@@ -1974,10 +2020,7 @@ impl Job {
                     (activity.clone(), phase.replace("; ", ", "))
                 };
                 let tip = format!("{l1}\n{l2}");
-                let mut t1 = egui::RichText::new(if l1.is_empty() { " " } else { &l1 }).small();
-                if warm.is_some() {
-                    t1 = t1.strong().color(style::accent(ui));
-                }
+                let t1 = egui::RichText::new(if l1.is_empty() { " " } else { &l1 }).small();
                 ui.add(egui::Label::new(t1).truncate()).on_hover_text(&tip);
                 ui.add(egui::Label::new(egui::RichText::new(if l2.is_empty() { " " } else { &l2 }).small().weak()).truncate()).on_hover_text(&tip);
                 ui.add_space(6.0);
@@ -2029,7 +2072,7 @@ impl Job {
                         // Background and its arrow (priority and cores), side by side as one control
                         ui.scope(|ui| {
                             ui.spacing_mut().item_spacing.x = 1.0;
-                            if ui.button("Background").on_hover_text("Hide this window and run at the lowest priority; the progress stays in the main window's status bar").clicked() {
+                            if ui.button("Background").on_hover_text("Hide this window; progress stays in the main window's status bar").clicked() {
                                 self.set_background(true);
                             }
                             self.speed_menu(ui);

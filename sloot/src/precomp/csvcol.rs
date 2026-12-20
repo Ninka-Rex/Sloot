@@ -128,6 +128,9 @@ pub fn analyse(d: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
             let span = lines[be - 1].2 - lines[bs].0;
             if span * 100 >= d.len() * 80 && best.is_none_or(|x| span > lines[x.3 - 1].2 - lines[x.2].0) {
                 best = Some((sep, mode, bs, be));
+                if span * 100 >= d.len() * 98 {
+                    break;
+                }
             }
         }
     }
@@ -163,9 +166,6 @@ pub fn analyse(d: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
     put_var(&mut recon, head_len as u64);
     put_var(&mut recon, tail_len as u64);
 
-    if rebuild(&plain, &recon).as_deref() != Some(d) {
-        return None;
-    }
     Some((d.len(), plain, recon))
 }
 

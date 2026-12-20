@@ -268,9 +268,6 @@ impl Predictor {
             } };
         let h = hash3(a, b, k as u32 + 1);
         let x = if self.big { hash3(b ^ 0x5851_F42D, a, k as u32 + 0x4D) } else { 0 };
-        self.ht.prefetch(h, x);
-        let ri = (h as usize ^ (x as usize) << 20) & self.rmask;
-        prefetch(self.rh[ri..].as_ptr() as *const u8);
         (h, x)
     }
 
@@ -279,6 +276,7 @@ impl Predictor {
         let nc = self.ctxs.len();
         let mut nh = [0u32; NCMAX];
         let mut nx = [0u32; NCMAX];
+        let mut nri = [0usize; NCMAX];
         let mut ic = [(0u32, 0u32); NCMAX];
         let mut f16: Option<u32> = None; // last punctuation within 64 bytes
         let mut f20: Option<u32> = None; // wiki markup state, shared by the feature contexts that use it
@@ -295,14 +293,30 @@ impl Predictor {
             self.isel = sel;
             self.ipred = ap;
         }
+        let gang = self.ht.is_gang();
+        let rmask = self.rmask;
+        let rhp = self.rh.as_ptr();
+        let has_buf = !self.buf.is_empty();
+        // Prefetch old rh[ori] entries before ctx_hash so DRAM latency overlaps hashing
+        if has_buf {
+            for i in 0..nc {
+                let ori = (self.hctx[i] as usize ^ (self.hx[i] as usize) << 20) & rmask;
+                prefetch(rhp.wrapping_add(ori) as *const u8);
+            }
+        }
         for i in 0..nc {
             (nh[i], nx[i]) = self.ctx_hash(i, &ic, &mut f16, &mut f20);
-            self.ht.prefetch_pend(i);
+            self.ht.prefetch(nh[i], nx[i]);
+            let ri = (nh[i] as usize ^ (nx[i] as usize) << 20) & rmask;
+            nri[i] = ri;
+            prefetch(rhp.wrapping_add(ri) as *const u8);
+            if !gang {
+                self.ht.prefetch_pend(i);
+            }
         }
         // remember the byte just seen in each previous context (run model)
-        if !self.buf.is_empty() {
+        if has_buf {
             let b = c4 & 0xff;
-            let rmask = self.rmask;
             debug_assert!(rmask < self.rh.len());
             for i in 0..nc {
                 let h = self.hctx[i];
@@ -323,14 +337,12 @@ impl Predictor {
                 *cell = ne as u64 | (hv as u64) << 32;
             }
         }
-        let rmask = self.rmask;
-        debug_assert!(rmask < self.rh.len());
         for i in 0..nc {
             let h = nh[i];
             self.hctx[i] = h;
             self.hx[i] = nx[i];
             self.slot[i] = self.ht.find_i(h, nx[i], i);
-            let ri = (h as usize ^ (nx[i] as usize) << 20) & rmask;
+            let ri = nri[i];
             // SAFETY: ri <= rmask < self.rh.len()
             let pair = unsafe { *self.rh.get_unchecked(ri) };
             let e = pair as u32;

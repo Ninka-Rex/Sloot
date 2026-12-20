@@ -41,6 +41,29 @@ pub struct Mixer {
 /// 16-bit mode: a weight set whose |error| (12-bit) is at most this is not updated.
 const ELIM: i32 = 32;
 
+/// Precomputed `ceil(2^64 / d)` for `d in 2..=512`: replaces per-bit 64-bit integer division `e / nx`
+/// in `Mixer::mix_k` and `Mixer::mix16` bit-for-bit for all `0 <= e < 2^55`.
+static NX_INV: [u64; 513] = {
+    let mut t = [0u64; 513];
+    let mut d = 2usize;
+    while d <= 512 {
+        t[d] = (1u128 << 64).div_ceil(d as u128) as u64;
+        d += 1;
+    }
+    t
+};
+
+#[inline(always)]
+fn div_nx(e: i64, nx: usize) -> i64 {
+    if nx <= 1 {
+        e
+    } else if e >= 0 && nx < NX_INV.len() && (e as u64) < (1u64 << 55) {
+        ((e as u128 * unsafe { *NX_INV.get_unchecked(nx) } as u128) >> 64) as i64
+    } else {
+        e / nx as i64
+    }
+}
+
 /// Precomputed `ceil(2^32 / (16 + c))` for `c < 4096`: replaces 19-24 64-bit integer divisions per bit
 /// in `Mixer::update16` bit-for-bit for all `num <= 65536`.
 static RSB_INV: [u64; 4096] = {
@@ -244,7 +267,7 @@ impl Mixer {
         let x = &self.x[..len];
         if self.nlms > 0 {
             let e = super::simd::dot_i32_i64_k::<V>(x, x);
-            self.energy = e / nx.max(1) as i64;
+            self.energy = div_nx(e, nx);
         }
         let n = self.row.len();
         let mut i = 0;
@@ -272,7 +295,7 @@ impl Mixer {
     fn mix16<const V: bool>(&mut self) {
         let nx = self.nx;
         let e = super::simd::pack_energy16_k::<V>(&self.x[..nx], &mut self.x16);
-        self.energy = e / nx.max(1) as i64;
+        self.energy = div_nx(e, nx);
         let rl = self.rl;
         let n = self.row.len();
         let mut i = 0;
@@ -304,7 +327,11 @@ impl Mixer {
     /// The NLMS step scale (16.16): typical energy ~ nlms, so the base rates keep their meaning.
     #[inline(always)]
     fn step_scale(&self) -> i64 {
-        ((self.nlms << 16) / (self.energy + self.nlms_d)).min(16 << 16)
+        let d = self.energy + self.nlms_d;
+        if d <= (self.nlms >> 4) {
+            return 16 << 16;
+        }
+        (self.nlms << 16) / d
     }
 
     #[inline(always)]
@@ -416,5 +443,19 @@ impl Mixer {
 impl crate::cm::snap::Snap for Mixer {
     fn snap(&mut self, s: &mut crate::cm::snap::Snapper) {
         crate::snap_fields!(self, s, n, x, nx, w, sel_off, row, row_idx, pr, out, lr, lrb, nlms, nlms_d, energy, q16, sel, rl, w16, x16, rsb, cnt);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn div_nx_matches_exact_division() {
+        for nx in [1usize, 2, 3, 7, 16, 24, 63, 64, 127, 255, 511, 512] {
+            for &e in &[0i64, 1, nx as i64 - 1, nx as i64, nx as i64 + 1, 123_456_789, 550_000_000_000, (1i64 << 54) + 17] {
+                assert_eq!(div_nx(e, nx), e / nx as i64, "mismatch e={e} nx={nx}");
+            }
+        }
     }
 }

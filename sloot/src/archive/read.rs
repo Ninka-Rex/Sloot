@@ -173,19 +173,61 @@ fn disk_name(c: &str, windows: bool) -> String {
     s
 }
 
+/// Shorten one path component to at most `max_bytes` UTF-8 bytes (preserving a short file extension and optional
+/// collision `suffix` like `" (2)"`), cutting only at UTF-8 char boundaries.
+fn shorten_component(s: &str, max_bytes: usize, suffix: &str) -> String {
+    if suffix.is_empty() && s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let dot = s.rfind('.').filter(|&k| k > 0 && s.len() - k <= 16);
+    let (stem, ext) = match dot {
+        Some(k) if (s.len() - k) + suffix.len() < max_bytes => (&s[..k], &s[k..]),
+        _ => (s, ""),
+    };
+    let budget = max_bytes.saturating_sub(ext.len() + suffix.len());
+    let mut end = stem.len().min(budget);
+    while end > 0 && !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = stem[..end].trim_end();
+    let cut = if cut.is_empty() { &stem[..end] } else { cut };
+    format!("{cut}{suffix}{ext}")
+}
+
 /// The paths files are written to (`paths`: path below the output folder, is it a folder). On Windows, names are made
 /// valid and two that would land on the same file (they differ only in case, as Linux allows) get ` (2)`, ` (3)`.
-fn disk_paths(paths: &[(&str, bool)], windows: bool) -> Vec<String> {
-    let fitted: Vec<String> = paths.iter().map(|(p, _)| p.split('/').map(|c| disk_name(c, windows)).collect::<Vec<_>>().join("/")).collect();
-    if !windows {
+/// When `name_max` is set (Unix: 255 on ext4, 143 on eCryptfs), overlong components are shortened to fit, and any
+/// resulting collisions are numbered the same way.
+fn disk_paths_lim(paths: &[(&str, bool)], windows: bool, name_max: Option<usize>) -> Vec<String> {
+    let mut shortened = false;
+    let fitted: Vec<String> = paths
+        .iter()
+        .map(|(p, _)| {
+            p.split('/')
+                .map(|c| {
+                    let s = disk_name(c, windows);
+                    match name_max {
+                        Some(lim) if s.len() > lim => {
+                            shortened = true;
+                            shorten_component(&s, lim, "")
+                        }
+                        _ => s,
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .collect();
+    if !windows && !shortened {
         return fitted;
     }
+    let key = |s: &str| if windows { fsx::fold_case(s) } else { s.to_string() };
     // folders first: a file may not take the name of a folder
     let mut taken = std::collections::HashSet::new();
     for (p, (_, dir)) in fitted.iter().zip(paths) {
         let mut at = if *dir { p.len() } else { p.rfind('/').unwrap_or(0) };
         while at > 0 {
-            taken.insert(fsx::fold_case(&p[..at]));
+            taken.insert(key(&p[..at]));
             at = p[..at].rfind('/').unwrap_or(0);
         }
     }
@@ -197,16 +239,29 @@ fn disk_paths(paths: &[(&str, bool)], windows: bool) -> Vec<String> {
                 return p;
             }
             let name_at = p.rfind('/').map_or(0, |k| k + 1);
-            let dot = p[name_at..].rfind('.').filter(|&k| k > 0).map_or(p.len(), |k| name_at + k);
+            let (dir_part, file_part) = (&p[..name_at], &p[name_at..]);
             let mut q = p.clone();
             let mut n = 1;
-            while !taken.insert(fsx::fold_case(&q)) {
+            while !taken.insert(key(&q)) {
                 n += 1;
-                q = format!("{} ({n}){}", &p[..dot], &p[dot..]);
+                let suf = format!(" ({n})");
+                let next_name = match name_max {
+                    Some(lim) => shorten_component(file_part, lim, &suf),
+                    None => {
+                        let dot = file_part.rfind('.').filter(|&k| k > 0).unwrap_or(file_part.len());
+                        format!("{}{suf}{}", &file_part[..dot], &file_part[dot..])
+                    }
+                };
+                q = format!("{dir_part}{next_name}");
             }
             q
         })
         .collect()
+}
+
+#[cfg(test)]
+fn disk_paths(paths: &[(&str, bool)], windows: bool) -> Vec<String> {
+    disk_paths_lim(paths, windows, None)
 }
 
 /// What to do with a file that is already where an unpacked one goes.
@@ -410,7 +465,7 @@ pub fn conflicts(ix: &Index, out: &Path, how: &Unpack) -> Result<Vec<PathBuf>, S
     let p = plan(ix, how)?;
     let picked: Vec<usize> = (0..ix.entries.len()).filter(|&k| p.rel[k].is_some()).collect();
     let rels: Vec<(&str, bool)> = picked.iter().map(|&k| (p.rel[k].as_deref().unwrap(), ix.entries[k].dir)).collect();
-    let on_disk = disk_paths(&rels, cfg!(windows));
+    let on_disk = disk_paths_lim(&rels, cfg!(windows), fsx::name_max(out));
     Ok(picked
         .iter()
         .zip(&on_disk)
@@ -423,9 +478,17 @@ pub fn conflicts(ix: &Index, out: &Path, how: &Unpack) -> Result<Vec<PathBuf>, S
 /// `p` with ` (2)`, ` (3)`, ... before its extension: the first name nothing on disk or in `taken` has.
 fn free_name(p: &Path, taken: &mut std::collections::HashSet<String>) -> PathBuf {
     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let lim = p.parent().and_then(fsx::name_max);
     let dot = name.rfind('.').filter(|&k| k > 0).unwrap_or(name.len());
     (2..)
-        .map(|k| p.with_file_name(format!("{} ({k}){}", &name[..dot], &name[dot..])))
+        .map(|k| {
+            let suf = format!(" ({k})");
+            let next = match lim {
+                Some(m) => shorten_component(&name, m, &suf),
+                None => format!("{}{suf}{}", &name[..dot], &name[dot..]),
+            };
+            p.with_file_name(next)
+        })
         .find(|q| std::fs::symlink_metadata(q).is_err() && taken.insert(fsx::fold_case(&q.to_string_lossy())))
         .unwrap()
 }
@@ -511,7 +574,17 @@ fn link_target(l: &fsx::Link, at: &str, root: &Path, from: &str, policy: LinkPol
             _ if !from.is_empty() => return Err(format!("it leads to {}, which is outside {from}", l.target)),
             _ => l.target.as_str(),
         };
-        let t: Vec<String> = t.split('/').map(|c| disk_name(c, cfg!(windows))).collect();
+        let lim = fsx::name_max(root);
+        let t: Vec<String> = t
+            .split('/')
+            .map(|c| {
+                let s = disk_name(c, cfg!(windows));
+                match lim {
+                    Some(m) if s.len() > m => shorten_component(&s, m, ""),
+                    _ => s,
+                }
+            })
+            .collect();
         if l.kind == fsx::JUNCTION {
             // a junction holds a full path
             let full = t.iter().fold(root.to_path_buf(), |p, c| p.join(c));
@@ -565,7 +638,7 @@ pub(super) fn unpack(b: &[u8], ix: &Index, out: Option<&Path>, key: Option<&Key>
     let Plan { wanted, need, derived, owner, rel } = plan(ix, how)?;
     let picked: Vec<usize> = (0..ix.entries.len()).filter(|&k| rel[k].is_some()).collect();
     let rels: Vec<(&str, bool)> = picked.iter().map(|&k| (rel[k].as_deref().unwrap(), ix.entries[k].dir)).collect();
-    let on_disk = disk_paths(&rels, cfg!(windows));
+    let on_disk = disk_paths_lim(&rels, cfg!(windows), out.and_then(fsx::name_max));
     if out.is_some() {
         let changed: Vec<(&str, &String)> = rels.iter().zip(&on_disk).filter(|(a, b)| a.0 != b.as_str() && !a.1).map(|(a, b)| (a.0, b)).collect();
         for (was, now) in changed.iter().take(20) {
@@ -1190,6 +1263,22 @@ mod tests {
         // one name on NTFS, though `str::to_lowercase` makes the last capital sigma a final sigma
         let g = [("\u{39f}\u{394}\u{39f}\u{3a3}", false), ("\u{3bf}\u{3b4}\u{3bf}\u{3c3}", false), ("\u{c9}", false), ("\u{e9}", false)];
         assert_eq!(disk_paths(&g, true), [g[0].0.to_string(), format!("{} (2)", g[1].0), g[2].0.to_string(), format!("{} (2)", g[3].0)]);
+    }
+
+    #[test]
+    fn overlong_names_are_shortened_for_unix_limits() {
+        let a = "Classes/Books/".to_string() + &"a".repeat(160) + " — Anna\u{2019}s A.pdf";
+        let b = "Classes/Books/".to_string() + &"a".repeat(160) + " — Anna\u{2019}s B.pdf";
+        let out = disk_paths_lim(&[("Classes", true), ("Classes/Books", true), (&a, false), (&b, false)], false, Some(143));
+        assert_eq!(out[0], "Classes");
+        assert_eq!(out[1], "Classes/Books");
+        for p in &out[2..] {
+            let name = p.rsplit('/').next().unwrap();
+            assert!(name.len() <= 143, "too long: {} ({})", name.len(), name);
+            assert!(name.ends_with(".pdf"), "lost extension: {name}");
+        }
+        assert_ne!(out[2], out[3], "shortened siblings must not collide");
+        assert!(out[3].ends_with(" (2).pdf"), "expected numbered suffix: {}", out[3]);
     }
 
     /// A link that is not an archive path: only a target that plainly stays below the output folder is made.

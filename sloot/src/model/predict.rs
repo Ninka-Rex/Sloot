@@ -272,7 +272,7 @@ impl Predictor {
         // match-state SSE and order-2 SSE, then a small learned mixer over all refined estimates
         let p4 = self.a4.p_lw(lo, w, a4c);
         let p5 = self.a5.p_lw(lo, w, a5c);
-        let st = |p: i32| stretch((p >> 4).clamp(1, 4095));
+        let st = |p: i32| stretch(p >> 4);
         for p in [pm, p1, p2, p3, p4, p5] {
             self.fm.add(st(p));
         }

@@ -51,16 +51,14 @@ fn compress_held(data: &[u8], prm: Params) -> Vec<u8> {
     let mut p = Predictor::new(data.len(), prm);
     let mut enc = Encoder::new();
     let pg = crate::progress::task(format!("{} {}", mode_name(&prm), crate::progress::short(data.len() as u64)), data.len() as u64);
-    for (k, &b) in data.iter().enumerate() {
-        if k & 0x3fff == 0 {
-            pg.set(k as u64);
-            pg.out(k as u64, enc.out.len() as u64);
+    for (k, part) in data.chunks(0x4000).enumerate() {
+        if crate::knobs::profile_changed() {
+            return Vec::new();
         }
-        for i in (0..8).rev() {
-            let bit = ((b >> i) & 1) as u32;
-            enc.encode(bit, p.p());
-            p.update(bit);
-        }
+        let off = k << 14;
+        pg.set(off as u64);
+        pg.out(off as u64, enc.out.len() as u64);
+        p.enc_bytes(&mut enc, part);
     }
     let out = enc.finish();
     pg.out(data.len() as u64, out.len() as u64);
@@ -76,20 +74,15 @@ fn decompress_held(src: &[u8], len: usize, prm: Params) -> Vec<u8> {
     let mut dec = Decoder::new(src);
     let mut out = Vec::with_capacity(crate::container::cap(len as u64));
     let pg = crate::progress::task(format!("{} {}", mode_name(&prm), crate::progress::short(len as u64)), len as u64);
-    for k in 0..len {
-        if k & 0x3fff == 0 {
-            pg.set(k as u64);
-            if dec.overrun() {
-                break; // damaged: the output is too short, which the caller refuses
-            }
+    let mut k = 0usize;
+    while k < len {
+        pg.set(k as u64);
+        if dec.overrun() {
+            break; // damaged: the output is too short, which the caller refuses
         }
-        let mut c = 0u32;
-        for _ in 0..8 {
-            let bit = dec.decode(p.p());
-            p.update(bit);
-            c = (c << 1) | bit;
-        }
-        out.push(c as u8);
+        let n = (len - k).min(0x4000);
+        p.dec_bytes(&mut dec, &mut out, n);
+        k += n;
     }
     out
 }
@@ -119,6 +112,80 @@ impl ConsView {
     }
 }
 
+struct ConsScratch {
+    acc: Vec<i64>,
+    acc_n: Vec<i64>,
+    changed: Vec<usize>,
+    ch_t: Vec<usize>,
+    ch_n: Vec<usize>,
+}
+
+thread_local! {
+    static CONS_SCRATCH: std::cell::RefCell<ConsScratch> = const {
+        std::cell::RefCell::new(ConsScratch {
+            acc: Vec::new(),
+            acc_n: Vec::new(),
+            changed: Vec::new(),
+            ch_t: Vec::new(),
+            ch_n: Vec::new(),
+        })
+    };
+}
+
+/// K-way merge of already-sorted ascending `u32` row lists into ascending `(row, member_mask)` pairs (no `sort_unstable`).
+fn merge_dirty_lists(lists: &[&[u32]]) -> Vec<(u32, u64)> {
+    let n = lists.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let cap: usize = lists.iter().map(|l| l.len()).sum();
+    let mut out: Vec<(u32, u64)> = Vec::with_capacity(cap);
+    let mut pos = [0usize; 64];
+    if n <= 64 {
+        loop {
+            let mut min_r = u32::MAX;
+            let mut found = false;
+            for k in 0..n {
+                let p = pos[k];
+                if p < lists[k].len() {
+                    let r = lists[k][p];
+                    if !found || r < min_r {
+                        min_r = r;
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                break;
+            }
+            let mut mask = 0u64;
+            for k in 0..n {
+                let p = pos[k];
+                if p < lists[k].len() && lists[k][p] == min_r {
+                    mask |= 1u64 << k;
+                    pos[k] = p + 1;
+                }
+            }
+            out.push((min_r, mask));
+        }
+        return out;
+    }
+    // Fallback for > 64 members
+    let mut pg: Vec<(u32, u64)> = Vec::with_capacity(cap);
+    for (k, &l) in lists.iter().enumerate() {
+        let bit = if k < 64 { 1u64 << k } else { 0 };
+        pg.extend(l.iter().map(|&r| (r, bit)));
+    }
+    pg.sort_unstable();
+    for (row, b) in pg {
+        match out.last_mut() {
+            Some(l) if l.0 == row => l.1 |= b,
+            _ => out.push((row, b)),
+        }
+    }
+    out
+}
+
 /// `cons_rows`: merge listed rows of one array across the members: every member starts a period from the same values
 /// (`base`), so a row's new value is base + the mean change of the members that changed it (counts are summed).
 /// The result goes to every member and to base. Members outside `mask` must hold the base row.
@@ -127,125 +194,209 @@ unsafe fn cons_rows(views: &[ConsView], base: *mut u8, rows: impl Iterator<Item 
     let v0 = views[0];
     let (rl, es) = (v0.row, v0.esize());
     let rb = rl * es;
-    let mut acc = vec![0i64; rl];
-    let mut changed: Vec<usize> = Vec::with_capacity(views.len());
-    macro_rules! go {
-        ($t:ty, $lo:expr, $hi:expr) => {{
-            for (r, mask) in rows {
-                let b = std::slice::from_raw_parts_mut(base.add(r * rb) as *mut $t, rl);
-                let bb = std::slice::from_raw_parts(base.add(r * rb), rb);
-                changed.clear();
-                for (i, v) in views.iter().enumerate() {
-                    if i < 64 && mask >> i & 1 == 0 {
+    CONS_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.acc.resize(rl, 0);
+        sc.changed.clear();
+        let ConsScratch { acc, acc_n, changed, ch_t, ch_n } = &mut *sc;
+        macro_rules! go {
+            ($t:ty, $lo:expr, $hi:expr) => {{
+                for (r, mask) in rows {
+                    let b = std::slice::from_raw_parts_mut(base.add(r * rb) as *mut $t, rl);
+                    let bb = std::slice::from_raw_parts(base.add(r * rb), rb);
+                    changed.clear();
+                    if views.len() <= 64 {
+                        let mut mm = mask;
+                        while mm != 0 {
+                            let i = mm.trailing_zeros() as usize;
+                            mm &= mm - 1;
+                            if i >= views.len() {
+                                break;
+                            }
+                            if std::slice::from_raw_parts((views[i].ptr as *const u8).add(r * rb), rb) != bb {
+                                changed.push(i);
+                            }
+                        }
+                    } else {
+                        for (i, v) in views.iter().enumerate() {
+                            if i < 64 && mask >> i & 1 == 0 {
+                                continue;
+                            }
+                            if std::slice::from_raw_parts((v.ptr as *const u8).add(r * rb), rb) != bb {
+                                changed.push(i);
+                            }
+                        }
+                    }
+                    let k = changed.len();
+                    if k == 0 {
                         continue;
                     }
-                    if std::slice::from_raw_parts((v.ptr as *const u8).add(r * rb), rb) != bb {
-                        changed.push(i);
+                    if k == 1 {
+                        // one member changed the row: its row is the result (skip copying back to itself)
+                        let ci = changed[0];
+                        let src = std::slice::from_raw_parts((views[ci].ptr as *const $t).add(r * rl), rl);
+                        b.copy_from_slice(src);
+                        for (vi, v) in views.iter().enumerate() {
+                            if vi != ci {
+                                std::slice::from_raw_parts_mut((v.ptr as *mut $t).add(r * rl), rl).copy_from_slice(b);
+                            }
+                        }
+                        continue;
                     }
-                }
-                let k = changed.len();
-                if k == 0 {
-                    continue;
-                }
-                if k == 1 {
-                    // one member changed the row: its row is the result
-                    let src = std::slice::from_raw_parts((views[changed[0]].ptr as *const $t).add(r * rl), rl);
-                    b.copy_from_slice(src);
-                } else {
-                    let s: i64 = if v0.ty == 3 { 65536 } else { 65536 / k as i64 };
-                    acc.iter_mut().for_each(|a| *a = 0);
-                    for &i in &changed {
+                    let m0 = std::slice::from_raw_parts((views[changed[0]].ptr as *const $t).add(r * rl), rl);
+                    for j in 0..rl {
+                        acc[j] = m0[j] as i64 - b[j] as i64;
+                    }
+                    for &i in &changed[1..] {
                         let m = std::slice::from_raw_parts((views[i].ptr as *const $t).add(r * rl), rl);
                         for j in 0..rl {
                             acc[j] += m[j] as i64 - b[j] as i64;
                         }
                     }
-                    for j in 0..rl {
-                        b[j] = (b[j] as i64 + ((acc[j] * s + 32768) >> 16)).clamp($lo, $hi) as $t;
-                    }
-                }
-                for v in views {
-                    std::slice::from_raw_parts_mut((v.ptr as *mut $t).add(r * rl), rl).copy_from_slice(b);
-                }
-            }
-        }};
-    }
-    match v0.ty {
-        0 => go!(i16, -32768, 32767),
-        1 => go!(u16, 16, 65520),
-        2 => go!(i32, i32::MIN as i64, i32::MAX as i64),
-        4 => {
-            // packed Apm: (p: u16) << 8 | (cnt: u8), merged bit-identically to separate ty=1 (p) and ty=3 (cnt)
-            let mut acc_n = vec![0i64; rl];
-            let mut ch_t: Vec<usize> = Vec::with_capacity(views.len());
-            let mut ch_n: Vec<usize> = Vec::with_capacity(views.len());
-            for (r, mask) in rows {
-                let b = std::slice::from_raw_parts_mut(base.add(r * rb) as *mut u32, rl);
-                let bb = std::slice::from_raw_parts(base.add(r * rb), rb);
-                ch_t.clear();
-                ch_n.clear();
-                for (i, v) in views.iter().enumerate() {
-                    if i < 64 && mask >> i & 1 == 0 {
-                        continue;
-                    }
-                    if std::slice::from_raw_parts((v.ptr as *const u8).add(r * rb), rb) == bb {
-                        continue;
-                    }
-                    let m = std::slice::from_raw_parts((v.ptr as *const u32).add(r * rl), rl);
-                    if (0..rl).any(|j| (m[j] >> 8) != (b[j] >> 8)) {
-                        ch_t.push(i);
-                    }
-                    if (0..rl).any(|j| (m[j] & 0xFF) != (b[j] & 0xFF)) {
-                        ch_n.push(i);
-                    }
-                }
-                if ch_t.is_empty() && ch_n.is_empty() {
-                    continue;
-                }
-                if ch_t.len() == 1 {
-                    let src = std::slice::from_raw_parts((views[ch_t[0]].ptr as *const u32).add(r * rl), rl);
-                    for j in 0..rl {
-                        b[j] = (src[j] & 0xFFFF_FF00) | (b[j] & 0xFF);
-                    }
-                } else if ch_t.len() > 1 {
-                    let s = 65536 / ch_t.len() as i64;
-                    acc.iter_mut().for_each(|a| *a = 0);
-                    for &i in &ch_t {
-                        let m = std::slice::from_raw_parts((views[i].ptr as *const u32).add(r * rl), rl);
+                    if v0.ty == 3 {
                         for j in 0..rl {
-                            acc[j] += (m[j] >> 8) as i64 - (b[j] >> 8) as i64;
+                            b[j] = (b[j] as i64 + acc[j]).clamp($lo, $hi) as $t;
+                        }
+                    } else {
+                        let s: i64 = 65536 / k as i64;
+                        for j in 0..rl {
+                            b[j] = (b[j] as i64 + ((acc[j] * s + 32768) >> 16)).clamp($lo, $hi) as $t;
                         }
                     }
-                    for j in 0..rl {
-                        let p = (((b[j] >> 8) as i64 + ((acc[j] * s + 32768) >> 16)).clamp(16, 65520)) as u32;
-                        b[j] = (p << 8) | (b[j] & 0xFF);
+                    for v in views {
+                        std::slice::from_raw_parts_mut((v.ptr as *mut $t).add(r * rl), rl).copy_from_slice(b);
                     }
                 }
-                if ch_n.len() == 1 {
-                    let src = std::slice::from_raw_parts((views[ch_n[0]].ptr as *const u32).add(r * rl), rl);
-                    for j in 0..rl {
-                        b[j] = (b[j] & 0xFFFF_FF00) | (src[j] & 0xFF);
-                    }
-                } else if ch_n.len() > 1 {
-                    acc_n.iter_mut().for_each(|a| *a = 0);
-                    for &i in &ch_n {
-                        let m = std::slice::from_raw_parts((views[i].ptr as *const u32).add(r * rl), rl);
-                        for j in 0..rl {
-                            acc_n[j] += (m[j] & 0xFF) as i64 - (b[j] & 0xFF) as i64;
-                        }
-                    }
-                    for j in 0..rl {
-                        let c = (((b[j] & 0xFF) as i64 + ((acc_n[j] * 65536 + 32768) >> 16)).clamp(0, 255)) as u32;
-                        b[j] = (b[j] & 0xFFFF_FF00) | c;
-                    }
-                }
-                for v in views {
-                    std::slice::from_raw_parts_mut((v.ptr as *mut u32).add(r * rl), rl).copy_from_slice(b);
-                }
-            }
+            }};
         }
-        _ => go!(u8, 0, 255),
-    }
+        match v0.ty {
+            0 => go!(i16, -32768, 32767),
+            1 => go!(u16, 16, 65520),
+            2 => go!(i32, i32::MIN as i64, i32::MAX as i64),
+            4 => {
+                // packed Apm: (p: u16) << 8 | (cnt: u8), merged bit-identically to separate ty=1 (p) and ty=3 (cnt)
+                acc_n.resize(rl, 0);
+                for (r, mask) in rows {
+                    let b = std::slice::from_raw_parts_mut(base.add(r * rb) as *mut u32, rl);
+                    ch_t.clear();
+                    ch_n.clear();
+                    if views.len() <= 64 {
+                        let mut mm = mask;
+                        while mm != 0 {
+                            let i = mm.trailing_zeros() as usize;
+                            mm &= mm - 1;
+                            if i >= views.len() {
+                                break;
+                            }
+                            let m = std::slice::from_raw_parts((views[i].ptr as *const u32).add(r * rl), rl);
+                            let (mut td, mut nd) = (false, false);
+                            for j in 0..rl {
+                                let d = m[j] ^ b[j];
+                                if d != 0 {
+                                    td |= (d & 0xFFFF_FF00) != 0;
+                                    nd |= (d & 0xFF) != 0;
+                                    if td && nd {
+                                        break;
+                                    }
+                                }
+                            }
+                            if td {
+                                ch_t.push(i);
+                            }
+                            if nd {
+                                ch_n.push(i);
+                            }
+                        }
+                    } else {
+                        for (i, v) in views.iter().enumerate() {
+                            if i < 64 && mask >> i & 1 == 0 {
+                                continue;
+                            }
+                            let m = std::slice::from_raw_parts((v.ptr as *const u32).add(r * rl), rl);
+                            let (mut td, mut nd) = (false, false);
+                            for j in 0..rl {
+                                let d = m[j] ^ b[j];
+                                if d != 0 {
+                                    td |= (d & 0xFFFF_FF00) != 0;
+                                    nd |= (d & 0xFF) != 0;
+                                    if td && nd {
+                                        break;
+                                    }
+                                }
+                            }
+                            if td {
+                                ch_t.push(i);
+                            }
+                            if nd {
+                                ch_n.push(i);
+                            }
+                        }
+                    }
+                    if ch_t.is_empty() && ch_n.is_empty() {
+                        continue;
+                    }
+                    if ch_t.len() == 1 && ch_n.len() == 1 && ch_t[0] == ch_n[0] {
+                        let ci = ch_t[0];
+                        let src = std::slice::from_raw_parts((views[ci].ptr as *const u32).add(r * rl), rl);
+                        b.copy_from_slice(src);
+                        for (vi, v) in views.iter().enumerate() {
+                            if vi != ci {
+                                std::slice::from_raw_parts_mut((v.ptr as *mut u32).add(r * rl), rl).copy_from_slice(b);
+                            }
+                        }
+                        continue;
+                    }
+                    if ch_t.len() == 1 {
+                        let src = std::slice::from_raw_parts((views[ch_t[0]].ptr as *const u32).add(r * rl), rl);
+                        for j in 0..rl {
+                            b[j] = (src[j] & 0xFFFF_FF00) | (b[j] & 0xFF);
+                        }
+                    } else if ch_t.len() > 1 {
+                        let s = 65536 / ch_t.len() as i64;
+                        let m0 = std::slice::from_raw_parts((views[ch_t[0]].ptr as *const u32).add(r * rl), rl);
+                        for j in 0..rl {
+                            acc[j] = (m0[j] >> 8) as i64 - (b[j] >> 8) as i64;
+                        }
+                        for &i in &ch_t[1..] {
+                            let m = std::slice::from_raw_parts((views[i].ptr as *const u32).add(r * rl), rl);
+                            for j in 0..rl {
+                                acc[j] += (m[j] >> 8) as i64 - (b[j] >> 8) as i64;
+                            }
+                        }
+                        for j in 0..rl {
+                            let p = (((b[j] >> 8) as i64 + ((acc[j] * s + 32768) >> 16)).clamp(16, 65520)) as u32;
+                            b[j] = (p << 8) | (b[j] & 0xFF);
+                        }
+                    }
+                    if ch_n.len() == 1 {
+                        let src = std::slice::from_raw_parts((views[ch_n[0]].ptr as *const u32).add(r * rl), rl);
+                        for j in 0..rl {
+                            b[j] = (b[j] & 0xFFFF_FF00) | (src[j] & 0xFF);
+                        }
+                    } else if ch_n.len() > 1 {
+                        let m0 = std::slice::from_raw_parts((views[ch_n[0]].ptr as *const u32).add(r * rl), rl);
+                        for j in 0..rl {
+                            acc_n[j] = (m0[j] & 0xFF) as i64 - (b[j] & 0xFF) as i64;
+                        }
+                        for &i in &ch_n[1..] {
+                            let m = std::slice::from_raw_parts((views[i].ptr as *const u32).add(r * rl), rl);
+                            for j in 0..rl {
+                                acc_n[j] += (m[j] & 0xFF) as i64 - (b[j] & 0xFF) as i64;
+                            }
+                        }
+                        for j in 0..rl {
+                            let c = (((b[j] & 0xFF) as i64 + acc_n[j]).clamp(0, 255)) as u32;
+                            b[j] = (b[j] & 0xFFFF_FF00) | c;
+                        }
+                    }
+                    for v in views {
+                        std::slice::from_raw_parts_mut((v.ptr as *mut u32).add(r * rl), rl).copy_from_slice(b);
+                    }
+                }
+            }
+            _ => go!(u8, 0, 255),
+        }
+    });
 }
 
 struct GangCell<T>(std::cell::UnsafeCell<T>);
@@ -264,6 +415,10 @@ fn gang_run<S: Send, R: Send>(
     fin: impl Fn(usize, S) -> R,
 ) -> Vec<R> {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    if crate::knobs::profile_changed() {
+        return Vec::new();
+    }
+    let start_gen = crate::knobs::pinned().1;
     let bits = prm.tbits as u32;
     let mut table = vec![[0u8; 16]; 4usize << bits];
     let sh = table.as_mut_ptr() as usize;
@@ -293,6 +448,9 @@ fn gang_run<S: Send, R: Send>(
         let m0 = unsafe { &mut *members[0].0.get() };
         let one = [ptrs[0] as *const SlotTable];
         for r in 0..head_rounds {
+            if crate::knobs::profile_changed() {
+                break;
+            }
             m0.0.ht().gang_reset();
             step(n, r, &mut m0.0, &mut hs);
             m0.0.ht().gang_bin();
@@ -336,6 +494,7 @@ fn gang_run<S: Send, R: Send>(
     const GSYNC: usize = 64;
     let views: Vec<Vec<ConsView>> = members.iter().map(|m| unsafe { (*m.0.get()).0.cons_views() }).collect();
     let nviews = views.first().map_or(0, |v| v.len());
+    let views_t: Vec<Vec<ConsView>> = (0..nviews).map(|i| views.iter().map(|v| v[i]).collect()).collect();
     let bases: Vec<GangCell<Vec<u8>>> = (0..nviews)
         .map(|i| {
             let v = views[0][i];
@@ -345,6 +504,8 @@ fn gang_run<S: Send, R: Send>(
     type Dirty = (Vec<Vec<(u32, u64)>>, Vec<usize>); // per group: (row, members); per view: first task
     // Dirty-row consensus for APM tables (`GSYNC` rounds): only rows updated since the last sync are merged
     // instead of scanning all ~258 MiB of APM tables across members every 64 rounds.
+    let dirty_apms: Vec<GangCell<Vec<Vec<u32>>>> = (0..n).map(|_| GangCell(std::cell::UnsafeCell::new(Vec::new()))).collect();
+    let dirty_rows: Vec<GangCell<Vec<Vec<u32>>>> = (0..n).map(|_| GangCell(std::cell::UnsafeCell::new(Vec::new()))).collect();
     let aset = std::sync::Mutex::new((usize::MAX, std::sync::Arc::<Dirty>::new((Vec::new(), Vec::new()))));
     let ncs: Vec<[AtomicUsize; 2]> = (0..rounds).map(|_| [AtomicUsize::new(0), AtomicUsize::new(0)]).collect();
     // dirty-row consensus: the mixers' weight sets and the SSE tables merged every `gsm` rounds,
@@ -354,6 +515,7 @@ fn gang_run<S: Send, R: Send>(
     const RB: usize = 64;
     let rviews: Vec<Vec<(usize, ConsView)>> = members.iter().map(|m| unsafe { (*m.0.get()).0.row_views() }).collect();
     let nrv = rviews.first().map_or(0, |v| v.len());
+    let rviews_t: Vec<Vec<ConsView>> = (0..nrv).map(|i| rviews.iter().map(|v| v[i].1).collect()).collect();
     // changed rows of the mixers / SSE stages: their own period (`SYNC_ROUNDS`; 8 rounds: every 2 rounds cost
     // +28 % time for -0.38 %; 8: +10 % for -0.20 %)
     const SYNC_ROUNDS: usize = 32;
@@ -369,15 +531,19 @@ fn gang_run<S: Send, R: Send>(
     // claims newly freed worker slots within ~0.5 s instead of staying on 1 core at the tail; once at `max_t`,
     // the entire remainder runs in one scope.
     let mut r0 = 0;
-    while r0 < rounds {
+    while r0 < rounds && !(start_gen != 0 && crate::knobs::profile_gen() != start_gen) {
         if r0 > 0 {
             gang_slots.try_grow(want_extra);
         }
         let cur_t = if in_slot { 1 + gang_slots.count() } else { gang_slots.count().max(1) };
         let r_end = if cur_t >= max_t { rounds } else { (r0 + 64).min(rounds) };
+        let abort = std::sync::atomic::AtomicBool::new(false);
         let run_range = |barrier: Option<&std::sync::Barrier>| {
             let ptrs: Vec<*const SlotTable> = ptrs.iter().map(|&p| p as *const SlotTable).collect();
             for r in r0..r_end {
+                if abort.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
                 loop {
                     let k = na[r].fetch_add(1, Relaxed);
                     if k >= n {
@@ -388,6 +554,14 @@ fn gang_run<S: Send, R: Send>(
                     m.0.ht().gang_reset();
                     step(k, r, &mut m.0, &mut m.1);
                     m.0.ht().gang_bin();
+                    if nviews > 0 && (r + 1) % GSYNC == 0 {
+                        // Drain & sort this member's dirty APM lists in parallel before the barrier
+                        unsafe { *dirty_apms[k].0.get() = m.0.take_dirty_apms() };
+                    }
+                    if nrv > 0 && (r + 1) % gsm == 0 {
+                        // Drain & sort this member's dirty mixer lists in parallel before the barrier
+                        unsafe { *dirty_rows[k].0.get() = m.0.take_dirty() };
+                    }
                 }
                 if let Some(b) = barrier {
                     b.wait();
@@ -424,15 +598,6 @@ fn gang_run<S: Send, R: Send>(
                                 // When head_rounds ran without snap(), members 1..n start at initial APM values while
                                 // bases holds member 0's post-head values: sync all rows once on the first GSYNC.
                                 let full_first = head_rounds > 0 && !snapped && r == GSYNC - 1;
-                                let mut p: Vec<Vec<(u32, u64)>> = vec![Vec::new(); nviews];
-                                for (k, m) in members.iter().enumerate() {
-                                    let bit = if k < 64 { 1u64 << k } else { 0 };
-                                    for (g, l) in unsafe { (*m.0.get()).0.take_dirty_apms() }.into_iter().enumerate() {
-                                        if g < nviews && !full_first {
-                                            p[g].extend(l.into_iter().map(|row| (row, bit)));
-                                        }
-                                    }
-                                }
                                 let mut us = Vec::with_capacity(nviews);
                                 if full_first {
                                     for i in 0..nviews {
@@ -441,16 +606,14 @@ fn gang_run<S: Send, R: Send>(
                                         us.push((0..nrows as u32).map(|row| (row, u64::MAX)).collect());
                                     }
                                 } else {
-                                    for mut pg in p {
-                                        pg.sort_unstable();
-                                        let mut u: Vec<(u32, u64)> = Vec::with_capacity(pg.len());
-                                        for (row, b) in pg {
-                                            match u.last_mut() {
-                                                Some(l) if l.0 == row => l.1 |= b,
-                                                _ => u.push((row, b)),
-                                            }
+                                    let all_da: Vec<&Vec<Vec<u32>>> = dirty_apms.iter().map(|c| unsafe { &*c.0.get() }).collect();
+                                    let mut ls: Vec<&[u32]> = Vec::with_capacity(n);
+                                    for g in 0..nviews {
+                                        ls.clear();
+                                        for da in &all_da {
+                                            ls.push(da.get(g).map_or(&[][..], |v| v.as_slice()));
                                         }
-                                        us.push(u);
+                                        us.push(merge_dirty_lists(&ls));
                                     }
                                 }
                                 let mut first = vec![0usize; nviews + 1];
@@ -469,39 +632,25 @@ fn gang_run<S: Send, R: Send>(
                             }
                             let i = first.partition_point(|&x| x <= c) - 1;
                             let b = c - first[i];
-                            let col: Vec<ConsView> = views.iter().map(|v| v[i]).collect();
                             let u = &us[i];
                             let part = &u[b * RB..((b + 1) * RB).min(u.len())];
-                            unsafe { cons_rows(&col, (*bases[i].0.get()).as_mut_ptr(), part.iter().map(|&(x, b)| (x as usize, b))) };
+                            unsafe { cons_rows(&views_t[i], (*bases[i].0.get()).as_mut_ptr(), part.iter().map(|&(x, b)| (x as usize, b))) };
                         }
                     }
                     if nrv > 0 && (r + 1) % gsm == 0 {
                         let rows = {
                             let mut d = dset.lock().unwrap();
                             if d.0 != r {
-                                // members are parked; each list is ascending and distinct
-                                // (row, members that changed it); members past 64 are always compared
-                                let mut p: Vec<Vec<(u32, u64)>> = Vec::new();
-                                for (k, m) in members.iter().enumerate() {
-                                    let bit = if k < 64 { 1u64 << k } else { 0 };
-                                    for (g, l) in unsafe { (*m.0.get()).0.take_dirty() }.into_iter().enumerate() {
-                                        if p.len() <= g {
-                                            p.resize(g + 1, Vec::new());
-                                        }
-                                        p[g].extend(l.into_iter().map(|r| (r, bit)));
+                                let all_dr: Vec<&Vec<Vec<u32>>> = dirty_rows.iter().map(|c| unsafe { &*c.0.get() }).collect();
+                                let ng = all_dr.iter().map(|d| d.len()).max().unwrap_or(0);
+                                let mut us = Vec::with_capacity(ng);
+                                let mut ls: Vec<&[u32]> = Vec::with_capacity(n);
+                                for g in 0..ng {
+                                    ls.clear();
+                                    for dr in &all_dr {
+                                        ls.push(dr.get(g).map_or(&[][..], |v| v.as_slice()));
                                     }
-                                }
-                                let mut us = Vec::with_capacity(p.len());
-                                for mut pg in p {
-                                    pg.sort_unstable();
-                                    let mut u: Vec<(u32, u64)> = Vec::with_capacity(pg.len());
-                                    for (r, b) in pg {
-                                        match u.last_mut() {
-                                            Some(l) if l.0 == r => l.1 |= b,
-                                            _ => u.push((r, b)),
-                                        }
-                                    }
-                                    us.push(u);
+                                    us.push(merge_dirty_lists(&ls));
                                 }
                                 let mut first = vec![0usize; nrv + 1];
                                 for (i, &(g, _)) in rviews[0].iter().enumerate() {
@@ -519,12 +668,14 @@ fn gang_run<S: Send, R: Send>(
                             }
                             let i = first.partition_point(|&x| x <= c) - 1;
                             let (g, b) = (rviews[0][i].0, c - first[i]);
-                            let col: Vec<ConsView> = rviews.iter().map(|v| v[i].1).collect();
                             let u = &us[g];
                             let part = &u[b * RB..((b + 1) * RB).min(u.len())];
-                            unsafe { cons_rows(&col, (*rbases[i].0.get()).as_mut_ptr(), part.iter().map(|&(x, b)| (x as usize, b))) };
+                            unsafe { cons_rows(&rviews_t[i], (*rbases[i].0.get()).as_mut_ptr(), part.iter().map(|&(x, b)| (x as usize, b))) };
                         }
                     }
+                }
+                if start_gen != 0 && crate::knobs::profile_gen() != start_gen {
+                    abort.store(true, std::sync::atomic::Ordering::Release);
                 }
                 if let Some(b) = barrier {
                     b.wait();
@@ -540,6 +691,9 @@ fn gang_run<S: Send, R: Send>(
                     sc.spawn(|| run_range(Some(&barrier)));
                 }
             });
+        }
+        if abort.load(Relaxed) {
+            break;
         }
         r0 = r_end;
     }
@@ -579,6 +733,9 @@ pub fn compress_gang(data: &[u8], prm: Params, n: usize, chunk: usize, rows: boo
     // head: len / 16 within 64 KB..1 MB, at most a quarter, whole chunks
     let head = (len / 16).clamp(64 << 10, 1 << 20).min(len / 4) / chunk * chunk;
     let pg = crate::progress::task(format!("{} {} x{n}", mode_name(&prm), crate::progress::short(len as u64)), len as u64);
+    if head > 0 && n > 1 {
+        pg.warm(n as u32);
+    }
     // text gangs share their members' text with each other's match models
     let share = !rows && n > 1;
     let parts = gang_mem(len, n, || gang_run(
@@ -594,18 +751,16 @@ pub fn compress_gang(data: &[u8], prm: Params, n: usize, chunk: usize, rows: boo
             let (a, b) = gang_piece(len, head, n, k, al);
             let d = &data[a..b];
             let (a, b) = ((j * chunk).min(d.len()), ((j + 1) * chunk).min(d.len()));
-            for &c in &d[a..b] {
-                for i in (0..8).rev() {
-                    let bit = ((c >> i) & 1) as u32;
-                    enc.encode(bit, p.p());
-                    p.update(bit);
-                }
-            }
+            p.enc_bytes(enc, &d[a..b]);
             if k == n {
                 // the head, coded alone before the pieces start: its own progress
                 pg.set(b as u64);
                 pg.out(b as u64, enc.out.len() as u64);
             } else if k == 0 && b > 0 {
+                if j == 0 {
+                    pg.warm(0);
+                    crate::progress::phase_stream("coding");
+                }
                 let done = head + b * n;
                 pg.set(done as u64);
                 // member 0's share stands for the whole gang (the members code alike parts of one stream)
@@ -630,7 +785,7 @@ pub fn compress_gang(data: &[u8], prm: Params, n: usize, chunk: usize, rows: boo
 /// both sides, so gangs in several blocks wait for memory instead of overshooting it. (Only image gangs did until
 /// build 89: a folder of PDFs unpacks into several large text and data blocks, whose gangs all ran at once and
 /// filled a 32 GB machine.)
-fn gang_mem<T>(len: usize, n: usize, f: impl FnOnce() -> T) -> T {
+fn gang_mem<T: Default>(len: usize, n: usize, f: impl FnOnce() -> T) -> T {
     crate::archive::with_gang_mem(len as u64, n, f)
 }
 
@@ -664,15 +819,7 @@ pub fn decompress_gang(src: &[u8], len: usize, prm: Params) -> Result<Vec<u8>, S
             if dec.overrun() {
                 return; // damaged: the piece stays short and the whole is refused
             }
-            for _ in a..b {
-                let mut c = 0u32;
-                for _ in 0..8 {
-                    let bit = dec.decode(p.p());
-                    p.update(bit);
-                    c = (c << 1) | bit;
-                }
-                out.push(c as u8);
-            }
+            p.dec_bytes(dec, out, b - a);
             if k == n {
                 pg.set(b as u64); // the head, decoded alone first
             } else if k == 0 {

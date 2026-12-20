@@ -202,6 +202,8 @@ let s = crate::knobs::cfg();
             im: if iv2 && img.is_some_and(|i| (1..=4).contains(&i.1)) { Some(Box::new(ImMatch { t: vec![0; 1 << 20], pos: 0, len: 0 })) } else { None },
             rcol: 0,
             icol: 0,
+            punc_pos: [0; 2],
+            punc_byte: [0; 2],
         }
     }
 

@@ -704,6 +704,9 @@ impl<'a> Finder<'a> {
                 if next_cand != 0 {
                     let nc = next_cand as usize - 1;
                     crate::cm::prefetch(unsafe { dp.add(nc) });
+                    if chain_on {
+                        crate::cm::prefetch(unsafe { self.chain.as_ptr().add(nc - base) as *const u8 });
+                    }
                 }
                 if unsafe { *dp.add(c + best) == p_best && (dp.add(c) as *const u32).read_unaligned() == p4 } {
                     let l = match_len(d, p, c, max);
@@ -732,7 +735,11 @@ impl<'a> Finder<'a> {
             // still always found (7 and 8 share no factor)
             if m.len < 48 && p + 8 <= n && (self.miss < 256 || p % 7 == 0) {
                 let c = far.get(d, p);
-                if c < p && d[c] == d[p] && (m.len == 0 || p - c != m.dist as usize) {
+                if c < p
+                    && c + 4 <= n
+                    && (unsafe { (d.as_ptr().add(c) as *const u32).read_unaligned() == (d.as_ptr().add(p) as *const u32).read_unaligned() })
+                    && (m.len == 0 || p - c != m.dist as usize)
+                {
                     let l = match_len(d, p, c, max.min(self.reach(p, c)));
                     if l >= FAR_MIN {
                         let cm = Found { len: l, dist: (p - c) as u32, rep: 3 };
@@ -1024,7 +1031,7 @@ fn decode_piece(sh: &Shared, k: usize, o2b: u8, payload: &[u8]) -> Result<(), St
                 return Err("damaged LZ stream".into());
             }
         }
-        if (pos - s) % CH == 0 && is_raw((pos - s) / CH) {
+        if nb != 0 && (pos - s) & (CH - 1) == 0 && is_raw((pos - s) / CH) {
             let l = CH.min(e - pos);
             unsafe { std::ptr::copy_nonoverlapping(raws.as_ptr().add(rq), sh.p.add(pos), l) };
             rq += l;
@@ -1052,9 +1059,17 @@ fn decode_piece(sh: &Shared, k: usize, o2b: u8, payload: &[u8]) -> Result<(), St
             }
             if d >= l {
                 unsafe { std::ptr::copy_nonoverlapping(sh.p.add(src), sh.p.add(pos), l) };
+            } else if d == 1 {
+                unsafe { std::ptr::write_bytes(sh.p.add(pos), *sh.p.add(src), l) };
             } else {
-                for i in 0..l {
-                    unsafe { *sh.p.add(pos + i) = *sh.p.add(src + i) };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(sh.p.add(src), sh.p.add(pos), d);
+                    let mut done = d;
+                    while done < l {
+                        let n = done.min(l - done);
+                        std::ptr::copy_nonoverlapping(sh.p.add(pos), sh.p.add(pos + done), n);
+                        done += n;
+                    }
                 }
             }
             pos += l;

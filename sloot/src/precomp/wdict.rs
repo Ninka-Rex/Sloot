@@ -63,17 +63,35 @@ fn is_word(b: u8) -> bool {
     b.is_ascii_alphabetic() || b >= 0x80
 }
 
-/// 0 = lower case, 1 = Capitalized, 2 = UPPER, 3 = other (spelled out).
-fn form(w: &[u8]) -> u8 {
-    let up = w.iter().filter(|b| b.is_ascii_uppercase()).count();
+/// Single-pass case classification + lower-casing (zero-copy when already lowercase).
+/// Returns `(form, lower_slice)` for `form` in `0..=2`, or `None` for mixed-case (`form == 3`).
+#[inline(always)]
+fn form_and_lower<'a>(w: &'a [u8], buf: &'a mut [u8; MAXW]) -> Option<(u8, &'a [u8])> {
+    let mut up = 0usize;
+    let mut alpha = 0usize;
+    let first_up = !w.is_empty() && w[0].is_ascii_uppercase();
+    for &b in w {
+        if b.is_ascii_uppercase() {
+            up += 1;
+            alpha += 1;
+        } else if b.is_ascii_lowercase() {
+            alpha += 1;
+        }
+    }
     if up == 0 {
-        0
-    } else if up == 1 && w[0].is_ascii_uppercase() {
-        1
-    } else if w.len() > 1 && up == w.iter().filter(|b| b.is_ascii_alphabetic()).count() {
-        2
+        Some((0, w))
+    } else if up == 1 && first_up {
+        let l = &mut buf[..w.len()];
+        l.copy_from_slice(w);
+        l[0] = l[0].to_ascii_lowercase();
+        Some((1, l))
+    } else if w.len() > 1 && up == alpha {
+        let l = &mut buf[..w.len()];
+        l.copy_from_slice(w);
+        l.make_ascii_lowercase();
+        Some((2, l))
     } else {
-        3
+        None
     }
 }
 
@@ -139,21 +157,74 @@ fn line_chunks(d: &[u8], t: usize) -> Vec<(usize, usize)> {
 /// `f` over 0..n in contiguous ranges on every allowed thread; results in index order (same values as a serial
 /// loop: each item is computed alone).
 fn par_items<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let t = crate::knobs::threads().min(n.max(1));
-    if t <= 1 || n < 2 {
-        return (0..n).map(f).collect();
+    crate::archive::par_map_work(n, crate::knobs::threads().min(n.max(1)), f)
+}
+
+#[inline(always)]
+fn dot_scalar(a: &[f32], b: &[f32]) -> f32 {
+    let mut s = [0.0f32; 8];
+    let (ac, bc) = (a.chunks_exact(8), b.chunks_exact(8));
+    let (ar, br) = (ac.remainder(), bc.remainder());
+    for (x, y) in ac.zip(bc) {
+        for j in 0..8 {
+            s[j] += x[j] * y[j];
+        }
     }
-    let per = n.div_ceil(t);
-    let f = &f;
-    std::thread::scope(|sc| {
-        let hs: Vec<_> = (0..t).map(|k| sc.spawn(move || (k * per..((k + 1) * per).min(n)).map(f).collect::<Vec<T>>())).collect();
-        hs.into_iter().flat_map(|h| h.join().expect("wdict worker")).collect()
-    })
+    let mut t = (s[0] + s[1]) + (s[2] + s[3]) + ((s[4] + s[5]) + (s[6] + s[7]));
+    for (&x, &y) in ar.iter().zip(br) {
+        t += x * y;
+    }
+    t
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    while i + 16 <= n {
+        unsafe {
+            let a0 = _mm256_loadu_ps(ap.add(i));
+            let b0 = _mm256_loadu_ps(bp.add(i));
+            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(a0, b0));
+            let a1 = _mm256_loadu_ps(ap.add(i + 8));
+            let b1 = _mm256_loadu_ps(bp.add(i + 8));
+            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(a1, b1));
+        }
+        i += 16;
+    }
+    let sum = _mm256_add_ps(acc0, acc1);
+    let hi = _mm256_extractf128_ps(sum, 1);
+    let lo = _mm256_castps256_ps128(sum);
+    let s4 = _mm_add_ps(lo, hi);
+    let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    let s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    let mut t = _mm_cvtss_f32(s1);
+    while i < n {
+        t += a[i] * b[i];
+        i += 1;
+    }
+    t
+}
+
+#[inline(always)]
+fn dot_f32(a: &[f32], b: &[f32], avx2: bool) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        return unsafe { dot_avx2(a, b) };
+    }
+    let _ = avx2;
+    dot_scalar(a, b)
 }
 
 /// Orders the classes in `ids` (rows of c) by recursive bisection: sort by the projection on the principal axis of
 /// the group (power iteration), split in halves, recurse.
-fn bisect(c: &[f32], dim: usize, ids: &mut [usize], iters: usize) {
+fn bisect(c: &[f32], dim: usize, ids: &mut [usize], iters: usize, avx2: bool) {
     let n = ids.len();
     if n < 2 {
         return;
@@ -165,16 +236,20 @@ fn bisect(c: &[f32], dim: usize, ids: &mut [usize], iters: usize) {
         }
     }
     let mut v: Vec<f32> = (0..dim).map(|j| ((j * 2654435761usize >> 7) % 17) as f32 - 8.0).collect();
+    let mut centered = vec![0f32; dim];
     for _ in 0..iters {
         let mut nv = vec![0f32; dim];
         for &i in ids.iter() {
             let r = &c[i * dim..(i + 1) * dim];
-            let p: f32 = r.iter().zip(&mean).zip(&v).map(|((x, m), y)| (x - m) * y).sum();
-            for ((t, x), m) in nv.iter_mut().zip(r).zip(&mean) {
-                *t += p * (x - m);
+            for ((dst, &x), &m) in centered.iter_mut().zip(r).zip(&mean) {
+                *dst = x - m;
+            }
+            let p = dot_f32(&centered, &v, avx2);
+            for (t, &cm) in nv.iter_mut().zip(&centered) {
+                *t += p * cm;
             }
         }
-        let s = nv.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let s = dot_f32(&nv, &nv, avx2).sqrt();
         if s == 0.0 {
             break;
         }
@@ -182,11 +257,11 @@ fn bisect(c: &[f32], dim: usize, ids: &mut [usize], iters: usize) {
             *a = b / s;
         }
     }
-    let proj = |i: usize| -> f32 { c[i * dim..(i + 1) * dim].iter().zip(&v).map(|(x, y)| x * y).sum() };
+    let proj = |i: usize| -> f32 { dot_f32(&c[i * dim..(i + 1) * dim], &v, avx2) };
     ids.sort_by(|&a, &b| proj(a).partial_cmp(&proj(b)).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
     let (l, r) = ids.split_at_mut(n / 2);
-    bisect(c, dim, l, iters);
-    bisect(c, dim, r, iters);
+    bisect(c, dim, l, iters, avx2);
+    bisect(c, dim, r, iters, avx2);
 }
 
 /// Clusters the vocabulary (ids by falling frequency) into K classes; returns the word ids of each class, most
@@ -222,7 +297,14 @@ fn cluster(v: usize, freq: &[u32], seq: &dyn Fn(&mut dyn FnMut(u32))) -> Vec<Vec
     let k = K.min(vc.max(1));
     let mut c: Vec<f32> = m[..k * dim].to_vec();
     c.resize(K * dim, 0.0);
-    let dot = |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| x * y).sum() };
+    let avx2 = {
+        #[cfg(target_arch = "x86_64")]
+        { is_x86_feature_detected!("avx2") }
+        #[cfg(not(target_arch = "x86_64"))]
+        { false }
+    };
+    let dot = |a: &[f32], b: &[f32]| dot_f32(a, b, avx2);
+    let mut prev_asg: Vec<usize> = Vec::new();
     let mut asg: Vec<usize>;
     for _ in 0..20 {
         asg = par_items(vc, |i| {
@@ -236,6 +318,11 @@ fn cluster(v: usize, freq: &[u32], seq: &dyn Fn(&mut dyn FnMut(u32))) -> Vec<Vec
             }
             best.1
         });
+        if asg == prev_asg {
+            break;
+        }
+        prev_asg.clear();
+        prev_asg.extend_from_slice(&asg);
         let mut nc = vec![0f32; K * dim];
         for i in 0..vc {
             let w = (freq[i] as f32).sqrt();
@@ -258,7 +345,7 @@ fn cluster(v: usize, freq: &[u32], seq: &dyn Fn(&mut dyn FnMut(u32))) -> Vec<Vec
     // similar classes get similar numbers: recursive bisection of the centroids along their main axis, so the bits
     // of a lead byte go from coarse to fine (the model predicts them in that order)
     let mut perm: Vec<usize> = (0..K).collect();
-    bisect(&c, dim, &mut perm, 30);
+    bisect(&c, dim, &mut perm, 30, avx2);
     let mut nc = vec![0f32; K * dim];
     for (new, &old) in perm.iter().enumerate() {
         nc[new * dim..(new + 1) * dim].copy_from_slice(&c[old * dim..(old + 1) * dim]);
@@ -266,8 +353,29 @@ fn cluster(v: usize, freq: &[u32], seq: &dyn Fn(&mut dyn FnMut(u32))) -> Vec<Vec
     c = nc;
     // scores of every word against every class: clustered words by their vectors, the rest by accumulating the
     // centroid components of their neighbours
-    let mut score: Vec<f32> = par_items(vc, |i| (0..K).map(|q| dot(&m[i * dim..(i + 1) * dim], &c[q * dim..(q + 1) * dim])).collect::<Vec<f32>>()).concat();
-    score.resize(v * K, 0.0);
+    let mut score = vec![0f32; v * K];
+    {
+        let nt = crate::knobs::threads().max(1).min(vc.max(1));
+        let per = vc.div_ceil(nt);
+        let parts: Vec<Vec<f32>> = par_items(nt, |tid| {
+            let a = tid * per;
+            let b = ((tid + 1) * per).min(vc);
+            let mut part = vec![0f32; b.saturating_sub(a) * K];
+            for (local, i) in (a..b).enumerate() {
+                let r = &m[i * dim..(i + 1) * dim];
+                let out = &mut part[local * K..(local + 1) * K];
+                for q in 0..K {
+                    out[q] = dot_f32(r, &c[q * dim..(q + 1) * dim], avx2);
+                }
+            }
+            part
+        });
+        let mut off = 0usize;
+        for part in parts {
+            score[off..off + part.len()].copy_from_slice(&part);
+            off += part.len();
+        }
+    }
     if v > vc {
         let mut prev = u32::MAX;
         seq(&mut |i: u32| {
@@ -292,6 +400,18 @@ fn cluster(v: usize, freq: &[u32], seq: &dyn Fn(&mut dyn FnMut(u32))) -> Vec<Vec
     let mut ord: Vec<usize> = (0..K).collect();
     for i in 0..v {
         let s = &score[i * K..(i + 1) * K];
+        let mut best_q = 0usize;
+        let mut best_s = s[0];
+        for q in 1..K {
+            if s[q] > best_s {
+                best_s = s[q];
+                best_q = q;
+            }
+        }
+        if cls[best_q].len() < PER {
+            cls[best_q].push(i as u32);
+            continue;
+        }
         ord.sort_by(|&a, &b| s[b].partial_cmp(&s[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
         for &q in &ord {
             if cls[q].len() < PER {
@@ -308,7 +428,7 @@ fn cluster(v: usize, freq: &[u32], seq: &dyn Fn(&mut dyn FnMut(u32))) -> Vec<Vec
         if e > 2 {
             let mut with: Vec<usize> = c[1..e].iter().filter(|&&i| (i as usize) < vc).map(|&i| i as usize).collect();
             let rest: Vec<u32> = c[1..e].iter().filter(|&&i| i as usize >= vc).copied().collect();
-            bisect(&m, dim, &mut with, 6);
+            bisect(&m, dim, &mut with, 6, avx2);
             for (q, x) in with.iter().map(|&i| i as u32).chain(rest).enumerate() {
                 c[1 + q] = x;
             }
@@ -347,13 +467,16 @@ fn analyse_inner(d: &[u8], gate: bool) -> Option<(Vec<u8>, usize)> {
     if gate && t * 100 < n * 55 {
         return None;
     }
+    if d.len() >= 1 << 20 {
+        crate::progress::phase_stream("building word dictionary");
+    }
     let vocab = {
     // 1. count the words (lower-cased)
     // per chunk on every core, each chunk's counts split into PARTS flat open-addressed tables backed by one arena;
     // the parts are merged on every core and only the words that make the vocabulary leave them. Sorted below.
     const PARTS: usize = 64;
     struct Part {
-        entries: Vec<(u64, u8, u32)>,
+        entries: Vec<(u64, u64, u8, u32)>,
         slots: Vec<u32>,
     }
     let count = |d: &[u8]| -> (Vec<u8>, Vec<Part>) {
@@ -362,19 +485,16 @@ fn analyse_inner(d: &[u8], gate: bool) -> Option<(Vec<u8>, usize)> {
         let mut buf = [0u8; MAXW];
         words(d, |a, b| {
             let w = &d[a..b];
-            if w.len() <= MAXW && form(w) < 3 {
-                let l = &mut buf[..w.len()];
-                l.copy_from_slice(w);
-                l.make_ascii_lowercase();
-                let h = fx_bytes(l);
-                let pt = &mut cnt[(h as usize) & (PARTS - 1)];
+            if w.len() <= MAXW {
+                if let Some((_, l)) = form_and_lower(w, &mut buf) {
+                    let h = fx_bytes(l);
+                    let pt = &mut cnt[(h as usize) & (PARTS - 1)];
                 if pt.entries.len() * 2 >= pt.slots.len() {
                     let ncap = pt.slots.len() * 2;
                     let mut ns = vec![0u32; ncap];
                     let nmask = ncap - 1;
-                    for (idx, &(off, len, _)) in pt.entries.iter().enumerate() {
-                        let s = &arena[off as usize..off as usize + len as usize];
-                        let mut p = ((fx_bytes(s) >> 6) as usize) & nmask;
+                    for (idx, &(eh, _, _, _)) in pt.entries.iter().enumerate() {
+                        let mut p = ((eh >> 6) as usize) & nmask;
                         while ns[p] != 0 {
                             p = (p + 1) & nmask;
                         }
@@ -389,16 +509,17 @@ fn analyse_inner(d: &[u8], gate: bool) -> Option<(Vec<u8>, usize)> {
                     if slot == 0 {
                         let off = arena.len() as u64;
                         arena.extend_from_slice(l);
-                        pt.entries.push((off, l.len() as u8, 1));
+                        pt.entries.push((h, off, l.len() as u8, 1));
                         pt.slots[p] = pt.entries.len() as u32;
                         break;
                     }
                     let e = &mut pt.entries[slot as usize - 1];
-                    if &arena[e.0 as usize..e.0 as usize + e.1 as usize] == l {
-                        e.2 += 1;
+                    if e.0 == h && &arena[e.1 as usize..e.1 as usize + e.2 as usize] == l {
+                        e.3 += 1;
                         break;
                     }
                     p = (p + 1) & mask;
+                }
                 }
             }
         });
@@ -411,7 +532,7 @@ fn analyse_inner(d: &[u8], gate: bool) -> Option<(Vec<u8>, usize)> {
     let merged: Vec<Vec<(Box<[u8]>, u32)>> = par_items(PARTS, |q| {
         let mut m: FastMap<&[u8], u32> = FastMap::default();
         for (arena, cnt) in &parts {
-            for &(off, len, c) in &cnt[q].entries {
+            for &(_, off, len, c) in &cnt[q].entries {
                 let w = &arena[off as usize..off as usize + len as usize];
                 *m.entry(w).or_insert(0) += c;
             }
@@ -435,14 +556,10 @@ fn analyse_inner(d: &[u8], gate: bool) -> Option<(Vec<u8>, usize)> {
         if w.len() > MAXW {
             return (3, u32::MAX);
         }
-        let f = form(w);
-        if f == 3 {
+        let Some((f, l)) = form_and_lower(w, buf) else {
             return (3, u32::MAX);
-        }
-        let l = &mut buf[..w.len()];
-        l.copy_from_slice(w);
-        l.make_ascii_lowercase();
-        (f, ids.get(&*l).copied().unwrap_or(u32::MAX))
+        };
+        (f, ids.get(l).copied().unwrap_or(u32::MAX))
     };
     // 3. classes
     // the word ids in text order: looked up on every core in waves of 4 MB line-aligned pieces (one per thread), then

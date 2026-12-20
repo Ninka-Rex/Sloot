@@ -9,6 +9,8 @@ use super::*;
 pub(super) struct Aud {
     pub(super) ch: usize,
     pub(super) bps: usize,
+    j: usize,
+    c: usize,
     pub(super) avg: [u32; 16],
     pub(super) hist: [[u32; 4]; 16],
 }
@@ -18,14 +20,14 @@ pub(super) const AUDN: usize = 12;
 
 impl Aud {
     pub(super) fn new(st: usize) -> Aud {
-        Aud { ch: (st >> 8).clamp(1, 16), bps: (st & 0xFF).clamp(1, 4), avg: [256; 16], hist: [[0; 4]; 16] }
+        Aud { ch: (st >> 8).clamp(1, 16), bps: (st & 0xFF).clamp(1, 4), j: 0, c: 0, avg: [256; 16], hist: [[0; 4]; 16] }
     }
     /// Contexts for the next byte; returns the mixer selector (< 16).
     pub(super) fn contexts(&self, buf: &[u8], cx: &mut [u64]) -> usize {
-        let (ch, bps) = (self.ch, self.bps);
+        let bps = self.bps;
         let i = buf.len();
-        let j = i % bps;
-        let c = (i / bps) % ch;
+        let j = self.j;
+        let c = self.c;
         let mut hi = 0u32;
         for k in 0..j {
             hi = hi << 8 | buf[i - j + k] as u32;
@@ -60,9 +62,11 @@ impl Aud {
         (j.min(1) << 3) | (l1 as usize >> 2).min(7)
     }
     pub(super) fn push(&mut self, buf: &[u8]) {
-        let n = buf.len();
-        if n % self.bps == 0 {
-            let c = (n / self.bps - 1) % self.ch;
+        self.j += 1;
+        if self.j == self.bps {
+            self.j = 0;
+            let n = buf.len();
+            let c = self.c;
             let mut u = 0u32;
             for k in 0..self.bps {
                 u = u << 8 | buf[n - self.bps + k] as u32;
@@ -70,6 +74,7 @@ impl Aud {
             self.avg[c] = self.avg[c] - (self.avg[c] >> 4) + u.min(1 << 26);
             let h = &mut self.hist[c];
             *h = [u, h[0], h[1], h[2]];
+            self.c = if c + 1 == self.ch { 0 } else { c + 1 };
         }
     }
 }
@@ -515,23 +520,15 @@ impl Model {
                     cx[k + 7] = hash(123, (e(1) | lb(1) << 9 | e(0) << 12) << 32 | (e(2) | lb(2) << 9));
                     cx[k + 8] = hash(124, f0 << 32 | f1.min(15) | f2.min(15) << 4 | e(2) << 8 | lb(2) << 17);
                     // the last punctuation byte within 64 bytes and how far back, and the last two (the main model's
-                    // searched features 16 and 23)
+                    // searched features 16 and 23), tracked in O(1) inside `byte_done`
                     let n = self.buf.len();
-                    let (mut p1, mut d1, mut p2) = (0u64, 0u64, 0u64);
-                    let mut seen = 0;
-                    for j in 1..=n.min(64) {
-                        let b = self.buf[n - j];
-                        if b.is_ascii_punctuation() {
-                            if seen == 0 {
-                                p1 = b as u64;
-                                d1 = j.min(15) as u64;
-                            } else {
-                                p2 = b as u64;
-                                break;
-                            }
-                            seen += 1;
-                        }
-                    }
+                    let (p1, d1, p2) = if self.punc_pos[0] > 0 && n - self.punc_pos[0] < 64 {
+                        let d1 = (n - self.punc_pos[0] + 1).min(15) as u64;
+                        let p2 = if self.punc_pos[1] > 0 && n - self.punc_pos[1] < 64 { self.punc_byte[1] as u64 } else { 0 };
+                        (self.punc_byte[0] as u64, d1, p2)
+                    } else {
+                        (0u64, 0u64, 0u64)
+                    };
                     cx[k + 10] = hash(126, p1 | d1 << 8 | (c4 & 0xff) << 16);
                     cx[k + 11] = hash(127, p1 | p2 << 8 | self.word << 16);
                     cx[k + 9] = hash(125, (f0 ^ 0x149) << 32 | f1.min(255) | f2.min(255) << 8 | (c4 & 0xff) << 16 | (x.in_tok as u64) << 24);
@@ -640,25 +637,83 @@ impl Model {
         }
     }
 
+    /// Exact integer division `((err * x) << 13) / e2` (truncating toward zero) using a precomputed reciprocal
+    /// `inv = (1u64 << 34) / e2`. Mathematically exact for `|err| <= 255`, `|x| <= 512`, `4096 <= e2 <= (1 << 20)`:
+    /// `a = |err * x| << 13 < 2^31`, so `a * inv < 2^53 < 2^64` and `a / e2 - ((a * inv) >> 34) < 1 + 1/8`.
+    #[inline(always)]
+    fn nlms_step(err: i64, x: i64, e2: u64, inv: u64) -> i64 {
+        let p = err * x;
+        let a = p.unsigned_abs() << 13;
+        let mut q = (a * inv) >> 34;
+        q += (a - q * e2 >= e2) as u64;
+        if p >= 0 { q as i64 } else { -(q as i64) }
+    }
+
     /// Image model v2 (exp 176): predictions of the next byte (same channel) from its neighbours, corrected by how
     /// the previous channel of this pixel missed its own prediction (colour channels move together), and the local
     /// error energy (flat or busy region) as a selector.
     pub(super) fn img_v2(&mut self, st: usize, ch: usize, cx: &mut [u64; MAXC]) {
         let p = self.buf.len();
-        let px = |back: usize| if back > 0 && p >= back { self.buf[p - back] as i32 } else { 0 };
-        let k = (p % ch) as u64;
-        let (w, n, nw) = (px(ch), px(st), px(st + ch));
-        let ne = if st > ch { px(st - ch) } else { n };
-        let (ww, nn) = (px(2 * ch), px(2 * st));
+        let buf = self.buf.as_slice();
+        let k = match ch {
+            1 => 0,
+            2 => p & 1,
+            4 => p & 3,
+            _ => p % ch,
+        } as usize;
+        let ku = k as u64;
+        let interior = st >= 2 * ch && p >= 2 * st + 2 * ch;
+        let (w, n, nw, ne, ww, nn, nne) = if interior {
+            // SAFETY: p >= 2 * st + 2 * ch and st > ch, so all offsets below are in 0..p <= buf.len()
+            unsafe {
+                (
+                    *buf.get_unchecked(p - ch) as i32,
+                    *buf.get_unchecked(p - st) as i32,
+                    *buf.get_unchecked(p - st - ch) as i32,
+                    *buf.get_unchecked(p - st + ch) as i32,
+                    *buf.get_unchecked(p - 2 * ch) as i32,
+                    *buf.get_unchecked(p - 2 * st) as i32,
+                    *buf.get_unchecked(p - 2 * st + ch) as i32,
+                )
+            }
+        } else {
+            let px = |back: usize| if back > 0 && p >= back { buf[p - back] as i32 } else { 0 };
+            let (w, n, nw) = (px(ch), px(st), px(st + ch));
+            let ne = if st > ch { px(st - ch) } else { n };
+            let (ww, nn) = (px(2 * ch), px(2 * st));
+            let nne = if 2 * st > ch { px(2 * st - ch) } else { 0 };
+            (w, n, nw, ne, ww, nn, nne)
+        };
         let cl = |v: i32| v.clamp(0, 255);
         let grad = cl(w + n - nw);
         let med = crate::pix::median_edge(w, n, nw);
         // the previous channel of this pixel: how far it was from its own gradient prediction, and its deltas
-        let (rc, dh, dv) = if k > 0 {
-            let (c, cw, cn, cnw) = (px(1), px(1 + ch), px(1 + st), px(1 + st + ch));
-            (c - cl(cw + cn - cnw), c - cw, c - cn)
+        let (p1, p2, rc, dh, dv) = if k > 0 {
+            let (c, cw, cn, cnw) = if interior {
+                unsafe {
+                    (
+                        *buf.get_unchecked(p - 1) as i32,
+                        *buf.get_unchecked(p - 1 - ch) as i32,
+                        *buf.get_unchecked(p - 1 - st) as i32,
+                        *buf.get_unchecked(p - 1 - st - ch) as i32,
+                    )
+                }
+            } else {
+                let px = |back: usize| if back > 0 && p >= back { buf[p - back] as i32 } else { 0 };
+                (px(1), px(1 + ch), px(1 + st), px(1 + st + ch))
+            };
+            let p2 = if k >= 2 {
+                if interior {
+                    unsafe { *buf.get_unchecked(p - 2) as i32 }
+                } else {
+                    buf[p - 2] as i32
+                }
+            } else {
+                0
+            };
+            (c, p2, c - cl(cw + cn - cnw), c - cw, c - cn)
         } else {
-            (0, 0, 0)
+            (0, 0, 0, 0, 0)
         };
         let e = (w - nw).abs() + (n - nw).abs() + (n - ne).abs() + (w - ww).abs() / 2 + (n - nn).abs() / 2;
         let eq = if e == 0 { 0 } else { (32 - (e as u32).leading_zeros()).min(15) as usize };
@@ -668,19 +723,40 @@ impl Model {
         // NLMS: learn the previous byte's residual, then predict this one (APM context)
         let nl = &mut self.nl;
         if nl.pending && p > 0 {
-            let err = self.buf[p - 1] as i64 - 128 - nl.pred;
+            let err = buf[p - 1] as i64 - 128 - nl.pred;
             nl.err[nl.c] = err as i32;
-            let e2: i64 = nl.x.iter().map(|&v| v * v).sum::<i64>() + 4096;
-            let c = nl.c;
-            for j in 0..8 {
-                nl.w[c][j] += ((err * nl.x[j]) << 16) * 128 / 1024 / e2;
+            if err != 0 {
+                let e2: i64 = nl.x.iter().map(|&v| v * v).sum::<i64>() + 4096;
+                let c = nl.c;
+                let e2u = e2 as u64;
+                let fast_ok = e2u <= (1 << 20) && err.unsigned_abs() <= 255;
+                if fast_ok {
+                    let inv = (1u64 << 34) / e2u;
+                    for j in 0..8 {
+                        let x = nl.x[j];
+                        if x != 0 {
+                            debug_assert!(x.unsigned_abs() <= 512);
+                            nl.w[c][j] += Self::nlms_step(err, x, e2u, inv);
+                        }
+                    }
+                } else {
+                    for j in 0..8 {
+                        let x = nl.x[j];
+                        if x != 0 {
+                            nl.w[c][j] += ((err * x) << 13) / e2;
+                        }
+                    }
+                }
             }
         }
-        let nne = if 2 * st > ch { px(2 * st - ch) } else { 0 };
-        let ic = if k > 0 { (w + px(1) - px(1 + ch) - 128) as i64 } else { (n + ne - nne - 128) as i64 };
+        let ic = if k > 0 {
+            (w + p1 - (if interior { unsafe { *buf.get_unchecked(p - 1 - ch) as i32 } } else if p > ch { buf[p - 1 - ch] as i32 } else { 0 }) - 128) as i64
+        } else {
+            (n + ne - nne - 128) as i64
+        };
         let (wi, ni, nwi, nei) = (w as i64 - 128, n as i64 - 128, nw as i64 - 128, ne as i64 - 128);
         nl.x = [wi, ni, nwi, nei, ww as i64 - 128, nn as i64 - 128, wi + ni - nwi, ic];
-        let cu = k as usize & 3;
+        let cu = k & 3;
         let pr: i64 = nl.w[cu].iter().zip(&nl.x).map(|(&a, &x)| a * x).sum::<i64>() >> 16;
         nl.pred = pr.clamp(-128, 127);
         nl.c = cu;
@@ -688,49 +764,106 @@ impl Model {
         self.ilp = (nl.pred + 128) as u32;
         // inter-channel deltas (exp 176 ablation: the strongest image contexts): a neighbour's value with (this
         // pixel's coded channels - the same channels of that neighbour)
-        let (p1, p2) = (if k >= 1 { px(1) } else { 0 }, if k >= 2 { px(2) } else { 0 });
-        let dlt = |off: usize| -> u64 {
-            let d1 = if k >= 1 { p1 - px(off + 1) } else { 0 };
-            let d2 = if k >= 2 { p2 - px(off + 2) } else { 0 };
-            ((d1 + 256) as u64) << 9 | (d2 + 256) as u64
+        const ZERO_DLT: u64 = (256u64 << 9) | 256u64;
+        let (d_w, d_n, d_nw, d_ne, d_ww, d_nn) = if k == 0 {
+            (ZERO_DLT, ZERO_DLT, ZERO_DLT, if st > ch { ZERO_DLT } else { 0 }, ZERO_DLT, ZERO_DLT)
+        } else if interior {
+            let dlt = |off: usize| -> u64 {
+                // SAFETY: interior guarantees p >= 2 * st + 2 * ch and off <= 2 * st; k >= 1 and off + k <= 2 * st + ch + 3
+                let d1 = p1 - unsafe { *buf.get_unchecked(p - off - 1) as i32 };
+                let d2 = if k >= 2 { p2 - unsafe { *buf.get_unchecked(p - off - 2) as i32 } } else { 0 };
+                ((d1 + 256) as u64) << 9 | (d2 + 256) as u64
+            };
+            (dlt(ch), dlt(st), dlt(st + ch), dlt(st - ch), dlt(2 * ch), dlt(2 * st))
+        } else {
+            let px = |back: usize| if back > 0 && p >= back { buf[p - back] as i32 } else { 0 };
+            let dlt = |off: usize| -> u64 {
+                let d1 = p1 - px(off + 1);
+                let d2 = if k >= 2 { p2 - px(off + 2) } else { 0 };
+                ((d1 + 256) as u64) << 9 | (d2 + 256) as u64
+            };
+            (dlt(ch), dlt(st), dlt(st + ch), if st > ch { dlt(st - ch) } else { 0 }, dlt(2 * ch), dlt(2 * st))
         };
-        let s0 = p - k as usize;
-        let mut wp = 0u64;
-        for j in 0..ch.min(4) {
-            wp = wp << 8 | if s0 >= ch { self.buf[s0 - ch + j] as u64 } else { 0 };
-        }
-        let mut cur = 0u64;
-        for j in 0..(k as usize).min(4) {
-            cur = cur << 8 | self.buf[s0 + j] as u64;
-        }
-        cx[0] = hash(34, k << 16 | u(cl(grad + rc)));
-        cx[1] = hash(35, k << 20 | u((w + ne) >> 1) << 4 | eq as u64);
-        cx[2] = hash(39, k << 16 | u(cl(n + dv)));
-        cx[3] = hash(42, k << 16 | u(med) << 8 | (self.c4 & 0xFF));
-        cx[4] = hash(46, k << 40 | u(w) << 20 | dlt(ch));
-        cx[5] = hash(47, k << 40 | u(n) << 20 | dlt(st));
-        cx[6] = hash(48, wp << 32 | cur << 4 | k);
-        cx[7] = hash(52, k << 20 | u(cl(w + dh)) << 10 | u(cl(n + dv)));
-        cx[8] = hash(53, k << 40 | u(nw) << 20 | dlt(st + ch));
-        cx[9] = hash(54, k << 40 | u(ne) << 20 | if st > ch { dlt(st - ch) } else { 0 });
-        cx[10] = hash(57, k << 40 | u(ww) << 20 | dlt(2 * ch));
-        cx[11] = hash(58, k << 40 | u(nn) << 20 | dlt(2 * st));
+        let s0 = p - k;
+        let (wp, cur) = if ch == 4 && interior {
+            let wp = unsafe { u32::from_be_bytes(*buf.as_ptr().add(s0 - 4).cast::<[u8; 4]>()) as u64 };
+            let cur = match k {
+                0 => 0u64,
+                1 => p1 as u64,
+                2 => ((unsafe { *buf.get_unchecked(s0) } as u64) << 8) | p1 as u64,
+                _ => ((unsafe { *buf.get_unchecked(s0) } as u64) << 16) | ((unsafe { *buf.get_unchecked(s0 + 1) } as u64) << 8) | p1 as u64,
+            };
+            (wp, cur)
+        } else {
+            let mut wp = 0u64;
+            if s0 >= ch {
+                for j in 0..ch.min(4) {
+                    wp = wp << 8 | buf[s0 - ch + j] as u64;
+                }
+            }
+            let mut cur = 0u64;
+            for j in 0..k.min(4) {
+                cur = cur << 8 | buf[s0 + j] as u64;
+            }
+            (wp, cur)
+        };
+        cx[0] = hash(34, ku << 16 | u(cl(grad + rc)));
+        cx[1] = hash(35, ku << 20 | u((w + ne) >> 1) << 4 | eq as u64);
+        cx[2] = hash(39, ku << 16 | u(cl(n + dv)));
+        cx[3] = hash(42, ku << 16 | u(med) << 8 | (self.c4 & 0xFF));
+        cx[4] = hash(46, ku << 40 | u(w) << 20 | d_w);
+        cx[5] = hash(47, ku << 40 | u(n) << 20 | d_n);
+        cx[6] = hash(48, wp << 32 | cur << 4 | ku);
+        cx[7] = hash(52, ku << 20 | u(cl(w + dh)) << 10 | u(cl(n + dv)));
+        cx[8] = hash(53, ku << 40 | u(nw) << 20 | d_nw);
+        cx[9] = hash(54, ku << 40 | u(ne) << 20 | d_ne);
+        cx[10] = hash(57, ku << 40 | u(ww) << 20 | d_ww);
+        cx[11] = hash(58, ku << 40 | u(nn) << 20 | d_nn);
         if let Some(m) = &mut self.im {
-            let pix = |off: usize| -> u64 {
+            let np = if ch == 4 && interior {
+                unsafe { u32::from_be_bytes(*buf.as_ptr().add(s0 - st).cast::<[u8; 4]>()) as u64 }
+            } else if s0 >= st {
                 let mut v = 0u64;
-                if s0 >= off {
-                    for j in 0..ch.min(4) {
-                        v = v << 8 | self.buf[s0 - off + j] as u64;
-                    }
+                for j in 0..ch.min(4) {
+                    v = v << 8 | buf[s0 - st + j] as u64;
                 }
                 v
+            } else {
+                0
             };
-            let (np, nwp, wwp) = (pix(st), pix(st + ch), pix(2 * ch));
-            let nep = if st > ch { pix(st - ch) } else { 0 };
             if k == 0 {
+                let (nwp, wwp, nep) = if ch == 4 && interior {
+                    unsafe {
+                        (
+                            u32::from_be_bytes(*buf.as_ptr().add(s0 - st - 4).cast::<[u8; 4]>()) as u64,
+                            u32::from_be_bytes(*buf.as_ptr().add(s0 - 8).cast::<[u8; 4]>()) as u64,
+                            u32::from_be_bytes(*buf.as_ptr().add(s0 - st + 4).cast::<[u8; 4]>()) as u64,
+                        )
+                    }
+                } else {
+                    let pix = |off: usize| -> u64 {
+                        let mut v = 0u64;
+                        if s0 >= off {
+                            for j in 0..ch.min(4) {
+                                v = v << 8 | buf[s0 - off + j] as u64;
+                            }
+                        }
+                        v
+                    };
+                    (pix(st + ch), pix(2 * ch), if st > ch { pix(st - ch) } else { 0 })
+                };
                 let h = (hash(wp ^ wwp.rotate_left(9), np ^ nwp.rotate_left(5) ^ nep.rotate_left(17)) as usize) & (m.t.len() - 1);
                 let prev = m.t[h] as usize;
-                let ok = m.pos > 0 && m.pos + ch <= p && (0..ch).all(|j| self.buf[m.pos + j] == self.buf[p - ch + j]);
+                let ok = m.pos > 0
+                    && m.pos + ch <= p
+                    && if ch == 4 {
+                        unsafe {
+                            u32::from_ne_bytes(*buf.as_ptr().add(m.pos).cast::<[u8; 4]>())
+                                == u32::from_ne_bytes(*buf.as_ptr().add(p - 4).cast::<[u8; 4]>())
+                        }
+                    } else {
+                        (0..ch).all(|j| buf[m.pos + j] == buf[p - ch + j])
+                    };
                 if ok {
                     m.len = (m.len + 1).min(65535);
                     m.pos += ch;
@@ -744,11 +877,42 @@ impl Model {
                 }
                 m.t[h] = p as u32;
             }
-            let (eb, okb) = if m.pos > 0 && m.pos + (k as usize) < p { (self.buf[m.pos + k as usize] as u64, 1u64) } else { (0, 0) };
+            let (eb, okb) = if m.pos > 0 && m.pos + k < p { (buf[m.pos + k] as u64, 1u64) } else { (0, 0) };
             let lb = if m.len == 0 { 0 } else { (32 - m.len.leading_zeros()).min(15) as u64 };
             // (exp 176 ablation: the match context is worth 3 %, N pixel 0.3 %; W+N pixel and match + W pixel ~0)
-            cx[12] = hash(66, np << 32 | cur << 4 | k);
-            cx[13] = hash(68, (eb | okb << 8) << 40 | cur << 4 | lb << 36 | k);
+            cx[12] = hash(66, np << 32 | cur << 4 | ku);
+            cx[13] = hash(68, (eb | okb << 8) << 40 | cur << 4 | lb << 36 | ku);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nlms_step_matches_exact_division() {
+        let errs = [-255i64, -254, -129, -128, -1, 1, 127, 128, 254, 255];
+        let xs = [-512i64, -383, -256, -128, -1, 1, 127, 255, 383, 512];
+        let e2s = [4096u64, 4097, 4200, 16384, 65535, 65536, 395794, 1 << 20];
+        for &e2 in &e2s {
+            let inv = (1u64 << 34) / e2;
+            for &err in &errs {
+                for &x in &xs {
+                    let want = ((err * x) << 13) / (e2 as i64);
+                    let got = Model::nlms_step(err, x, e2, inv);
+                    assert_eq!(got, want, "mismatch for err={err} x={x} e2={e2}");
+                }
+            }
+        }
+        // Dense sweep near division boundaries for worst-case minimum e2=4096 and maximum err/x
+        for e2 in [4096u64, 4097, 4099, 8191, 8193, 12345, 395794] {
+            let inv = (1u64 << 34) / e2;
+            for err in (-255i64..=255).step_by(3) {
+                for x in [-383i64, -128, -1, 1, 127, 383] {
+                    assert_eq!(Model::nlms_step(err, x, e2, inv), ((err * x) << 13) / (e2 as i64));
+                }
+            }
         }
     }
 }

@@ -3,20 +3,140 @@
 use super::*;
 
 impl Model {
+    /// Prepare byte-level state at `bpos == 0` (record column, image channel, cruise decision).
     #[inline(always)]
-    pub(super) fn p_k<const V: bool>(&mut self) -> u32 {
-        if self.bpos == 0 {
-            self.rcol = if self.rlen > 1 { (self.buf.len() % self.rlen) & 7 } else { 0 };
-            self.icol = if self.iv2 { (self.buf.len() % self.img.map_or(1, |i| i.1)) & 3 } else { 0 };
-            if self.cr_len > 0 {
-                self.cr = self.mlen >= self.cr_len && self.streak >= self.cr_k && (self.cr_p == 0 || {
-                    let e = (self.mexp >> 7) & 1;
-                    let lb = (self.mlen.min(31)) * 2 + e as usize;
-                    let q = self.mm.p(lb);
-                    (if e == 1 { q } else { 4095 - q }) >= self.cr_p
-                });
+    pub(super) fn begin_byte(&mut self) {
+        self.rcol = if self.rlen > 1 { (self.buf.len() % self.rlen) & 7 } else { 0 };
+        self.icol = if self.iv2 {
+            let p = self.buf.len();
+            match self.img.map_or(1, |i| i.1) {
+                1 => 0,
+                2 => p & 1,
+                4 => p & 3,
+                c => (p % c) & 3,
+            }
+        } else {
+            0
+        };
+        if self.cr_len > 0 {
+            self.cr = self.mlen >= self.cr_len && self.streak >= self.cr_k && (self.cr_p == 0 || {
+                let e = (self.mexp >> 7) & 1;
+                let lb = (self.mlen.min(31)) * 2 + e as usize;
+                let q = self.mm.p(lb);
+                (if e == 1 { q } else { 4095 - q }) >= self.cr_p
+            });
+        }
+    }
+
+    /// Encode one whole byte in cruise mode (bit-exact with 8 `p_cruise`/`update_cruise` steps).
+    #[inline(always)]
+    pub(super) fn enc_cruise_byte(&mut self, e: &mut Encoder, c: u8) {
+        let c1_base = ((self.c4 & 0xFF) as usize) << 8;
+        let mexp = self.mexp as u8;
+        let mlen_base = self.mlen.min(31) * 2;
+        let mut c0 = 1u32;
+        let mut matching = self.mlen > 0;
+        let mut o2 = self.o2.as_mut();
+        let o2_base = self.o2_base;
+        if matching && c == mexp {
+            for k in (0..8).rev() {
+                let y = (c >> k) as u32 & 1;
+                let lb = mlen_base + y as usize;
+                let p = ((self.mm.p(lb) << 4).clamp(32, 65535 - 32)) as u32;
+                e.encode(y, p);
+                self.o1.up(c1_base | c0 as usize, y);
+                if let Some(o2) = o2.as_deref_mut() {
+                    o2.up(o2_base | c0 as usize, y);
+                }
+                self.mm.up(lb, y);
+                c0 = c0 << 1 | y;
+            }
+            self.mact = true;
+            self.sel2 = mlen_base + (c as usize & 1);
+        } else {
+            for k in (0..8).rev() {
+                let y = (c >> k) as u32 & 1;
+                let mact = matching && (((mexp as u32 | 0x100) >> k) >> 1 == c0);
+                let (p12, lb) = if mact {
+                    let ev = (mexp >> k) as usize & 1;
+                    let lb = mlen_base + ev;
+                    (self.mm.p(lb), lb)
+                } else {
+                    matching = false;
+                    (self.o1.p(c1_base | c0 as usize), 0)
+                };
+                let p = ((p12 << 4).clamp(32, 65535 - 32)) as u32;
+                e.encode(y, p);
+                self.o1.up(c1_base | c0 as usize, y);
+                if let Some(o2) = o2.as_deref_mut() {
+                    o2.up(o2_base | c0 as usize, y);
+                }
+                if mact {
+                    self.mm.up(lb, y);
+                    self.sel2 = lb;
+                }
+                self.mact = mact;
+                c0 = c0 << 1 | y;
+            }
+            if !matching {
+                self.mlen = 0;
             }
         }
+        self.c0 = c0;
+        self.bpos = 8;
+        self.byte_done();
+    }
+
+    /// Decode one whole byte in cruise mode (bit-exact with 8 `p_cruise`/`update_cruise` steps).
+    #[inline(always)]
+    pub(super) fn dec_cruise_byte(&mut self, d: &mut Decoder) -> u8 {
+        let c1_base = ((self.c4 & 0xFF) as usize) << 8;
+        let mexp = self.mexp as u8;
+        let mlen_base = self.mlen.min(31) * 2;
+        let mut c0 = 1u32;
+        let mut matching = self.mlen > 0;
+        let mut o2 = self.o2.as_mut();
+        let o2_base = self.o2_base;
+        let mut mact = false;
+        let mut sel2 = 0;
+        for k in (0..8).rev() {
+            let (p12, lb) = if matching {
+                let ev = (mexp >> k) as usize & 1;
+                let lb = mlen_base + ev;
+                mact = true;
+                sel2 = lb;
+                (self.mm.p(lb), lb)
+            } else {
+                mact = false;
+                (self.o1.p(c1_base | c0 as usize), 0)
+            };
+            let p = ((p12 << 4).clamp(32, 65535 - 32)) as u32;
+            let y = d.decode(p);
+            self.o1.up(c1_base | c0 as usize, y);
+            if let Some(o2) = o2.as_deref_mut() {
+                o2.up(o2_base | c0 as usize, y);
+            }
+            if mact {
+                self.mm.up(lb, y);
+                if y != (mexp >> k) as u32 & 1 {
+                    matching = false;
+                }
+            }
+            c0 = c0 << 1 | y;
+        }
+        if !matching {
+            self.mlen = 0;
+        }
+        self.mact = mact;
+        self.sel2 = sel2;
+        self.c0 = c0;
+        self.bpos = 8;
+        self.byte_done();
+        (c0 & 0xFF) as u8
+    }
+
+    #[inline(always)]
+    pub(super) fn p_k_body<const V: bool>(&mut self) -> u32 {
         if self.cr {
             return self.p_cruise();
         }
@@ -37,22 +157,40 @@ impl Model {
             }
         }
         let c1 = (self.c4 & 0xFF) as usize;
-        // Prefetch a2 / a3 and mx2 / mx3 weight rows before the mixer dot products so L2/L3 latency overlaps
+        // Prefetch a2 / a3 and mx2 / mx3 weight rows before the mixer dot products so L2/L3 latency overlaps,
+        // and reuse the computed APM / mixer selectors below instead of recomputing them.
+        let mut a2c_pre = 0usize;
+        let mut a3c_pre = 0usize;
+        let mut sel2_pre = 0usize;
+        let mut sel3_pre = 0usize;
         if self.rev >= 13 {
-            let a2c = if self.iv2 { (self.ilp as usize) << 8 | self.c0 as usize } else { c1 << 8 | self.c0 as usize };
-            let p2 = self.a2.t.as_ptr().wrapping_add(a2c * 33);
+            a2c_pre = if self.iv2 { (self.ilp as usize) << 8 | self.c0 as usize } else { c1 << 8 | self.c0 as usize };
+            let p2 = self.a2.t.as_ptr().wrapping_add(a2c_pre * 33);
             crate::cm::prefetch(p2 as *const u8);
             crate::cm::prefetch(p2.wrapping_add(16) as *const u8);
             if let Some(a3) = &self.a3 {
-                let a3c = if self.iv2 { (self.ipred as usize) << 8 | self.c0 as usize } else { self.a3_base | self.c0 as usize };
-                let p3 = a3.t.as_ptr().wrapping_add(a3c * 33);
+                a3c_pre = if self.iv2 { (self.ipred as usize) << 8 | self.c0 as usize } else { self.a3_base | self.c0 as usize };
+                let p3 = a3.t.as_ptr().wrapping_add(a3c_pre * 33);
                 crate::cm::prefetch(p3 as *const u8);
                 crate::cm::prefetch(p3.wrapping_add(16) as *const u8);
             }
+            let ml_pre = if self.mlen == 0 { 0 } else if self.mlen < 16 { 1 } else if self.mlen < 32 { 2 } else { 3 };
+            let s1_pre = (if self.jp.is_some() || self.m3.is_some() || self.au.is_some() {
+                self.jsel
+            } else if self.iv2 {
+                self.eq
+            } else {
+                ml_pre * 4 + (c1 >> 6)
+            }) * 256 + self.c0 as usize;
+            let pw1 = self.mx.w.as_ptr().wrapping_add(s1_pre * self.mx.n) as *const u8;
+            crate::cm::prefetch(pw1);
+            if self.mx.n > 16 {
+                crate::cm::prefetch(pw1.wrapping_add(64));
+            }
             if let Some(m3) = &self.mx3 {
                 let c2 = (self.c4 >> 8 & 0xFF) as usize;
-                let s3 = (if self.iv2 { (self.ipred as usize) >> 4 } else { c2 >> 4 }) * 256 + self.c0 as usize;
-                let pw3 = m3.w.as_ptr().wrapping_add(s3 * m3.n) as *const u8;
+                sel3_pre = (if self.iv2 { (self.ipred as usize) >> 4 } else { c2 >> 4 }) * 256 + self.c0 as usize;
+                let pw3 = m3.w.as_ptr().wrapping_add(sel3_pre * m3.n) as *const u8;
                 crate::cm::prefetch(pw3);
                 if m3.n > 16 {
                     crate::cm::prefetch(pw3.wrapping_add(64));
@@ -60,7 +198,7 @@ impl Model {
             }
             if let Some(m2) = &self.mx2 {
                 if self.arm.is_none() {
-                    let s2 = (if self.iv2 {
+                    sel2_pre = (if self.iv2 {
                         self.icol * 2 + (self.eq > 4) as usize
                     } else if self.ext & 4 != 0 {
                         (self.cls as usize) & 7
@@ -69,7 +207,7 @@ impl Model {
                     } else {
                         c1 >> 5
                     }) * 256 + self.c0 as usize;
-                    let pw2 = m2.w.as_ptr().wrapping_add(s2 * m2.n) as *const u8;
+                    let pw2 = m2.w.as_ptr().wrapping_add(sel2_pre * m2.n) as *const u8;
                     crate::cm::prefetch(pw2);
                     if m2.n > 16 {
                         crate::cm::prefetch(pw2.wrapping_add(64));
@@ -138,24 +276,28 @@ impl Model {
         let sel1 = sel * 256 + self.c0 as usize;
         // the second mixer's weight set: channel and flatness (images), byte position (ARM64),
         // byte class (text/code), record column (structured), else the last byte
-        let sel2 = if self.iv2 {
-            self.icol * 2 + (self.eq > 4) as usize
-        } else if self.arm.is_some() {
-            (self.buf.len() & 3) * 2 + (ml > 0) as usize
-        } else if self.rev >= 13 && self.ext & 4 != 0 {
-            (self.cls as usize) & 7
-        } else if self.rev >= 13 && self.rlen > 1 {
-            self.rcol
+        let sel2 = if self.rev >= 13 && self.mx2.is_some() && self.arm.is_none() {
+            sel2_pre
         } else {
-            c1 >> 5
-        } * 256 + self.c0 as usize;
-        if let (Some(m2), Some(m3), Some(fm)) = (&mut self.mx2, &mut self.mx3, &mut self.fm) {
-            let c2 = (self.c4 >> 8 & 0xFF) as usize;
-            let sel3 = if self.rev >= 13 && self.iv2 {
-                (self.ipred as usize) >> 4
+            (if self.iv2 {
+                self.icol * 2 + (self.eq > 4) as usize
+            } else if self.arm.is_some() {
+                (self.buf.len() & 3) * 2 + (ml > 0) as usize
+            } else if self.rev >= 13 && self.ext & 4 != 0 {
+                (self.cls as usize) & 7
+            } else if self.rev >= 13 && self.rlen > 1 {
+                self.rcol
             } else {
-                c2 >> 4
-            } * 256 + self.c0 as usize;
+                c1 >> 5
+            }) * 256
+                + self.c0 as usize
+        };
+        if let (Some(m2), Some(m3), Some(fm)) = (&mut self.mx2, &mut self.mx3, &mut self.fm) {
+            let sel3 = if self.rev >= 13 {
+                sel3_pre
+            } else {
+                ((self.c4 >> 8 & 0xFF) as usize >> 4) * 256 + self.c0 as usize
+            };
             let n = self.mx.n;
             #[cfg(target_arch = "x86_64")]
             let fused = V && n >= 8 && m2.n == n && m3.n == n;
@@ -253,12 +395,10 @@ impl Model {
         };
         let pa = self.a1.p_lw(lo, w, a1c);
         let p = if self.rev >= 13 {
-            let a2c = if self.iv2 { (self.ilp as usize) << 8 | self.c0 as usize } else { c1 << 8 | self.c0 as usize };
-            let pb = self.a2.p_lw(lo, w, a2c);
-            let st = |q: i32| stretch((q >> 4).clamp(1, 4095));
+            let pb = self.a2.p_lw(lo, w, a2c_pre);
+            let st = |q: i32| stretch(q >> 4);
             if let Some(a3) = &mut self.a3 {
-                let a3c = if self.iv2 { (self.ipred as usize) << 8 | self.c0 as usize } else { self.a3_base | self.c0 as usize };
-                let pc = a3.p_lw(lo, w, a3c);
+                let pc = a3.p_lw(lo, w, a3c_pre);
                 squash16((s + st(pa) + 2 * st(pb) + 2 * st(pc)) / 6)
             } else {
                 squash16((s + st(pa) + 2 * st(pb)) >> 2)
@@ -522,6 +662,12 @@ impl Model {
             ps.byte(c);
         }
         self.buf.push(c);
+        if self.cdx.is_some() && c.is_ascii_punctuation() {
+            self.punc_pos[1] = self.punc_pos[0];
+            self.punc_byte[1] = self.punc_byte[0];
+            self.punc_pos[0] = self.buf.len();
+            self.punc_byte[0] = c;
+        }
         if let Some(r) = &mut self.lnk {
             r.byte(&self.buf);
         }
@@ -706,8 +852,8 @@ impl Model {
         self.find_slots();
         // speculative prefetch (exp 176): the second nibble's buckets are looked up at bit 4, right before use; when
         // the match model predicts this byte, fetch the buckets of its high nibble now (only a cache hint: the output
-        // does not change)
-        if self.mlen > 0 {
+        // does not change). Skip while cruising: `p_cruise` does not read hashed contexts.
+        if self.mlen > 0 && !(self.cr_len > 0 && self.mlen >= self.cr_len && self.streak >= self.cr_k) {
             let c0 = 0x10 | (self.mexp >> 4) as u64;
             for i in 0..self.n {
                 let h = hash(self.cx[i], c0);

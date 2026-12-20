@@ -255,8 +255,12 @@ pub struct App {
     quit_ok: bool,
     /// Extract jobs waiting for the answer to "files already there".
     overwrite: Option<overwrite::Ask>,
-    /// What the last drag out was of, for the KDE file manager's request to unpack it (see `take_drops`).
+    /// What the last drag out was of, for the KDE / XDS file manager's request to unpack it (see `take_drops`).
     drag_plan: Option<DragPlan>,
+    /// Linux: defer `drag_out` by one frame after setting `CursorIcon::Grabbing` so X11 applies the cursor before
+    /// the drag loop starts.
+    #[cfg(target_os = "linux")]
+    pending_drag: Option<Vec<String>>,
 }
 
 /// The items of a drag out, as `sloot x --only` takes them.
@@ -318,6 +322,8 @@ impl App {
             quit_ok: false,
             overwrite: None,
             drag_plan: None,
+            #[cfg(target_os = "linux")]
+            pending_drag: None,
         };
         if let Some(p) = first {
             app.start_open(&cc.egui_ctx, p, None);
@@ -393,17 +399,13 @@ impl App {
         }
         // (a job on the open archive only holds back what would change or replace that archive: new archives and
         // extractions of other archives join the queue; before, every drop was ignored while such a job ran)
-        let busy = self.busy();
+        let busy = self.open_busy();
         let archives = dropped.iter().filter(|p| archive::is_archive(p)).count();
         // (several archives dropped while the New archive window is open go into the new archive, as before 724ed45;
-        // one archive still opens in the main window)
+        // one archive still opens in the main window, even while another archive is extracting or testing)
         if archives > 1 && archives == dropped.len() && self.new.is_none() {
             self.extract_many(ctx, dropped);
         } else if dropped.len() == 1 && archives == 1 {
-            if busy {
-                self.error = Some("A job is still working on the open archive. Drop this one again when it is done, or drop several archives to extract them.".into());
-                return;
-            }
             self.start_open(ctx, dropped[0].clone(), None);
         } else if let Some(n) = &mut self.new {
             n.add(dropped);
@@ -468,13 +470,14 @@ impl App {
         true
     }
 
-    /// A job that works on the open archive (extract, test, edit ...) is on screen: such actions wait for it.
-    /// Creating archives does not count, so a new archive can be started while another is being made.
-    fn busy(&self) -> bool {
-        // (a finished job listed in the Jobs window holds nothing)
+    /// A job that modifies the currently open archive (`Edit` or `Repair`) is still active (running or queued).
+    /// Read-only jobs (`Extract`, `Test`) and jobs on other archives do not block opening, browsing, extracting,
+    /// testing, or adding more jobs to the queue.
+    fn open_busy(&self) -> bool {
+        let Some(open) = &self.open else { return false };
         self.jobs.iter().any(|j| {
             let j = cli::job_lock(j);
-            !matches!(j.tag, JobTag::Create(..)) && !(j.hidden && j.finish().is_some())
+            j.finish().is_none() && matches!(&j.tag, JobTag::Edit(p) | JobTag::Repair(p) if same_file(p, &open.path))
         })
     }
 
@@ -576,7 +579,7 @@ impl App {
 
     /// Right click > Extract: unpack just these entries (and what is below a folder) into a folder to choose.
     fn extract_sel(&mut self, ctx: &egui::Context, paths: Vec<String>) {
-        if self.busy() || paths.is_empty() {
+        if self.open_busy() || paths.is_empty() {
             return;
         }
         let Some((path, exe, pw, folder)) = self.target() else { return };
@@ -598,7 +601,7 @@ impl App {
     /// Rows dragged out of the list: unpack just them into a temporary folder (`sloot x --only=...`); when that is
     /// done the platform drag starts with the unpacked files (see `windows`).
     fn drag_out(&mut self, ctx: &egui::Context, paths: Vec<String>) {
-        if self.busy() || paths.is_empty() {
+        if self.open_busy() || paths.is_empty() {
             return;
         }
         let Some((path, exe, pw, folder)) = self.target() else { return };
@@ -691,7 +694,7 @@ impl App {
 
     /// The open folder archive when it can be edited now: (path, program, password, folder, password still needed).
     fn edit_target(&self) -> Option<(PathBuf, PathBuf, Option<Secret>, bool, bool)> {
-        if self.busy() {
+        if self.open_busy() {
             return None;
         }
         // editing commands (rm, compact, comment, rr, encrypt, decrypt) always run with the current program: a
@@ -793,7 +796,7 @@ impl App {
     fn save_comment(&mut self, ctx: &egui::Context, text: String) {
         let Some((path, _, pw, folder)) = self.target() else { return };
         let Some(exe) = self.exe.clone() else { return };
-        if !folder || self.busy() {
+        if !folder || self.open_busy() {
             return; // the draft stays
         }
         let file = std::env::temp_dir().join(format!("sloot-gui-comment-{}.txt", std::process::id()));
@@ -906,7 +909,7 @@ impl App {
 
     fn menu(&mut self, ui: &mut egui::Ui) -> Act {
         let mut act = Act::None;
-        let busy = self.busy();
+        let busy = self.open_busy();
         let ready = matches!(self.open.as_ref().map(|o| &o.state), Some(State::Ready(_)));
         let has_open = self.open.is_some();
         let sel = self.view.selected.clone();
@@ -1047,7 +1050,16 @@ impl App {
                 style::apply_theme(ctx, t);
             }
             Act::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            Act::DragOut(p) => self.drag_out(ctx, p),
+            Act::DragOut(p) => {
+                #[cfg(target_os = "linux")]
+                {
+                    self.pending_drag = Some(p);
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    ctx.request_repaint();
+                }
+                #[cfg(not(target_os = "linux"))]
+                self.drag_out(ctx, p);
+            }
             Act::ExtractSel(p) => self.extract_sel(ctx, p),
         }
     }
@@ -1373,19 +1385,19 @@ impl App {
         // (archive to open, made by a Create job: then it does not take the edit password)
         let mut open_created: Option<(PathBuf, bool)> = None;
         let mut closed: Vec<usize> = Vec::new();
+        let active_jobs = self.jobs.iter().filter(|j| cli::job_lock(j).finish().is_none()).count();
+        let quiet_done = self.show_jobs || active_jobs > 0;
         for i in 0..self.jobs.len() {
             let me = self.jobs[i].clone();
             let mut job = cli::job_lock(&me);
-            let mut close = job.window(ctx, &me);
+            let mut close = job.window(ctx, &me, quiet_done);
             if !job.handled
                 && let Some(f) = job.finish()
             {
                 job.handled = true;
                 let tag = job.tag.clone();
-                let create = matches!(tag, JobTag::Create(..));
-                // the state below belongs to the one job on the open archive; a Create job running beside it
-                // must not touch it
-                if !create {
+                let mutates = matches!(tag, JobTag::Edit(..) | JobTag::Repair(..));
+                if mutates {
                     if let Some(cf) = self.comment_file.take() {
                         let _ = std::fs::remove_file(cf);
                     }
@@ -1434,10 +1446,7 @@ impl App {
         }
         // a new archive finished while another job works on the open one: leave the open one alone (its own test,
         // set aside, only reads it)
-        let others_busy = self.jobs.iter().any(|j| {
-            let j = cli::job_lock(j);
-            !matches!(j.tag, JobTag::Create(..)) && !(j.hidden && j.finish().is_some()) && !(j.aside && j.running())
-        });
+        let others_busy = self.open_busy();
         if matches!(open_created, Some((_, true))) && others_busy {
             open_created = None;
         }
@@ -1480,7 +1489,7 @@ impl App {
                 }),
                 _ => None,
             });
-            let busy = self.busy();
+            let busy = self.open_busy();
             let out = properties::show(ctx, &mut self.show_props, &mut self.props, info, &mut self.settings, busy);
             if out.settings_changed {
                 self.settings.save();
@@ -2306,6 +2315,26 @@ fn table(ui: &mut egui::Ui, v: &mut View, entries: &[Entry], cols: &mut Vec<Col>
     (changed, act)
 }
 
+/// Imperative job title while waiting in the queue ("Extracting a.sloot" -> "Extract a.sloot").
+fn waiting_title(title: &str) -> String {
+    for (ing, base) in [
+        ("Extracting ", "Extract "),
+        ("Creating ", "Create "),
+        ("Testing ", "Test "),
+        ("Repairing ", "Repair "),
+        ("Adding ", "Add "),
+        ("Removing ", "Remove "),
+        ("Encrypting ", "Encrypt "),
+        ("Decrypting ", "Decrypt "),
+        ("Compacting ", "Compact "),
+    ] {
+        if let Some(rest) = title.strip_prefix(ing) {
+            return format!("{base}{rest}");
+        }
+    }
+    title.to_string()
+}
+
 impl App {
     /// Every job: running, waiting, finished. Start a waiting one now, pause, cancel, show its window, clear the
     /// finished ones, and how many run at once.
@@ -2355,7 +2384,7 @@ impl App {
                         let fin = j.finish();
                         match &fin {
                             None if j.waiting() => {
-                                ui.add(egui::ProgressBar::new(0.0).desired_width(90.0).desired_height(12.0).text("waiting"));
+                                ui.add_sized([90.0, 16.0], egui::Label::new(egui::RichText::new("Waiting").weak()));
                             }
                             None => {
                                 let (pct, _) = j.brief();
@@ -2372,13 +2401,17 @@ impl App {
                             }
                         }
                         let text = match &fin {
+                            None if j.waiting() => waiting_title(&j.title),
                             None => j.brief().1,
                             Some(f) => format!("{}: {}", j.title, f.message),
                         };
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if fin.is_some() {
+                            if let Some(f) = &fin {
                                 if (j.hidden || j.behind()) && ui.button("Close").clicked() {
                                     remove.push(i);
+                                }
+                                if f.ok && let JobTag::Extract(dir) = &j.tag && dir.is_dir() && ui.button("Show folder").clicked() {
+                                    cli::open_folder(dir);
                                 }
                             } else {
                                 if ui.button("Cancel").clicked() {
@@ -2499,6 +2532,11 @@ impl eframe::App for App {
         }
         self.handle_drops(&ctx);
         self.take_drops(&ctx);
+        #[cfg(target_os = "linux")]
+        if let Some(paths) = self.pending_drag.take() {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            self.drag_out(&ctx, paths);
+        }
         let act = self.menu(ui);
         self.apply(act, &ctx);
         self.status_bar(ui);

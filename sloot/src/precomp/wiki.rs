@@ -25,6 +25,33 @@
 use super::put_var;
 use super::redeflate::Rd;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let v = u64::from_le_bytes(c.try_into().unwrap());
+            h = (h.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 const P0: &[u8] = b"<page>\n    <title>";
 const P1: &[u8] = b"</title>\n    <id>";
@@ -107,32 +134,32 @@ fn content(t: &[u8]) -> Option<&[u8]> {
 fn ent_decode(c: &[u8]) -> Option<Vec<u8>> {
     let mut o = Vec::with_capacity(c.len());
     let mut i = 0;
-    while i < c.len() {
-        let b = c[i];
-        match b {
-            b'"' | b'<' | b'>' => return None,
-            b'&' => {
-                let r = &c[i..];
-                let (ch, l) = if r.starts_with(b"&quot;") {
-                    (b'"', 6)
-                } else if r.starts_with(b"&lt;") {
-                    (b'<', 4)
-                } else if r.starts_with(b"&gt;") {
-                    (b'>', 4)
-                } else if r.starts_with(b"&amp;") {
-                    (b'&', 5)
-                } else {
-                    return None;
-                };
-                o.push(ch);
-                i += l;
-            }
-            _ => {
-                o.push(b);
-                i += 1;
-            }
+    while let Some(rel) = memchr::memchr3(b'&', b'<', b'>', &c[i..]) {
+        let span = &c[i..i + rel];
+        if memchr::memchr(b'"', span).is_some() || c[i + rel] != b'&' {
+            return None;
         }
+        o.extend_from_slice(span);
+        let r = &c[i + rel..];
+        let (ch, l) = if r.starts_with(b"&quot;") {
+            (b'"', 6)
+        } else if r.starts_with(b"&lt;") {
+            (b'<', 4)
+        } else if r.starts_with(b"&gt;") {
+            (b'>', 4)
+        } else if r.starts_with(b"&amp;") {
+            (b'&', 5)
+        } else {
+            return None;
+        };
+        o.push(ch);
+        i += rel + l;
     }
+    let tail = &c[i..];
+    if memchr::memchr(b'"', tail).is_some() {
+        return None;
+    }
+    o.extend_from_slice(tail);
     if memchr::memmem::find(&o, b"</text>").is_some() {
         return None;
     }
@@ -191,46 +218,69 @@ fn wordy(b: u8) -> bool {
 }
 
 /// Whole-word occurrences of `t` (and of `t` with a lower-case first letter) -> TTOK / TTOKL.
-fn title_sub(x: &[u8], t: &[u8]) -> Vec<u8> {
-    let lower = t[0].is_ascii_uppercase().then(|| {
-        let mut l = t.to_vec();
-        l[0] = l[0].to_ascii_lowercase();
-        l
-    });
-    let mut o = Vec::with_capacity(x.len());
-    let mut i = 0;
+/// Returns `None` when no replacement occurred, avoiding allocation and copy.
+fn title_sub_wrapped(x: &[u8], t: &[u8], wrap: bool) -> Option<Vec<u8>> {
+    let first = t[0];
+    let lower0 = first.is_ascii_uppercase().then(|| first.to_ascii_lowercase());
+    let rest = &t[1..];
+    let tlen = t.len();
+    let mut o: Option<Vec<u8>> = None;
+    let mut last = 0usize;
+    let mut i = 0usize;
     while i < x.len() {
-        if i == 0 || !wordy(x[i - 1]) {
-            let hit = |p: &[u8]| x[i..].starts_with(p) && x.get(i + p.len()).is_none_or(|&b| !wordy(b));
-            if hit(t) {
-                o.push(TTOK);
-                i += t.len();
-                continue;
-            }
-            if let Some(l) = lower.as_deref().filter(|l| hit(l)) {
-                o.push(TTOKL);
-                i += l.len();
-                continue;
-            }
+        let rel = match lower0 {
+            Some(l0) => memchr::memchr2(first, l0, &x[i..]),
+            None => memchr::memchr(first, &x[i..]),
+        };
+        let Some(rel) = rel else { break };
+        let pos = i + rel;
+        let end = pos + tlen;
+        if (pos == 0 || !wordy(x[pos - 1])) && end <= x.len() && &x[pos + 1..end] == rest && x.get(end).is_none_or(|&b| !wordy(b)) {
+            let tok = if x[pos] == first { TTOK } else { TTOKL };
+            let dst = o.get_or_insert_with(|| {
+                let mut v = Vec::with_capacity(x.len() + if wrap { 1 + TEND.len() } else { 0 });
+                if wrap {
+                    v.push(b'>');
+                }
+                v
+            });
+            dst.extend_from_slice(&x[last..pos]);
+            dst.push(tok);
+            i = end;
+            last = end;
+            continue;
         }
-        o.push(x[i]);
-        i += 1;
+        i = pos + 1;
     }
-    o
+    o.map(|mut dst| {
+        dst.extend_from_slice(&x[last..]);
+        if wrap {
+            dst.extend_from_slice(TEND);
+        }
+        dst
+    })
+}
+
+#[cfg(test)]
+fn title_sub(x: &[u8], t: &[u8]) -> Vec<u8> {
+    title_sub_wrapped(x, t, false).unwrap_or_else(|| x.to_vec())
 }
 
 fn title_unsub(x: &[u8], t: &[u8]) -> Vec<u8> {
     let mut o = Vec::with_capacity(x.len() + 64);
-    for &b in x {
-        match b {
-            TTOK => o.extend_from_slice(t),
-            TTOKL => {
-                o.push(t[0].to_ascii_lowercase());
-                o.extend_from_slice(&t[1..]);
-            }
-            _ => o.push(b),
+    let mut i = 0;
+    while let Some(rel) = memchr::memchr2(TTOK, TTOKL, &x[i..]) {
+        o.extend_from_slice(&x[i..i + rel]);
+        let b = x[i + rel];
+        if b == TTOK {
+            o.extend_from_slice(t);
+        } else {
+            o.push(t[0].to_ascii_lowercase());
+            o.extend_from_slice(&t[1..]);
         }
+        i += rel + 1;
     }
+    o.extend_from_slice(&x[i..]);
     o
 }
 
@@ -249,7 +299,7 @@ fn ent_encode(c: &[u8], o: &mut Vec<u8>) {
 /// Breadth-first link chasing over `n` pages; `text(i)` yields the text of page i when it is visited.
 fn chase<'a>(titles: &[&[u8]], mut text: impl FnMut(usize) -> Option<&'a [u8]>) -> Option<()> {
     let n = titles.len();
-    let mut ids: HashMap<&[u8], u32> = HashMap::with_capacity(n);
+    let mut ids: FastMap<&[u8], u32> = FastMap::with_capacity_and_hasher(n, Default::default());
     for (i, t) in titles.iter().enumerate() {
         ids.entry(t).or_insert(i as u32);
     }
@@ -285,16 +335,88 @@ pub fn analyse(d: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         return None;
     }
     let a = find(d, b"<page>\n", 0)?;
+    let threads = crate::knobs::threads().max(1);
     let mut pages = Vec::new();
     let mut p = a;
-    // the first page starts at `a`; the following ones carry their two-space indent
-    loop {
-        let st = if pages.is_empty() { p } else if d[p..].starts_with(b"  <page>\n") { p + 2 } else { break };
-        let Some(e) = find(d, b"</page>\n", st) else { break };
-        let e = e + 8;
-        let Some(pg) = parse(&d[st..e]) else { break };
-        pages.push(pg);
-        p = e;
+    if threads > 1 && d.len() - a >= 4 << 20 {
+        let mut starts = vec![a];
+        for k in 1..threads {
+            let at = (a + (d.len() - a) * k / threads).max(*starts.last().unwrap() + 1);
+            if let Some(pos) = find(d, b"  <page>\n", at) {
+                let s = pos + 2;
+                if s > *starts.last().unwrap() {
+                    starts.push(s);
+                }
+            }
+        }
+        let nc = starts.len();
+        let parsed = crate::archive::par_map_work(nc, threads.min(nc), |ci| {
+            let start = starts[ci];
+            let end = if ci + 1 < nc { starts[ci + 1] } else { d.len() };
+            let mut local = Vec::new();
+            let mut q = start;
+            let mut stopped = false;
+            loop {
+                let st = if ci == 0 && local.is_empty() {
+                    q
+                } else if ci > 0 && local.is_empty() {
+                    start
+                } else if q + 2 == end && ci + 1 < nc {
+                    break;
+                } else if q >= end {
+                    break;
+                } else if d[q..].starts_with(b"  <page>\n") {
+                    q + 2
+                } else {
+                    stopped = true;
+                    break;
+                };
+                let Some(e) = find(d, b"</page>\n", st) else {
+                    stopped = true;
+                    break;
+                };
+                let e = e + 8;
+                let Some(pg) = parse(&d[st..e]) else {
+                    stopped = true;
+                    break;
+                };
+                local.push(pg);
+                q = e;
+            }
+            (local, q, stopped)
+        });
+        let mut need_tail = false;
+        for (ci, (mut local, next_pos, stopped)) in parsed.into_iter().enumerate() {
+            if ci > 0 && p + 2 != starts[ci] {
+                need_tail = true;
+                break;
+            }
+            pages.append(&mut local);
+            p = next_pos;
+            if stopped {
+                break;
+            }
+        }
+        if need_tail {
+            loop {
+                let st = if pages.is_empty() { p } else if d[p..].starts_with(b"  <page>\n") { p + 2 } else { break };
+                let Some(e) = find(d, b"</page>\n", st) else { break };
+                let e = e + 8;
+                let Some(pg) = parse(&d[st..e]) else { break };
+                pages.push(pg);
+                p = e;
+            }
+        }
+    } else {
+        // the first page starts at `a`; the following ones carry their two-space indent
+        loop {
+            let st = if pages.is_empty() { p } else if d[p..].starts_with(b"  <page>\n") { p + 2 } else { break };
+            let Some(e) = find(d, b"</page>\n", st) else { break };
+            let e = e + 8;
+            let Some(pg) = parse(&d[st..e]) else { break };
+            pages.push(pg);
+            p = e;
+        }
     }
     if pages.len() < 64 {
         return None;
@@ -346,54 +468,130 @@ pub fn analyse(d: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         out.push(1);
     }
     let titles: Vec<&[u8]> = pages.iter().map(|p| p.0).collect();
-    // texts with their entities decoded (all or none: one flag for the dump)
-    let mut dec: Vec<Vec<u8>> = Vec::new();
-    for pg in &pages {
-        match content(pg.7) {
-            None => dec.push(pg.7.to_vec()),
-            Some(c) => match ent_decode(c) {
-                Some(x) => {
-                    let mut t = Vec::with_capacity(x.len() + 1 + TEND.len());
-                    t.push(b'>');
-                    t.extend_from_slice(&x);
-                    t.extend_from_slice(TEND);
-                    dec.push(t);
-                }
+    // texts with their entities decoded (all or none: one flag for the dump), parallelized per chunk
+    let target_chunks = if threads > 1 && n >= 256 { (threads * 4).min(n) } else { 1 };
+    let chunk_sz = n.div_ceil(target_chunks);
+    let n_chunks = n.div_ceil(chunk_sz);
+    let ent_ok = AtomicBool::new(true);
+    let tt_dec_ok = AtomicBool::new(true);
+    let dec_parts: Vec<Vec<Vec<u8>>> = crate::archive::par_map_work(n_chunks, threads.min(n_chunks), |ci| {
+        let lo = ci * chunk_sz;
+        let hi = (lo + chunk_sz).min(n);
+        let mut local = Vec::with_capacity(hi - lo);
+        for pg in &pages[lo..hi] {
+            if !ent_ok.load(Relaxed) {
+                local.clear();
+                break;
+            }
+            match content(pg.7) {
                 None => {
-                    dec.clear();
+                    if memchr::memchr2(TTOK, TTOKL, pg.7).is_some() {
+                        tt_dec_ok.store(false, Relaxed);
+                    }
+                    local.push(pg.7.to_vec());
+                }
+                Some(c) => match ent_decode(c) {
+                    Some(x) => {
+                        if memchr::memchr2(TTOK, TTOKL, &x).is_some() {
+                            tt_dec_ok.store(false, Relaxed);
+                        }
+                        let mut t = Vec::with_capacity(x.len() + 1 + TEND.len());
+                        t.push(b'>');
+                        t.extend_from_slice(&x);
+                        t.extend_from_slice(TEND);
+                        local.push(t);
+                    }
+                    None => {
+                        ent_ok.store(false, Relaxed);
+                        local.clear();
+                        break;
+                    }
+                },
+            }
+        }
+        local
+    });
+    let ent = ent_ok.load(Relaxed);
+    let mut dec: Vec<Vec<u8>> = if ent {
+        let mut v = Vec::with_capacity(n);
+        for mut part in dec_parts {
+            v.append(&mut part);
+        }
+        v
+    } else {
+        Vec::new()
+    };
+    // the page's own title as a token (all texts free of the token bytes)
+    let tt = if ent {
+        tt_dec_ok.load(Relaxed)
+    } else {
+        let tt_raw_ok = AtomicBool::new(true);
+        crate::archive::par_map_work(n_chunks, threads.min(n_chunks), |ci| {
+            let lo = ci * chunk_sz;
+            let hi = (lo + chunk_sz).min(n);
+            for pg in &pages[lo..hi] {
+                if !tt_raw_ok.load(Relaxed) {
                     break;
                 }
-            },
-        }
-    }
-    let ent = dec.len() == n;
-    // the page's own title as a token (all texts free of the token bytes)
-    let tt = {
-        let free = |t: &[u8]| !t.contains(&TTOK) && !t.contains(&TTOKL);
-        if ent { dec.iter().all(|t| free(t)) } else { pages.iter().all(|p| free(p.7)) }
-    };
-    if tt {
-        let mut out2 = Vec::with_capacity(n);
-        for (i, pg) in pages.iter().enumerate() {
-            let t: &[u8] = if ent { &dec[i] } else { pg.7 };
-            out2.push(match (content(t), self_title(pg.0, ent)) {
-                (Some(c), Some(title)) => {
-                    let x = title_sub(c, &title);
-                    let mut v = Vec::with_capacity(x.len() + 1 + TEND.len());
-                    v.push(b'>');
-                    v.extend_from_slice(&x);
-                    v.extend_from_slice(TEND);
-                    v
+                if memchr::memchr2(TTOK, TTOKL, pg.7).is_some() {
+                    tt_raw_ok.store(false, Relaxed);
+                    break;
                 }
-                _ => t.to_vec(),
+            }
+        });
+        tt_raw_ok.load(Relaxed)
+    };
+    // when tt && ent, update only pages where the title actually matches (zero alloc for misses);
+    // when tt && !ent, store Option<Vec<u8>> so misses stay borrowed from pages[i].7.
+    let mut dec_opt: Vec<Option<Vec<u8>>> = Vec::new();
+    if tt {
+        if ent {
+            let parts: Vec<Vec<(usize, Vec<u8>)>> = crate::archive::par_map_work(n_chunks, threads.min(n_chunks), |ci| {
+                let lo = ci * chunk_sz;
+                let hi = (lo + chunk_sz).min(n);
+                let mut hits = Vec::new();
+                for i in lo..hi {
+                    if let (Some(c), Some(title)) = (content(&dec[i]), self_title(pages[i].0, true)) {
+                        if let Some(v) = title_sub_wrapped(c, &title, true) {
+                            hits.push((i, v));
+                        }
+                    }
+                }
+                hits
             });
+            for part in parts {
+                for (i, v) in part {
+                    dec[i] = v;
+                }
+            }
+        } else {
+            let parts: Vec<Vec<Option<Vec<u8>>>> = crate::archive::par_map_work(n_chunks, threads.min(n_chunks), |ci| {
+                let lo = ci * chunk_sz;
+                let hi = (lo + chunk_sz).min(n);
+                let mut local = Vec::with_capacity(hi - lo);
+                for pg in &pages[lo..hi] {
+                    local.push(match (content(pg.7), self_title(pg.0, false)) {
+                        (Some(c), Some(title)) => title_sub_wrapped(c, &title, true),
+                        _ => None,
+                    });
+                }
+                local
+            });
+            dec_opt.reserve(n);
+            for mut part in parts {
+                dec_opt.append(&mut part);
+            }
         }
-        dec = out2;
     }
-    let sub = ent || tt;
     let mut cnt = 0;
     chase(&titles, |i| {
-        let t: &[u8] = if sub { &dec[i] } else { pages[i].7 };
+        let t: &[u8] = if ent {
+            &dec[i]
+        } else if tt {
+            dec_opt[i].as_deref().unwrap_or(pages[i].7)
+        } else {
+            pages[i].7
+        };
         out.extend_from_slice(t);
         cnt += 1;
         Some(t)
@@ -574,6 +772,20 @@ mod tests {
             assert_eq!(rebuild(&plain, &recon).unwrap(), d);
             assert!(plain.contains(&TTOK), "own titles became tokens");
         }
+        // small multi-chunk dump (260 pages) to catch chunk_sz rounding (n_chunks * chunk_sz > n)
+        let mut d = b"<mediawiki xmlns=\"x\">\n  <siteinfo>\n  </siteinfo>\n  ".to_vec();
+        for i in 0..260 {
+            if i > 0 {
+                d.extend_from_slice(b"  ");
+            }
+            d.extend_from_slice(format!("<page>\n    <title>Page {i}</title>\n    <id>{}</id>\n", 10 + i).as_bytes());
+            d.extend_from_slice(format!("    <revision>\n      <id>{}</id>\n      <timestamp>2006-01-01T00:00:00Z</timestamp>\n      <contributor>\n        <username>u</username>\n      </contributor>\n", 1000 + 3 * i).as_bytes());
+            let body = format!("'''Page {i}''' links to [[Page {}]]. {}", (i + 1) % 260, "word ".repeat(60));
+            d.extend_from_slice(format!("      <text xml:space=\"preserve\">{body}</text>\n    </revision>\n  </page>\n").as_bytes());
+        }
+        d.extend_from_slice(b"</mediawiki>\n");
+        let (plain, recon) = analyse(&d).expect("260-page wiki dump");
+        assert_eq!(rebuild(&plain, &recon).unwrap(), d);
     }
 
     #[test]

@@ -64,6 +64,7 @@ fn spawn_helper(sh: std::sync::Arc<HelperSh>, t: u64) -> std::thread::JoinHandle
     use std::sync::atomic::Ordering::*;
     std::thread::spawn(move || {
         let mut seen = t;
+        let v3 = crate::isa::v3();
         loop {
             // wait for the next bit (or for the owner to stop us)
             let mut y = 0;
@@ -78,7 +79,7 @@ fn spawn_helper(sh: std::sync::Arc<HelperSh>, t: u64) -> std::thread::JoinHandle
             seen = y >> 1;
             // SAFETY: the owner waits for pbit before touching the model again
             let m = unsafe { &mut *sh.model.get() };
-            let p = helper_step(m, (y & 1) as u32) as u64;
+            let p = if v3 { helper_step_v3(m, (y & 1) as u32) } else { helper_step_s(m, (y & 1) as u32) } as u64;
             sh.pbit.store(seen << 17 | 1 << 16 | p, Release);
         }
     })
@@ -127,8 +128,7 @@ impl Helper {
         } else {
             // SAFETY: no thread
             let m = unsafe { &mut *self.sh.model.get() };
-            m.update(y);
-            let p = m.p() as u64;
+            let p = helper_step(m, y) as u64;
             self.sh.pbit.store(self.t << 17 | 1 << 16 | p, Relaxed);
         }
     }
@@ -136,9 +136,7 @@ impl Helper {
     /// Exp 184: wait until the helper is parked on the current bit (it published its p and waits for the bit).
     pub(super) fn settle(&self) {
         use std::sync::atomic::Ordering::*;
-        while self.sh.pbit.load(Acquire) >> 17 != self.t {
-            std::hint::spin_loop();
-        }
+        wait_for(|| self.sh.pbit.load(Acquire) >> 17 == self.t);
     }
 
     /// Exp 184 / 198: sort the helper's overlay changes by region.
@@ -217,7 +215,7 @@ pub(super) fn helper_cap() -> usize {
         None => {
             let t = crate::knobs::threads();
             let p = crate::cpu::physical().unwrap_or(4);
-            (t / 2).max(p / 2).min(t.saturating_sub(super::coders())).max(1)
+            (t / 2).max(p / 2).min(t.saturating_sub(super::coders()))
         }
     }
 }
@@ -243,10 +241,28 @@ pub(super) fn helper_slot() -> bool {
 /// The helper's step: learn bit y, predict the next one (the AVX2 copy where the CPU has it, like the coding loops).
 #[inline(always)]
 pub(super) fn helper_step_k<const V: bool>(m: &mut WordModel, y: u32) -> u32 {
-    m.update(y);
-    m.p()
+    m.update_k::<V>(y);
+    m.p_k::<V>()
 }
 v3fn!(fn helper_step(m: &mut WordModel, y: u32) -> u32 => helper_step_k);
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn helper_step_v3_inner(m: &mut WordModel, y: u32) -> u32 {
+    helper_step_k::<true>(m, y)
+}
+
+#[inline(always)]
+fn helper_step_v3(m: &mut WordModel, y: u32) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    { return unsafe { helper_step_v3_inner(m, y) }; }
+    #[cfg(not(target_arch = "x86_64"))]
+    helper_step_k::<false>(m, y)
+}
+
+fn helper_step_s(m: &mut WordModel, y: u32) -> u32 {
+    helper_step_k::<false>(m, y)
+}
 
 impl Drop for Helper {
     fn drop(&mut self) {

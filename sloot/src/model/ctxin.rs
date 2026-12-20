@@ -134,16 +134,29 @@ pub(super) unsafe fn avx2(s: &Src, sm: &mut Map, rsm: &mut Map, bsm: &mut Map, x
         let mut j = 0;
         while j < n {
             let m = (n - j).min(8);
-            // lanes past n read context 0's entries (in range) and are dropped
-            let mut wv = [0i32; 8];
-            for l in 0..m {
-                // usize offset: slot tables can exceed 2 GB (i32 gather wrapped, exp 136)
-                wv[l] = (pslots as *const u8).add(*s.slot.get_unchecked(j + l) * 16 + nib4 as usize).cast::<i32>().read_unaligned();
-            }
+            // lanes past n read context 0's entries (in range) and are dropped; pack straight into YMM to avoid
+            // 8x scalar store -> 256-bit load store-forwarding stalls
+            let w = if m == 8 {
+                let s0 = (pslots as *const u8).add(*s.slot.get_unchecked(j) * 16 + nib4 as usize).cast::<i32>().read_unaligned();
+                let s1 = (pslots as *const u8).add(*s.slot.get_unchecked(j + 1) * 16 + nib4 as usize).cast::<i32>().read_unaligned();
+                let s2 = (pslots as *const u8).add(*s.slot.get_unchecked(j + 2) * 16 + nib4 as usize).cast::<i32>().read_unaligned();
+                let s3 = (pslots as *const u8).add(*s.slot.get_unchecked(j + 3) * 16 + nib4 as usize).cast::<i32>().read_unaligned();
+                let s4 = (pslots as *const u8).add(*s.slot.get_unchecked(j + 4) * 16 + nib4 as usize).cast::<i32>().read_unaligned();
+                let s5 = (pslots as *const u8).add(*s.slot.get_unchecked(j + 5) * 16 + nib4 as usize).cast::<i32>().read_unaligned();
+                let s6 = (pslots as *const u8).add(*s.slot.get_unchecked(j + 6) * 16 + nib4 as usize).cast::<i32>().read_unaligned();
+                let s7 = (pslots as *const u8).add(*s.slot.get_unchecked(j + 7) * 16 + nib4 as usize).cast::<i32>().read_unaligned();
+                _mm256_setr_epi32(s0, s1, s2, s3, s4, s5, s6, s7)
+            } else {
+                let mut wv = [0i32; 8];
+                for l in 0..m {
+                    // usize offset: slot tables can exceed 2 GB (i32 gather wrapped, exp 136)
+                    wv[l] = (pslots as *const u8).add(*s.slot.get_unchecked(j + l) * 16 + nib4 as usize).cast::<i32>().read_unaligned();
+                }
+                _mm256_loadu_si256(wv.as_ptr() as *const __m256i)
+            };
             let valid = _mm256_cmpgt_epi32(_mm256_set1_epi32(m as i32), lane);
             let iv = _mm256_and_si256(_mm256_add_epi32(_mm256_set1_epi32(j as i32), lane), valid);
             // state byte
-            let w = _mm256_loadu_si256(wv.as_ptr() as *const __m256i);
             let st8 = _mm256_and_si256(_mm256_srl_epi32(w, shb), ff);
             let nz = _mm256_andnot_si256(_mm256_cmpeq_epi32(st8, zero), valid);
             let nzmask = _mm256_movemask_ps(_mm256_castsi256_ps(nz)) as u32;

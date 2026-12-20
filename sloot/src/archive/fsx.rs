@@ -54,6 +54,45 @@ pub fn fold_case(s: &str) -> String {
     s.chars().flat_map(char::to_lowercase).collect()
 }
 
+/// Maximum UTF-8 byte length of a single path component in `dir` on Unix (None on Windows).
+/// On Linux, queries `pathconf(_PC_NAME_MAX)` on `dir` or its nearest existing ancestor, which returns 143 on
+/// eCryptfs (encrypted home folders) and 255 on ext4 / btrfs / tmpfs.
+pub fn name_max(dir: &Path) -> Option<usize> {
+    #[cfg(windows)]
+    {
+        let _ = dir;
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            extern "C" {
+                fn pathconf(path: *const std::ffi::c_char, name: std::ffi::c_int) -> std::ffi::c_long;
+            }
+            const PC_NAME_MAX: std::ffi::c_int = 3;
+            let mut cur = Some(dir);
+            while let Some(p) = cur {
+                let q = if p.as_os_str().is_empty() { Path::new(".") } else { p };
+                if q.exists() {
+                    if let Ok(c) = CString::new(q.as_os_str().as_bytes()) {
+                        // SAFETY: `c` is a valid NUL-terminated path string.
+                        let n = unsafe { pathconf(c.as_ptr(), PC_NAME_MAX) };
+                        if n > 0 {
+                            return Some((n as usize).clamp(32, 4096));
+                        }
+                    }
+                    break;
+                }
+                cur = p.parent();
+            }
+        }
+        Some(255)
+    }
+}
+
 /// The time `time_parts` split, or None for zero (not stored).
 pub fn time_of(ms: u64, ns: u32) -> Option<SystemTime> {
     if ms == 0 && ns == 0 {

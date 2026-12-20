@@ -69,6 +69,8 @@ struct Atoms {
     selection: u32,
     copy: u32,
     uri_list: u32,
+    xds: u32,
+    text_plain: u32,
     ark_service: u32,
     ark_path: u32,
     pid: u32,
@@ -88,6 +90,8 @@ fn atoms(c: &impl Connection) -> Result<Atoms, String> {
         selection: get("XdndSelection")?,
         copy: get("XdndActionCopy")?,
         uri_list: get("text/uri-list")?,
+        xds: get("XdndDirectSave0")?,
+        text_plain: get("text/plain")?,
         ark_service: get(ARK_SERVICE)?,
         ark_path: get(ARK_PATH)?,
         pid: get("_NET_WM_PID")?,
@@ -155,10 +159,14 @@ pub fn drag_files(files: &[PathBuf], prepare: super::Prepare, extract_to: super:
     let src = c.generate_id().map_err(|e| e.to_string())?;
     c.create_window(0, src, root, -10, -10, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new()).map_err(|e| e.to_string())?;
     c.set_selection_owner(src, a.selection, x11rb::CURRENT_TIME).map_err(|e| e.to_string())?;
-    // on KDE: the way Ark does it, when the session bus is there; otherwise (and elsewhere) file paths
+    // on KDE: the way Ark does it, when the session bus is there; elsewhere offer XDS (XdndDirectSave0, supported by
+    // Nemo/Cinnamon, Nautilus, Thunar, Caja) so drops unpack directly into the destination folder as a background job
+    // instead of blocking the UI while unpacking to /tmp, with text/uri-list as fallback for non-XDS targets.
     let ark = if is_kde() { bus().map(|b| b.1.clone()) } else { None };
     if ark.is_some() {
-        *EXTRACT.lock().unwrap() = Some(extract_to);
+        *EXTRACT.lock().unwrap() = Some(extract_to.clone());
+    } else {
+        let _ = c.change_property8(PropMode::REPLACE, src, a.xds, a.text_plain, b"sloot-drop");
     }
     let list: String = files.iter().map(|f| super::file_uri(f) + "\r\n").collect();
     c.flush().map_err(|e| e.to_string())?;
@@ -168,6 +176,7 @@ pub fn drag_files(files: &[PathBuf], prepare: super::Prepare, extract_to: super:
     let mut last_pos = (i16::MIN, i16::MIN);
     let mut waiting_status: Option<Instant> = None; // a position sent, its status not back yet
     let mut dropped_at: Option<Instant> = None;
+    let mut prepared: Option<Result<(), String>> = None;
     let result = loop {
         let mut finished = false;
         // replies and data requests
@@ -182,22 +191,50 @@ pub fn drag_files(files: &[PathBuf], prepare: super::Prepare, extract_to: super:
                 }
                 Event::ClientMessage(m) if m.type_ == a.finished => finished = dropped_at.is_some(),
                 Event::SelectionRequest(r) if r.selection == a.selection => {
-                    let ok = if ark.is_some() { r.target == a.ark_service || r.target == a.ark_path } else { r.target == a.uri_list || r.target == u32::from(AtomEnum::STRING) };
                     let prop = if r.property == x11rb::NONE { r.target } else { r.property };
-                    if ok {
-                        let data: &[u8] = match &ark {
-                            Some(name) if r.target == a.ark_service => name.as_bytes(),
-                            Some(_) => DBUS_PATH.as_bytes(),
-                            None => list.as_bytes(),
+                    let mut reply_ok = false;
+                    if let Some(name) = &ark {
+                        if r.target == a.ark_service || r.target == a.ark_path {
+                            let data = if r.target == a.ark_service { name.as_bytes() } else { DBUS_PATH.as_bytes() };
+                            let _ = c.change_property8(PropMode::REPLACE, r.requestor, prop, r.target, data);
+                            reply_ok = true;
+                        }
+                    } else if r.target == a.xds {
+                        // XDS (XdndDirectSave0): target wrote destination URI to `src`'s `XdndDirectSave0` property.
+                        let dest = c
+                            .get_property(false, src, a.xds, AtomEnum::ANY, 0, 4096)
+                            .ok()
+                            .and_then(|cookie| cookie.reply().ok())
+                            .and_then(|rep| String::from_utf8(rep.value).ok())
+                            .and_then(|uri| super::parse_file_uri(&uri))
+                            .and_then(|p| p.parent().map(Path::to_path_buf));
+                        let code: &[u8] = if let Some(dir) = dest {
+                            extract_to(&dir);
+                            b"S"
+                        } else {
+                            b"E"
                         };
-                        let _ = c.change_property8(PropMode::REPLACE, r.requestor, prop, r.target, data);
+                        let _ = c.change_property8(PropMode::REPLACE, r.requestor, prop, r.target, code);
+                        reply_ok = true;
+                    } else if r.target == a.uri_list || r.target == u32::from(AtomEnum::STRING) {
+                        // Fallback target without XDS: unpack to temp folder once on drop before replying.
+                        if dropped_at.is_some() && prepared.is_none() {
+                            prepared = Some(prepare(&mut |_| true));
+                        }
+                        if prepared.as_ref().is_none_or(Result::is_ok) {
+                            let _ = c.change_property8(PropMode::REPLACE, r.requestor, prop, r.target, list.as_bytes());
+                            reply_ok = true;
+                        }
                     }
-                    let n = SelectionNotifyEvent { response_type: SELECTION_NOTIFY_EVENT, sequence: 0, time: r.time, requestor: r.requestor, selection: r.selection, target: r.target, property: if ok { prop } else { x11rb::NONE } };
+                    let n = SelectionNotifyEvent { response_type: SELECTION_NOTIFY_EVENT, sequence: 0, time: r.time, requestor: r.requestor, selection: r.selection, target: r.target, property: if reply_ok { prop } else { x11rb::NONE } };
                     let _ = c.send_event(false, r.requestor, EventMask::NO_EVENT, n);
                     let _ = c.flush();
                 }
                 _ => {}
             }
+        }
+        if let Some(Err(e)) = prepared.as_ref() {
+            break Err(e.clone());
         }
         if finished {
             break Ok(Outcome::Dropped);
@@ -220,7 +257,7 @@ pub fn drag_files(files: &[PathBuf], prepare: super::Prepare, extract_to: super:
             waiting_status = None;
             last_pos = (i16::MIN, i16::MIN);
             if let Some(t) = target {
-                let types = if ark.is_some() { [a.ark_service, a.ark_path, 0] } else { [a.uri_list, 0, 0] };
+                let types = if ark.is_some() { [a.ark_service, a.ark_path, 0] } else { [a.xds, a.uri_list, 0] };
                 send(&c, &t, a.enter, [src, t.version << 24, types[0], types[1], types[2]])?;
             }
         }
@@ -236,14 +273,6 @@ pub fn drag_files(files: &[PathBuf], prepare: super::Prepare, extract_to: super:
             // button up: drop if the target took the offer (a target that has not answered yet gets a moment)
             match target {
                 Some(t) if accepted => {
-                    // the files are made now, before the target is told to take them (on KDE the target asks for them
-                    // itself, into the folder it dropped on)
-                    if ark.is_none()
-                        && let Err(e) = prepare(&mut |_| true)
-                    {
-                        send(&c, &t, a.leave, [src, 0, 0, 0, 0])?;
-                        break Err(e);
-                    }
                     send(&c, &t, a.drop, [src, 0, x11rb::CURRENT_TIME, 0, 0])?;
                     dropped_at = Some(Instant::now());
                     continue;

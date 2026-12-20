@@ -151,7 +151,7 @@ impl Settings {
             jpeg: true,
             mp3: true,
             dictionary: true,
-            dictionary_from: 8 << 20,
+            dictionary_from: 1 << 20,
             dictionary_sample_mb: 0,
             unpack_limit: 0,
             audio_refine: true,
@@ -196,6 +196,7 @@ impl Settings {
                 jpeg: false,
                 mp3: false,
                 block_mb: 1024,
+                dictionary_sample_mb: 256,
                 audio_refine: false,
                 slow_formats: false,
                 audio_taps: 1,
@@ -211,7 +212,7 @@ impl Settings {
                 ..lz
             },
             // formats unwrapped, LZ for binary data and pixels, PPMd or BWT for text
-            "normal" => Settings { light: Light { x86: true, image: true, audio: true, ..NO_LIGHT }, mp3_drop: 0x3fc, ..lz },
+            "normal" => Settings { light: Light { x86: true, image: true, audio: true, ..NO_LIGHT }, cruise: CRUISE, mp3_drop: 0x3fc, ..lz },
             // light context mixing on every core
             "medium" => Settings {
                 fast: 1,
@@ -226,7 +227,6 @@ impl Settings {
             // the fast engine with all its contexts, a second word model on large streams
             "high" => Settings {
                 fast: 2,
-                dictionary_from: 1 << 20,
                 bwt_from_kb: 512 << 10,
                 bwt_block_mb: 1024,
                 light: Light { code_layout: true, ..NO_LIGHT },
@@ -236,8 +236,8 @@ impl Settings {
                 vocabulary_bits: 12,
                 ..base
             },
-            // the full context-mixing model
-            _ => Settings { split: true, ..base },
+            // the full context-mixing model (dictionary_from=1M matches fastest..high: faster + smaller on 1-8 MB text)
+            _ => Settings { split: true, dictionary_from: 1 << 20, ..base },
         }
     }
 
@@ -424,6 +424,19 @@ pub struct Config {
 }
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
+/// Live profile override requested via `SLOOT_CONTROL` (`profile=<name>`): `usize::MAX` = use `CONFIG.profile`.
+static LIVE_PROFILE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+/// Monotonic generation bumped on every live profile switch so in-flight slow blocks can abort and restart.
+static PROFILE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Lazily built `Settings` for each profile index (keeping this run's knobs), returned as `&'static Settings`.
+static LIVE_CACHE: [OnceLock<Settings>; 6] = [const { OnceLock::new() }; 6];
+
+thread_local! {
+    /// Per-block pinned `Settings` so a live profile switch never changes settings mid-block.
+    static PINNED: std::cell::Cell<Option<&'static Settings>> = const { std::cell::Cell::new(None) };
+    /// `PROFILE_GEN` when this block started (0 = not inside a restartable block).
+    static PINNED_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// `knobs`, split into (what an archive stores, what only this run uses), later repeats of a name dropped.
 fn split_knobs(knobs: &str) -> Result<(String, Vec<(String, i64)>), String> {
@@ -500,7 +513,72 @@ pub fn config_now() -> &'static Config {
 }
 
 pub fn cfg() -> &'static Settings {
-    &config_now().s
+    PINNED.with(|p| p.get()).unwrap_or_else(|| &config_now().s)
+}
+
+/// Request a live profile change (from `SLOOT_CONTROL`); takes effect on the next block that starts coding
+/// and wakes memory-pool waiters so queued blocks re-evaluate their memory weight immediately.
+pub fn set_live_profile(name: &str) {
+    if let Ok(idx) = index(name) {
+        let base = config_now().profile;
+        let prev = LIVE_PROFILE.load(std::sync::atomic::Ordering::Relaxed);
+        let cur = if prev < PROFILES.len() { prev } else { base };
+        if cur != idx {
+            LIVE_PROFILE.store(idx, std::sync::atomic::Ordering::Relaxed);
+            PROFILE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::archive::wake_pool();
+        }
+    }
+}
+
+/// True once a live profile change has been requested via `SLOOT_CONTROL`.
+pub(crate) fn live_overridden() -> bool {
+    LIVE_PROFILE.load(std::sync::atomic::Ordering::Relaxed) < PROFILES.len()
+}
+
+/// Current live-profile generation counter.
+#[inline(always)]
+pub(crate) fn profile_gen() -> u64 {
+    PROFILE_GEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// True inside a restartable block when the live profile was changed after this block started coding.
+#[inline(always)]
+pub(crate) fn profile_changed() -> bool {
+    let g = PINNED_GEN.with(|c| c.get());
+    g != 0 && profile_gen() != g
+}
+
+/// The `Settings` for the currently requested live profile (preserving this run's knobs).
+pub fn live_cfg() -> &'static Settings {
+    let base = config_now();
+    let idx = LIVE_PROFILE.load(std::sync::atomic::Ordering::Relaxed);
+    if idx < PROFILES.len() && idx != base.profile {
+        LIVE_CACHE[idx].get_or_init(|| config(idx, &base.knobs).map(|c| c.s).unwrap_or_else(|_| Settings::profile(idx)))
+    } else {
+        &base.s
+    }
+}
+
+/// This thread's pinned `(Settings, generation)` (carried to helper threads by `progress::carry`).
+pub(crate) fn pinned() -> (Option<&'static Settings>, u64) {
+    (PINNED.with(|p| p.get()), PINNED_GEN.with(|g| g.get()))
+}
+
+pub(crate) fn set_pinned(s: (Option<&'static Settings>, u64)) {
+    PINNED.with(|p| p.set(s.0));
+    PINNED_GEN.with(|g| g.set(s.1));
+}
+
+/// Run `f` with the current live profile pinned to this thread (and any helper threads it forks via `carry`),
+/// so a subsequent live profile change never alters settings mid-block (and slow coders can abort & restart).
+pub(crate) fn with_live_profile<T>(f: impl FnOnce() -> T) -> T {
+    let gen = PROFILE_GEN.load(std::sync::atomic::Ordering::Relaxed);
+    let prev = pinned();
+    set_pinned((Some(live_cfg()), gen));
+    let out = f();
+    set_pinned(prev);
+    out
 }
 
 /// Worker threads this process may use (knob `threads`, default: every core). Caps the block / piece workers and the
@@ -509,7 +587,10 @@ pub fn cfg() -> &'static Settings {
 /// forks (a stream's parts) run one after the other.
 pub fn threads() -> usize {
     match cfg().threads {
-        0 => crate::cpu::cap().unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)),
+        0 => crate::cpu::cap().unwrap_or_else(|| {
+            static AVAIL: OnceLock<usize> = OnceLock::new();
+            *AVAIL.get_or_init(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4))
+        }),
         t => t.min(256),
     }
 }
@@ -582,5 +663,34 @@ mod tests {
         // fastest looks inside files (exp 224), and the knob turns it off
         assert!(config(0, "").unwrap().s.unpack && !config(0, "unpack=0").unwrap().s.unpack);
         assert_eq!(config(4, "solid=64").unwrap().s.alone_kb, 64 << 10);
+    }
+
+    #[test]
+    fn live_profile_pins_per_block() {
+        let prev = LIVE_PROFILE.load(std::sync::atomic::Ordering::Relaxed);
+        set_live_profile("fast");
+        with_live_profile(|| {
+            assert!(cfg().lz.is_some());
+            // switching live profile mid-block does not alter the pinned block's settings
+            set_live_profile("ultra");
+            assert!(cfg().lz.is_some());
+        });
+        // next block sees ultra
+        with_live_profile(|| {
+            assert!(cfg().lz.is_none() && cfg().fast == 0);
+        });
+        LIVE_PROFILE.store(prev, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn set_live_profile_same_profile_is_noop() {
+        let prev_l = LIVE_PROFILE.load(std::sync::atomic::Ordering::Relaxed);
+        let prev_g = profile_gen();
+        LIVE_PROFILE.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+        let base_name = PROFILES[config_now().profile];
+        set_live_profile(base_name);
+        assert_eq!(profile_gen(), prev_g);
+        assert_eq!(LIVE_PROFILE.load(std::sync::atomic::Ordering::Relaxed), usize::MAX);
+        LIVE_PROFILE.store(prev_l, std::sync::atomic::Ordering::Relaxed);
     }
 }

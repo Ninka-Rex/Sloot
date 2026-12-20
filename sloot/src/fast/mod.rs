@@ -29,7 +29,7 @@ mod word;
 use contexts::*;
 use fork::*;
 use mixer::*;
-pub use fork::{stag_compress, stag_decompress, stag_mem, stag_mem_params, stag_members, STAG_SHAPE};
+pub use fork::{stag_compress, stag_decompress, stag_mem, stag_mem_for, stag_mem_params, stag_members, stag_members_for, STAG_SHAPE};
 pub use helper::{ens_tbits, in_piece, without_helper};
 use helper::*;
 
@@ -240,6 +240,9 @@ pub struct Model {
     // Byte-constant caches updated once at bpos == 0 (avoiding up to 16 hardware divisions per byte)
     rcol: usize,
     icol: usize,
+    // Last two ASCII punctuation bytes and their 1-based buf positions (O(1) lookup for `cdx`)
+    punc_pos: [usize; 2],
+    punc_byte: [u8; 2],
 }
 
 pub(crate) fn tbits_for(lvl: u8, len: usize) -> u8 {
@@ -295,16 +298,21 @@ fn kind_word(img: Option<(usize, usize)>) -> &'static str {
 #[inline(always)]
 fn enc_k<const V: bool>(m: &mut Model, e: &mut Encoder, d: &[u8]) {
     for &c in d {
+        m.begin_byte();
+        if m.cr_len > 0 && m.cr {
+            m.enc_cruise_byte(e, c);
+            continue;
+        }
         for k in (0..8).rev() {
             let y = (c >> k) as u32 & 1;
-            let p = m.p_k::<V>();
+            let p = m.p_k_body::<V>();
             e.encode(y, p);
             m.update_k::<V>(y);
         }
     }
 }
 
-v3fn!(fn enc_loop(m: &mut Model, e: &mut Encoder, d: &[u8]) => enc_k);
+v3fn_chunk!(fn enc_loop(m: &mut Model, e: &mut Encoder, d: &[u8]) => enc_k);
 
 #[inline(always)]
 fn dec_k<const V: bool>(m: &mut Model, d: &mut Decoder, out: &mut Vec<u8>, n: usize) {
@@ -313,15 +321,21 @@ fn dec_k<const V: bool>(m: &mut Model, d: &mut Decoder, out: &mut Vec<u8>, n: us
         out.resize(out.len() + n, 0);
         return;
     }
+    out.reserve(n);
     for _ in 0..n {
+        m.begin_byte();
+        if m.cr_len > 0 && m.cr {
+            out.push(m.dec_cruise_byte(d));
+            continue;
+        }
         for _ in 0..8 {
-            let y = d.decode(m.p_k::<V>());
+            let y = d.decode(m.p_k_body::<V>());
             m.update_k::<V>(y);
         }
-        out.push(*m.buf.last().unwrap());
+        out.push((m.c4 & 0xFF) as u8);
     }
 }
-v3fn!(fn dec_loop(m: &mut Model, d: &mut Decoder, out: &mut Vec<u8>, n: usize) => dec_k);
+v3fn_chunk!(fn dec_loop(m: &mut Model, d: &mut Decoder, out: &mut Vec<u8>, n: usize) => dec_k);
 
 /// Models coding at once (exp 217): every block of a folder archive may cut its stream into pieces coded on
 /// `light_jobs()` threads, and many blocks run side by side, so 8 blocks made 64 models (a table of up to 256 MB
@@ -420,6 +434,9 @@ pub fn compress(data: &[u8], lvl: u8, img: Option<(usize, usize)>) -> (Vec<u8>, 
     let mut e = Encoder::new();
     let pg = crate::progress::task(format!("{} {}", kind_word(img), crate::progress::short(data.len() as u64)), data.len() as u64);
     for (i, part) in data.chunks(1 << 14).enumerate() {
+        if crate::knobs::profile_changed() {
+            return (Vec::new(), Vec::new());
+        }
         pg.set((i << 14) as u64);
         pg.out((i << 14) as u64, e.out.len() as u64);
         enc_loop(&mut m, &mut e, part);

@@ -3,7 +3,7 @@
 The design of the compressor. Change it in the same commit as a design change. Where each part lives is in
 [`sloot/README.md`](../sloot/README.md).
 
-Format numbers: archive `BUILD_REV` 107 · CM model `MODEL_REV` 34 · deflate layer 3 · fast engine 15 · LZ 2 ·
+Format numbers: archive `BUILD_REV` 108 · CM model `MODEL_REV` 34 · deflate layer 3 · fast engine 15 · LZ 2 ·
 PPMd 2 · BWT 1 · sample coder 2 · bilevel coder 4.
 
 ## 1. Pipeline

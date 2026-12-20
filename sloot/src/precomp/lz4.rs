@@ -50,8 +50,17 @@ impl Table {
     }
 }
 
+#[inline(always)]
 fn count(d: &[u8], mut a: usize, mut b: usize, limit: usize) -> usize {
     let start = a;
+    while a + 8 <= limit {
+        let diff = r64(d, a) ^ r64(d, b);
+        if diff != 0 {
+            return a - start + (diff.trailing_zeros() >> 3) as usize;
+        }
+        a += 8;
+        b += 8;
+    }
     while a < limit && d[a] == d[b] {
         a += 1;
         b += 1;
@@ -59,7 +68,114 @@ fn count(d: &[u8], mut a: usize, mut b: usize, limit: usize) -> usize {
     a - start
 }
 
-fn put_len(o: &mut Vec<u8>, mut n: usize) {
+trait Sink {
+    fn reserve_token(&mut self) -> usize;
+    fn set_token(&mut self, at: usize, val: u8);
+    fn add_token(&mut self, at: usize, val: u8);
+    fn push(&mut self, b: u8);
+    fn extend(&mut self, s: &[u8]);
+    fn failed(&self) -> bool;
+}
+
+impl Sink for Vec<u8> {
+    #[inline(always)]
+    fn reserve_token(&mut self) -> usize {
+        let at = self.len();
+        self.push(0);
+        at
+    }
+    #[inline(always)]
+    fn set_token(&mut self, at: usize, val: u8) {
+        self[at] = val;
+    }
+    #[inline(always)]
+    fn add_token(&mut self, at: usize, val: u8) {
+        self[at] += val;
+    }
+    #[inline(always)]
+    fn push(&mut self, b: u8) {
+        self.push(b);
+    }
+    #[inline(always)]
+    fn extend(&mut self, s: &[u8]) {
+        self.extend_from_slice(s);
+    }
+    #[inline(always)]
+    fn failed(&self) -> bool {
+        false
+    }
+}
+
+/// Checks emitted bytes against `exp` without allocating, stopping on the first mismatch.
+struct CheckSink<'a> {
+    exp: &'a [u8],
+    pos: usize,
+    tok_pos: usize,
+    tok_val: u8,
+    has_tok: bool,
+    ok: bool,
+}
+
+impl<'a> CheckSink<'a> {
+    fn new(exp: &'a [u8]) -> Self {
+        Self { exp, pos: 0, tok_pos: 0, tok_val: 0, has_tok: false, ok: true }
+    }
+    #[inline(always)]
+    fn finish_tok(&mut self) {
+        if self.has_tok {
+            self.has_tok = false;
+            if self.exp.get(self.tok_pos) != Some(&self.tok_val) {
+                self.ok = false;
+            }
+        }
+    }
+}
+
+impl Sink for CheckSink<'_> {
+    #[inline(always)]
+    fn reserve_token(&mut self) -> usize {
+        self.finish_tok();
+        let at = self.pos;
+        self.tok_pos = at;
+        self.tok_val = 0;
+        self.has_tok = true;
+        self.pos += 1;
+        if self.pos > self.exp.len() {
+            self.ok = false;
+        }
+        at
+    }
+    #[inline(always)]
+    fn set_token(&mut self, _at: usize, val: u8) {
+        self.tok_val = val;
+    }
+    #[inline(always)]
+    fn add_token(&mut self, _at: usize, val: u8) {
+        self.tok_val += val;
+        self.finish_tok();
+    }
+    #[inline(always)]
+    fn push(&mut self, b: u8) {
+        if self.exp.get(self.pos) != Some(&b) {
+            self.ok = false;
+        }
+        self.pos += 1;
+    }
+    #[inline(always)]
+    fn extend(&mut self, s: &[u8]) {
+        let end = self.pos + s.len();
+        if end > self.exp.len() || &self.exp[self.pos..end] != s {
+            self.ok = false;
+        }
+        self.pos = end;
+    }
+    #[inline(always)]
+    fn failed(&self) -> bool {
+        !self.ok
+    }
+}
+
+fn put_len<S: Sink>(o: &mut S, mut n: usize) {
     while n >= 255 {
         o.push(255);
         n -= 255;
@@ -67,12 +183,10 @@ fn put_len(o: &mut Vec<u8>, mut n: usize) {
     o.push(n as u8);
 }
 
-/// LZ4 fast mode, encoder variant `v` (see the module text; 1, the small-input table, only applies under 64 KB + 11).
-pub fn compress(src: &[u8], v: u8) -> Vec<u8> {
+fn compress_into<S: Sink>(src: &[u8], v: u8, o: &mut S) {
     let n = src.len();
-    let mut o = Vec::with_capacity(n / 2 + 16);
     let mut anchor = 0usize;
-    let last = |o: &mut Vec<u8>, anchor: usize| {
+    let last = |o: &mut S, anchor: usize| {
         let run = n - anchor;
         if run >= 15 {
             o.push(15 << 4);
@@ -80,11 +194,11 @@ pub fn compress(src: &[u8], v: u8) -> Vec<u8> {
         } else {
             o.push((run << 4) as u8);
         }
-        o.extend_from_slice(&src[anchor..]);
+        o.extend(&src[anchor..]);
     };
     if n < MIN_LENGTH {
-        last(&mut o, 0);
-        return o;
+        last(o, 0);
+        return;
     }
     let small = v == 1 && n < LIMIT_64K;
     let mut tb = Table { small, hash4: v == 2, t: vec![0u32; if small { 1 << 13 } else { 1 << 12 }] };
@@ -131,25 +245,27 @@ pub fn compress(src: &[u8], v: u8) -> Vec<u8> {
         }
         // literals
         let lit = ip - anchor;
-        let mut token = o.len();
-        o.push(0);
+        let mut token = o.reserve_token();
         if lit >= 15 {
-            o[token] = 15 << 4;
-            put_len(&mut o, lit - 15);
+            o.set_token(token, 15 << 4);
+            put_len(o, lit - 15);
         } else {
-            o[token] = (lit << 4) as u8;
+            o.set_token(token, (lit << 4) as u8);
         }
-        o.extend_from_slice(&src[anchor..ip]);
+        o.extend(&src[anchor..ip]);
         loop {
             // offset + match length
-            o.extend_from_slice(&((ip - mt) as u16).to_le_bytes());
+            o.extend(&((ip - mt) as u16).to_le_bytes());
             let ml = count(src, ip + MINMATCH, mt + MINMATCH, matchlimit);
             ip += ml + MINMATCH;
             if ml >= 15 {
-                o[token] += 15;
-                put_len(&mut o, ml - 15);
+                o.add_token(token, 15);
+                put_len(o, ml - 15);
             } else {
-                o[token] += ml as u8;
+                o.add_token(token, ml as u8);
+            }
+            if o.failed() {
+                return;
             }
             anchor = ip;
             if ip >= mflimit_plus_one {
@@ -163,8 +279,7 @@ pub fn compress(src: &[u8], v: u8) -> Vec<u8> {
             tb.t[h] = ip as u32;
             if (small || match_index + DISTANCE_MAX >= ip) && r32(src, match_index) == r32(src, ip) {
                 mt = match_index;
-                token = o.len();
-                o.push(0);
+                token = o.reserve_token();
                 continue;
             }
             break;
@@ -172,8 +287,26 @@ pub fn compress(src: &[u8], v: u8) -> Vec<u8> {
         ip += 1;
         forward_h = tb.hash(src, ip);
     }
-    last(&mut o, anchor);
+    last(o, anchor);
+}
+
+/// LZ4 fast mode, encoder variant `v` (see the module text; 1, the small-input table, only applies under 64 KB + 11).
+pub fn compress(src: &[u8], v: u8) -> Vec<u8> {
+    let mut o = Vec::with_capacity(src.len() / 2 + 16);
+    compress_into(src, v, &mut o);
     o
+}
+
+/// True when `compress(src, v)` produces `expected` verbatim (no allocation, stops at the first mismatch).
+pub fn matches(src: &[u8], v: u8, expected: &[u8]) -> bool {
+    // variant 1 is identical to variant 0 from LIMIT_64K up
+    if v == 1 && src.len() >= LIMIT_64K {
+        return false;
+    }
+    let mut s = CheckSink::new(expected);
+    compress_into(src, v, &mut s);
+    s.finish_tok();
+    s.ok && s.pos == expected.len()
 }
 
 /// Decode one block into exactly `raw` bytes.
@@ -224,9 +357,18 @@ pub fn decompress(s: &[u8], raw: usize) -> Option<Vec<u8>> {
             return None;
         }
         let st = o.len() - off;
-        for k in 0..ml {
-            let b = o[st + k];
-            o.push(b);
+        if off == 1 {
+            o.resize(o.len() + ml, o[st]);
+        } else if off >= ml {
+            o.extend_from_within(st..st + ml);
+        } else {
+            let mut rem = ml;
+            while rem > 0 {
+                let avail = o.len() - st;
+                let step = avail.min(rem);
+                o.extend_from_within(st..st + step);
+                rem -= step;
+            }
         }
     }
     (o.len() == raw).then_some(o)
@@ -241,6 +383,28 @@ mod tests {
     fn a_size_beyond_the_block_is_refused() {
         assert!(decompress(&[0x10, b'a'], 1 << 30).is_none());
         assert_eq!(decompress(&[0x10, b'a'], 1).as_deref(), Some(&b"a"[..]));
+    }
+
+    #[test]
+    fn decompress_overlapping_matches() {
+        // off == 1 (RLE byte repeat), off == 3 (< ml, non-multiple), off == 4 (pixel repeat), off >= ml
+        // Every LZ4 block ends with a final literals sequence (0x00 = 0 trailing literals).
+        let raw = [0xAAu8, 0xBB, 0xCC, 0xDD];
+        // literal 1 (0xAA), match off=1 len=100 (token = 0x1F, off=1,0, extra=81), end (0x00)
+        let rle1 = [0x1Fu8, 0xAA, 1, 0, 81, 0x00];
+        assert_eq!(decompress(&rle1, 101).unwrap(), vec![0xAA; 101]);
+        // literal 3 (A,B,C), match off=3 len=11 (token = 0x37, off=3,0), end (0x00)
+        let rle3 = [0x37u8, b'A', b'B', b'C', 3, 0, 0x00];
+        let want3: Vec<u8> = b"ABCABCABCABCAB".to_vec();
+        assert_eq!(decompress(&rle3, want3.len()).unwrap(), want3);
+        // literal 4, match off=4 len=20 (token = 0x4F, off=4,0, extra=1), end (0x00)
+        let rle4 = [0x4Fu8, raw[0], raw[1], raw[2], raw[3], 4, 0, 1, 0x00];
+        let want4: Vec<u8> = raw.iter().copied().cycle().take(24).collect();
+        assert_eq!(decompress(&rle4, want4.len()).unwrap(), want4);
+        // off >= ml (non-overlapping copy)
+        let non_ov = [0x40u8, raw[0], raw[1], raw[2], raw[3], 4, 0, 0x00];
+        let want_non_ov: Vec<u8> = raw.iter().copied().cycle().take(8).collect();
+        assert_eq!(decompress(&non_ov, want_non_ov.len()).unwrap(), want_non_ov);
     }
 
     #[test]

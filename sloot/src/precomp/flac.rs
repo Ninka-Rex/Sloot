@@ -583,6 +583,7 @@ pub(crate) fn try_flac(data: &[u8], i: usize, out: &mut Vec<Seg>) -> Option<usiz
     let plain = super::wav::pcm_lms(&pcm, ch, bps, true)?;
     let mut recon = vec![KIND, ch as u8, bps as u8];
     recon.extend_from_slice(&side);
+    super::record_rebuilt(&plain, &recon, w);
     out.push(Seg { pos: i, clen: w.len(), plain, recon, hint: Some(((ch << 8 | bps) as u32, 0xA0)) });
     Some(i + w.len())
 }

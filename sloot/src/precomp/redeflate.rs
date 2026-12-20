@@ -536,11 +536,7 @@ fn diffs_par(p: &Parsed, c: Cfg, min_piece: usize) -> Option<(Vec<(u64, Tok)>, u
         let d = diffs(&mut e, &toks[ti..te], xi);
         (start, d, e)
     };
-    let got: Vec<_> = std::thread::scope(|sc| {
-        let hs: Vec<_> = (1..k).map(|j| sc.spawn(move || piece(j))).collect();
-        let first = piece(0);
-        std::iter::once(first).chain(hs.into_iter().map(|h| h.join().unwrap())).collect()
-    });
+    let got: Vec<_> = crate::archive::par_map_work(k, k, piece);
     // join in order: a piece whose start differs from where the one before really ended is done again from there
     // (on this thread, from that emulator: exactly what one thread does)
     let mut all = Vec::new();

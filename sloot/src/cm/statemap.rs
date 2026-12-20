@@ -69,7 +69,8 @@ pub struct FlatMaps {
 
 impl FlatMaps {
     pub fn new(n: usize, stride: usize, limit: u32, init: impl Fn(usize) -> u32) -> Self {
-        FlatMaps { t: (0..n * stride).map(|k| init(k % stride.max(1))).collect(), stride, limit, cx: vec![0; n + 8] }
+        let row: Vec<u32> = (0..stride).map(init).collect();
+        FlatMaps { t: row.repeat(n), stride, limit, cx: vec![0; n + 8] }
     }
 
     /// 12-bit probability of entry idx of context i (remembered for `update`).

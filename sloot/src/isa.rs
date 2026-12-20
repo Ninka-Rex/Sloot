@@ -60,3 +60,23 @@ macro_rules! v3fn {
         }
     };
 }
+
+/// Like `v3fn!`, for chunk-level loops called once per slice rather than once per bit/byte. The outer dispatcher is
+/// `#[inline(never)]` so callers never duplicate the scalar fallback into every closure/call site; both copies stay
+/// compiled once per binary with runtime AVX2/scalar dispatch.
+macro_rules! v3fn_chunk {
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($a:ident: $t:ty),* $(,)?) $(-> $r:ty)? => $body:ident) => {
+        $(#[$m])*
+        #[inline(never)]
+        $vis fn $name($($a: $t),*) $(-> $r)? {
+            #[cfg(target_arch = "x86_64")]
+            if $crate::isa::v3() {
+                #[target_feature(enable = "avx2,fma,bmi1,bmi2,lzcnt,popcnt")]
+                #[inline(never)]
+                unsafe fn __v3($($a: $t),*) $(-> $r)? { $body::<true>($($a),*) }
+                return unsafe { __v3($($a),*) };
+            }
+            $body::<false>($($a),*)
+        }
+    };
+}

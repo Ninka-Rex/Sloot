@@ -448,26 +448,7 @@ fn encode_scans(j: &Jpeg, pads: &[Vec<(u32, u32)>], jobs: Vec<(usize, Scan, [Opt
     let bytes: Vec<Option<Vec<u8>>> = if threads < 2 || coefs < par_coefs {
         jobs.iter().map(one).collect()
     } else {
-        // jobs taken in turn from a shared counter (scans differ a lot in size)
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let mut got: Vec<(usize, Option<Vec<u8>>)> = std::thread::scope(|sc| {
-            let hs: Vec<_> = (0..threads)
-                .map(|_| {
-                    sc.spawn(|| {
-                        let mut mine = Vec::new();
-                        loop {
-                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(job) = jobs.get(k) else { break };
-                            mine.push((k, one(job)));
-                        }
-                        mine
-                    })
-                })
-                .collect();
-            hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
-        });
-        got.sort_by_key(|g| g.0);
-        got.into_iter().map(|g| g.1).collect()
+        crate::archive::par_map_work(jobs.len(), threads, |k| one(&jobs[k]))
     };
     let total = out.len() + bytes.iter().map(|b| b.as_ref().map_or(0, |b| b.len())).sum::<usize>();
     let mut all = Vec::with_capacity(total);

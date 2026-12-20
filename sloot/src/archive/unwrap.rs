@@ -248,7 +248,7 @@ pub(super) fn explode_inner(data: &[u8], ext: &str, zip: bool) -> (Vec<u8>, Vec<
     let class = |c: &str| Some(format!("*{c}"));
     if plain_text(data) {
         crate::progress::scanned(data.len() as u64);
-        let k = if lzs { Some("~t".to_string()) } else if small(data) { if grp { class("t") } else { key("") } } else { None };
+        let k = if lzs { Some(format!("~t{ext}")) } else if small(data) { if grp { class("t") } else { key("") } } else { None };
         return (Vec::new(), vec![Unit { user: data.len() as u64, data: data.to_vec(), key: k, depth: 0, hint: None }]);
     }
     let segs = if crate::knobs::cfg().unpack && data.len() >= 64 {
@@ -274,7 +274,7 @@ pub(super) fn explode_inner(data: &[u8], ext: &str, zip: bool) -> (Vec<u8>, Vec<
     let mut patched: Option<Vec<u8>> = None;
     // (only deflate streams get zip fields: without one there is nothing to look for, and a disk image of 3 GB is
     // not read through for it)
-    if zip && segs.iter().any(|s| s.hint.is_none() && s.recon.first() == Some(&0)) && data.windows(4).any(|w| w == b"PK\x03\x04") {
+    if zip && segs.iter().any(|s| s.hint.is_none() && s.recon.first() == Some(&0)) && memchr::memmem::find(data, b"PK\x03\x04").is_some() {
         let zs: Vec<(usize, usize, u32, usize)> =
             segs.iter().map(|s| if s.hint.is_none() && s.recon.first() == Some(&0) { (s.pos, s.clen, crc32(&s.plain), s.plain.len()) } else { (0, 0, 0, 0) }).collect();
         let mut d2 = data.to_vec();
@@ -358,6 +358,36 @@ pub(super) fn explode_inner(data: &[u8], ext: &str, zip: bool) -> (Vec<u8>, Vec<
     (recipe, units)
 }
 
+/// True if `recipe` records any stripped zip header / descriptor fields (`zflags != 0`).
+pub(super) fn has_zip_fields(mut recipe: &[u8]) -> bool {
+    if recipe.first() == Some(&2) {
+        let mut r = Rd::new(&recipe[1..]);
+        let Ok(n) = r.var() else { return false };
+        if r.bytes(n as usize).is_err() {
+            return false;
+        }
+        recipe = &recipe[recipe.len() - r.rest()..];
+    }
+    if recipe.first() != Some(&1) {
+        return false;
+    }
+    let mut r = Rd::new(&recipe[1..]);
+    if r.var().is_err() {
+        return false;
+    }
+    let Ok(count) = r.var() else { return false };
+    for _ in 0..count {
+        if r.var().is_err() || r.var().is_err() || r.var().is_err() {
+            return false;
+        }
+        let Ok(fl) = r.bytes(1) else { return false };
+        if fl[0] >> 1 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// The file from its units' bytes `v` (concatenated in recipe order).
 pub(super) fn implode(v: &[u8], recipe: &[u8]) -> Result<Vec<u8>, String> {
     implode_parts(&[v], recipe)
@@ -396,7 +426,12 @@ pub(super) fn implode_check_b(parts: &[&[u8]], recipe: &[u8], expect: &[u8], bla
         }
         return implode_parts(parts, recipe).map(|d| d == expect).unwrap_or(false);
     }
-    implode_inner(parts, recipe, Some(Expect::Bytes(expect))).map(|d| d == expect).unwrap_or(false)
+    implode_inner_check(parts, recipe, Some(Expect::Bytes(expect)), true)
+        .map(|d| match d {
+            None => true,
+            Some(v) => v == expect,
+        })
+        .unwrap_or(false)
 }
 
 /// The quick check of a file with derived fields (recipe kind 2): the blanked file is rebuilt with the shortcut for
@@ -524,8 +559,14 @@ pub(super) fn cross_derive(entries: &[Entry], data: &[Vec<u8>], twin: &[Option<u
 
 /// `expect`: the file this should give (the check while packing), for `implode_check`.
 pub(super) fn implode_inner(parts: &[&[u8]], recipe: &[u8], expect: Option<Expect>) -> Result<Vec<u8>, String> {
+    implode_inner_check(parts, recipe, expect, false).map(|o| o.unwrap_or_default())
+}
+
+/// When `verify_only` is true and `expect` is `Some(Expect::Bytes(_))`, a verified whole-file HDF5 stream
+/// returns `Ok(None)` without copying or re-comparing the multi-GB buffer.
+fn implode_inner_check(parts: &[&[u8]], recipe: &[u8], expect: Option<Expect>, verify_only: bool) -> Result<Option<Vec<u8>>, String> {
     if recipe.is_empty() {
-        return Ok(parts.concat());
+        return Ok(Some(parts.concat()));
     }
     let bad = || "corrupt recipe in archive".to_string();
     let mut r = Rd::new(recipe);
@@ -569,32 +610,109 @@ pub(super) fn implode_inner(parts: &[&[u8]], recipe: &[u8], expect: Option<Expec
         items.push((plain, &recons[rp..rp + rl]));
         rp += rl;
     }
-    // (the check while packing: streams rebuilt before are not rebuilt again, see below)
-    let before: Vec<Option<([u8; 16], usize)>> =
-        items.iter().map(|(p, r)| expect.and_then(|_| crate::precomp::rebuilt_before(p, r))).collect();
-    let todo: Vec<(&[u8], &[u8])> = items.iter().zip(&before).filter(|(_, b)| b.is_none()).map(|(i, _)| *i).collect();
+    // (the check while packing: HDF5 streams are verified directly against `expect` with zero alloc/SHA-256;
+    // other streams rebuilt before are not rebuilt again, see below)
+    let hdf5_direct: Vec<bool> = items
+        .iter()
+        .map(|(_, r)| expect.is_some() && r.first() == Some(&32))
+        .collect();
+    let before: Vec<Option<([u8; 16], usize)>> = if expect.is_some() {
+        let total_plain: usize = items.iter().zip(&hdf5_direct).filter(|(_, &hd)| !hd).map(|((p, _), _)| p.len()).sum();
+        if items.len() > 1 && total_plain >= 4 << 20 && crate::knobs::threads() > 1 {
+            crate::archive::par_map_work(items.len(), crate::archive::light_jobs().min(items.len()).max(1), |k| {
+                if hdf5_direct[k] { None } else { crate::precomp::rebuilt_before(items[k].0, items[k].1) }
+            })
+        } else {
+            items.iter().zip(&hdf5_direct).map(|((p, r), &hd)| if hd { None } else { crate::precomp::rebuilt_before(p, r) }).collect()
+        }
+    } else {
+        vec![None; items.len()]
+    };
+    let todo: Vec<(&[u8], &[u8])> = items
+        .iter()
+        .zip(&before)
+        .zip(&hdf5_direct)
+        .filter(|((_, b), hd)| b.is_none() && !**hd)
+        .map(|((i, _), _)| *i)
+        .collect();
     let mut fresh = crate::precomp::rebuild_all(&todo).into_iter();
     let mut built: Vec<Result<Vec<u8>, ()>> = Vec::with_capacity(items.len());
-    for b in &before {
-        built.push(match b {
-            None => fresh.next().unwrap_or(Err(())),
-            Some((_, l)) => Ok(Vec::with_capacity(*l)), // filled from `expect` below
+    for (b, &hd) in before.iter().zip(&hdf5_direct) {
+        built.push(if b.is_some() || hd {
+            Ok(Vec::new()) // verified straight from `expect` below (avoids unused multi-GB alloc)
+        } else {
+            fresh.next().unwrap_or(Err(()))
         });
     }
-    let size = main.len() + built.iter().zip(&before).map(|(z, b)| b.map(|b| b.1).unwrap_or_else(|| z.as_ref().map(|z| z.len()).unwrap_or(0))).sum::<usize>();
+    if verify_only && main.is_empty() && items.len() == 1 && pieces[0].2 == 0 && hdf5_direct[0] && cur.done() {
+        if let Some(Expect::Bytes(ex)) = expect {
+            let (plain, recon) = items[0];
+            if ex.len() == plain.len() && crate::precomp::hdf5::verify(ex, plain, recon) {
+                return Ok(None);
+            }
+            return Err(bad());
+        }
+    }
+    let size = main.len()
+        + built
+            .iter()
+            .zip(&before)
+            .zip(&items)
+            .zip(&hdf5_direct)
+            .map(|(((z, b), (plain, _)), &hd)| {
+                if hd {
+                    plain.len()
+                } else {
+                    b.map(|b| b.1).unwrap_or_else(|| z.as_ref().map(|z| z.len()).unwrap_or(0))
+                }
+            })
+            .sum::<usize>();
     let mut out = Vec::new();
     let mut zs = Vec::new();
     let mut zflags = Vec::new();
-    for ((((m, gap, zf), z), (plain, recon)), b) in pieces.into_iter().zip(built).zip(&items).zip(before) {
+    for (((((m, gap, zf), z), (plain, recon)), b), hd) in pieces.into_iter().zip(built).zip(&items).zip(before).zip(hdf5_direct) {
         out.extend_from_slice(&main[m..m + gap]);
-        let z = match (b, expect) {
-            // the bytes the file has here, when they are what this stream rebuilt before; else rebuilt now
-            (Some((h, l)), Some(e)) => match e.get(out.len(), out.len() + l) {
-                Some(s) if crate::precomp::rebuilt_hash(&s) == h => Ok(s.into_owned()),
-                _ => crate::precomp::rebuild(plain, recon),
-            },
-            _ => z,
-        };
+        if let (true, Some(e)) = (hd, expect) {
+            if let Some(s) = e.get(out.len(), out.len() + plain.len()) {
+                if crate::precomp::hdf5::verify(&s, plain, recon) {
+                    zs.push(if zf != 0 { (out.len(), plain.len(), crc32(plain), plain.len()) } else { (0, 0, 0, 0) });
+                    zflags.push(zf);
+                    if out.is_empty() && plain.len() == size {
+                        out = s.into_owned();
+                    } else {
+                        out.reserve(size - out.len());
+                        out.extend_from_slice(&s);
+                    }
+                    continue;
+                }
+            }
+            return Err(bad());
+        }
+        if let (Some((h, l)), Some(e)) = (b, expect) {
+            if let Some(s) = e.get(out.len(), out.len() + l) {
+                if crate::precomp::rebuilt_hash(&s) == h {
+                    zs.push(if zf != 0 { (out.len(), l, crc32(plain), plain.len()) } else { (0, 0, 0, 0) });
+                    zflags.push(zf);
+                    if out.is_empty() && l == size {
+                        out = s.into_owned();
+                    } else {
+                        out.reserve(size - out.len());
+                        out.extend_from_slice(&s);
+                    }
+                    continue;
+                }
+            }
+            let z = crate::precomp::rebuild(plain, recon).map_err(|_| "rebuild of an embedded stream failed")?;
+            zs.push(if zf != 0 { (out.len(), z.len(), crc32(plain), plain.len()) } else { (0, 0, 0, 0) });
+            zflags.push(zf);
+            if out.is_empty() && z.len() == size {
+                out = z;
+            } else {
+                out.reserve(size - out.len());
+                out.extend_from_slice(&z);
+            }
+            continue;
+        }
         let z = z.map_err(|_| "rebuild of an embedded stream failed")?;
         zs.push(if zf != 0 { (out.len(), z.len(), crc32(plain), plain.len()) } else { (0, 0, 0, 0) });
         zflags.push(zf);
@@ -610,7 +728,7 @@ pub(super) fn implode_inner(parts: &[&[u8]], recipe: &[u8], expect: Option<Expec
     }
     out.extend_from_slice(&main[mp..]);
     zip_fields(&mut out, &zs, &mut zflags, true);
-    Ok(out)
+    Ok(Some(out))
 }
 
 #[cfg(test)]

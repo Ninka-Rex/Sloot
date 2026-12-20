@@ -24,43 +24,85 @@ pub(crate) fn cow_find(sh: &[[u8; 16]], t: &mut [[u8; 16]], dirty: &mut [u64], p
     let chk = (h >> 56) as u8 | 1;
     let base = (h as usize) & tmask;
     let set = cow_set(base, pmask);
-    let line: &mut [[u8; 16]; 4] = (&mut t[set..set + 4]).try_into().unwrap();
-    let mut tags = [0u32; 4];
-    for w in 0..4 {
-        tags[w] = u32::from_le_bytes(line[0][4 * w..4 * w + 4].try_into().unwrap());
-    }
-    let ways = |tags: &[u32; 4], v: u32| cow_ways(tags, v) & 0b1110;
+    debug_assert!(set + 4 <= t.len() && tmask < sh.len() && tmask >= 3);
+    let line: &mut [[u8; 16]; 4] = unsafe { &mut *(t.as_mut_ptr().add(set) as *mut [[u8; 16]; 4]) };
+    #[cfg(target_arch = "x86_64")]
+    let tags_v = unsafe {
+        use std::arch::x86_64::*;
+        _mm_loadu_si128(line[0].as_ptr() as *const __m128i)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let tags_arr = {
+        let mut a = [0u32; 4];
+        for w in 0..4 {
+            a[w] = u32::from_le_bytes(line[0][4 * w..4 * w + 4].try_into().unwrap());
+        }
+        a
+    };
+    #[cfg(target_arch = "x86_64")]
+    let ways = |v: u32| -> u32 {
+        // SAFETY: SSE2 is part of x86-64
+        unsafe {
+            use std::arch::x86_64::*;
+            (_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(tags_v, _mm_set1_epi32(v as i32)))) as u32) & 0b1110
+        }
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let ways = |v: u32| -> u32 { cow_ways(&tags_arr, v) & 0b1110 };
     let mut best = base;
+    let mut best_m = 0u32;
     let mut bp = u32::MAX;
     let mut found = None;
     for k in 0..3 {
-        let j = (base ^ k) & tmask;
-        let m = ways(&tags, j as u32 + 1);
-        let s: &[u8; 16] = if m != 0 { &line[(m.trailing_zeros() & 3) as usize] } else { &sh[j] };
-        if s[0] == chk {
-            if m != 0 {
-                let at = set + (m.trailing_zeros() & 3) as usize;
-                dirty[at >> 6] |= 1 << (at & 63);
+        // base <= tmask and tmask = (1<<tb)-1 >= 3, so base ^ k <= tmask without remasking
+        let j = base ^ k;
+        let m = ways(j as u32 + 1);
+        let s: &[u8; 16] = if m != 0 {
+            let lane = (m.trailing_zeros() & 3) as usize;
+            let cand = unsafe { line.get_unchecked(lane) };
+            if cand[0] == chk {
+                let at = set + lane;
+                let w = unsafe { dirty.get_unchecked_mut(at >> 6) };
+                let bit = 1u64 << (at & 63);
+                if *w & bit == 0 {
+                    *w |= bit;
+                }
                 return at;
             }
-            found = Some(j);
-            break;
-        }
+            cand
+        } else {
+            let cand = unsafe { sh.get_unchecked(j) };
+            if cand[0] == chk {
+                found = Some(j);
+                break;
+            }
+            cand
+        };
         let pr = priority(s[1]);
         if pr < bp {
             bp = pr;
             best = j;
+            best_m = m;
         }
     }
-    let j = found.unwrap_or(best);
-    let m = ways(&tags, j as u32 + 1);
+    let (j, m) = match found {
+        Some(fj) => (fj, 0),
+        None => (best, best_m),
+    };
     let w = if m != 0 {
         (m.trailing_zeros() & 3) as usize
     } else {
+        #[cfg(target_arch = "x86_64")]
+        let tags_arr = unsafe {
+            use std::arch::x86_64::*;
+            let mut a = [0u32; 4];
+            _mm_storeu_si128(a.as_mut_ptr() as *mut __m128i, tags_v);
+            a
+        };
         let mut o = 1;
         let mut op = u32::MAX;
         for q in 1..4 {
-            let pr = if tags[q] == 0 { 0 } else { priority(line[q][1]) + 1 };
+            let pr = if tags_arr[q] == 0 { 0 } else { priority(line[q][1]) + 1 };
             if pr < op {
                 op = pr;
                 o = q;
@@ -70,31 +112,25 @@ pub(crate) fn cow_find(sh: &[[u8; 16]], t: &mut [[u8; 16]], dirty: &mut [u64], p
     };
     line[0][4 * w..4 * w + 4].copy_from_slice(&(j as u32 + 1).to_le_bytes());
     match found {
-        Some(j) => line[w] = sh[j],
+        Some(j) => line[w] = unsafe { *sh.get_unchecked(j) },
         None => {
             line[w] = [0u8; 16];
             line[w][0] = chk;
         }
     }
     let o = set + w;
-    dirty[o >> 6] |= 1 << (o & 63);
+    let dw = unsafe { dirty.get_unchecked_mut(o >> 6) };
+    let bit = 1u64 << (o & 63);
+    if *dw & bit == 0 {
+        *dw |= bit;
+    }
     o
 }
 
-/// The ways of the 4 tags at `keys` that equal `v`: bit w = way w (one SSE2 compare).
+#[cfg(not(target_arch = "x86_64"))]
 #[inline(always)]
 pub(super) fn cow_ways(keys: &[u32; 4], v: u32) -> u32 {
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: SSE2 is part of x86-64; `keys` is 16 readable bytes
-    unsafe {
-        use std::arch::x86_64::*;
-        let k = _mm_loadu_si128(keys.as_ptr() as *const __m128i);
-        _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(k, _mm_set1_epi32(v as i32)))) as u32
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        (0..4).fold(0, |m, w| m | ((keys[w] == v) as u32) << w)
-    }
+    (0..4).fold(0, |m, w| m | ((keys[w] == v) as u32) << w)
 }
 
 /// A match pointer into the other fork members' text instead of the own history.
@@ -363,6 +399,40 @@ pub fn stag_plan_cost(data: &[u8], n: usize, shape: f64) -> (Vec<usize>, Vec<usi
     (forks, lens)
 }
 
+/// Split `data` into `weights.len()` slices whose estimated coding costs (`cost_prefix`) are proportional to `weights`.
+fn split_by_cost(data: &[u8], weights: &[usize]) -> Vec<usize> {
+    let n = weights.len();
+    if n <= 1 || data.len() < (1 << 16) {
+        let sw: usize = weights.iter().sum::<usize>().max(1);
+        let mut lens: Vec<usize> = weights.iter().map(|&w| data.len() * w / sw).collect();
+        let tot: usize = lens.iter().sum();
+        if let Some(last) = lens.last_mut() {
+            *last += data.len() - tot;
+        }
+        return lens;
+    }
+    const CH: usize = 1 << 16;
+    let cum = cost_prefix(data, CH);
+    let total = *cum.last().unwrap();
+    let sw = weights.iter().sum::<usize>().max(1) as u64;
+    let at = |c: u64| -> usize {
+        let i = cum.partition_point(|&x| x <= c).saturating_sub(1).min(cum.len() - 2);
+        let (lo, hi) = (cum[i], cum[i + 1]);
+        let b0 = i * CH;
+        let w = (data.len() - b0).min(CH) as u64;
+        (b0 + (((c.min(hi) - lo) * w) / (hi - lo).max(1)) as usize).min(data.len())
+    };
+    let mut starts = Vec::with_capacity(n + 1);
+    starts.push(0);
+    let mut cw = 0u64;
+    for &w in &weights[..n - 1] {
+        cw += w as u64;
+        starts.push(at((total as u128 * cw as u128 / sw as u128) as u64));
+    }
+    starts.push(data.len());
+    starts.windows(2).map(|w| w[1].saturating_sub(w[0])).collect()
+}
+
 /// Estimated coding cost of `data[..k * ch]` for every k (and of all of it, last): 11 a byte, 2 a byte that continues a
 /// repeat already 20 long (a match model of the last 12 bytes' hash).
 fn cost_prefix(data: &[u8], ch: usize) -> Vec<u64> {
@@ -438,25 +508,31 @@ pub fn stag_mem_tb(len: usize, n: usize, tb: u8) -> u64 {
     n as u64 * ((16u64 << tb) + (4u64 << mb) + 2 * len as u64 / n.max(1) as u64 + (64 << 20) + ens) + len as u64
 }
 
-pub fn stag_mem(len: usize, n: usize) -> u64 {
-    match cow_plan(len, n) {
+pub fn stag_mem_for(len: usize, n: usize, wdict: bool) -> u64 {
+    match cow_plan_for(len, n, wdict) {
         Some((pb, tt)) => cow_mem(len, n, tt, pb),
         None => stag_mem_tb(len, n, stag_tbits(len, n)),
     }
 }
 
+pub fn stag_mem(len: usize, n: usize) -> u64 {
+    stag_mem_for(len, n, false)
+}
+
 /// Copy-on-write fork of a staggered stream: (overlay bits, trunk bits), or None for plain staggered copies. All members
 /// share a frozen trunk table and write into private overlays, merged into the trunks in `MERGE_ROUNDS` rounds. Used
-/// only when the members' own table copies would be starved (a member's table < 12x the bytes it sees: enwik9-sized text
-/// or low-RAM machines); non-starved streams use plain staggered copies to avoid overlay and barrier overhead (exp 314).
-pub fn cow_plan(len: usize, n: usize) -> Option<(u8, u8)> {
+/// when the members' own table copies would be starved (a member's table < 12x the bytes it sees: enwik9-sized text
+/// or low-RAM machines) OR for word-dictionary (`wdict`) streams (`force_wdict`), where COW merging + `shared_hist`
+/// recovers -1.24% on enwik8 high (vs exp 314's plain staggered fork). Non-wdict non-starved streams stay plain to
+/// keep exp 314's PDF speedup.
+pub fn cow_plan_for(len: usize, n: usize, force_wdict: bool) -> Option<(u8, u8)> {
     if n < 2 {
         return None;
     }
     let tb = stag_tbits(len, n) as u32;
     let l0 = stag_plan(len, n, STAG_SHAPE).1[0];
     let (lo, hi) = OVERLAY_BITS;
-    if (16u64 << tb) >= 12 * l0 as u64 {
+    if !force_wdict && (16u64 << tb) >= 12 * l0 as u64 {
         return None;
     }
     let ens = crate::knobs::cfg().word_helper;
@@ -520,7 +596,7 @@ pub(super) fn stag_model_rev(rev: u8, lvl: u8, tb: u8, kind: Option<(usize, usiz
 
 /// Members for a staggered stream of `len` bytes: the fewest whose first piece (the serial part) is at most 44 MB;
 /// streams over 1 GB are not forked (their many members' tables would not fit; independent pieces instead). 0 = no fork.
-pub fn stag_members(len: usize) -> usize {
+pub fn stag_members_for(len: usize, wdict: bool) -> usize {
     let t = crate::knobs::threads();
     // (fork points and piece lengths are stored as u32)
     if t < 2 || len > 1024 << 20 {
@@ -529,18 +605,18 @@ pub fn stag_members(len: usize) -> usize {
     // at most one member per physical core (more members than cores only queue)
     let most = crate::cpu::physical().unwrap_or(t).min(t).clamp(2, 16);
     let n = (2..=most).find(|&n| stag_plan(len, n, STAG_SHAPE).1[0] <= 44 << 20).unwrap_or(most);
-    let mut m = if n == 2 && most >= MERGE_MAX && cow_plan(len, MERGE_MAX).is_some() {
+    let mut m = if n == 2 && most >= MERGE_MAX && cow_plan_for(len, MERGE_MAX, wdict).is_some() {
         MERGE_MAX
-    } else if cow_plan(len, n).is_some() {
+    } else if cow_plan_for(len, n, wdict).is_some() {
         // a copy-on-write fork has the memory for fewer, longer members
         let m = COW_MEMBERS.min(n);
-        if cow_plan(len, m).is_some() { m } else { n }
+        if cow_plan_for(len, m, wdict).is_some() { m } else { n }
     } else {
         n
     };
     if crate::knobs::cfg().memory_limit_mb > 0 {
         let cap = crate::archive::mem_cap();
-        while m >= 2 && stag_mem(len, m) + len as u64 > cap {
+        while m >= 2 && stag_mem_for(len, m, wdict) + len as u64 > cap {
             m -= 1;
         }
         if m < 2 {
@@ -548,6 +624,10 @@ pub fn stag_members(len: usize) -> usize {
         }
     }
     m
+}
+
+pub fn stag_members(len: usize) -> usize {
+    stag_members_for(len, false)
 }
 
 /// Bulk-synchronous merging of a copy-on-write fork: after the trunk every member codes its piece in `MERGE_ROUNDS`
@@ -631,8 +711,10 @@ pub(super) fn merge_enc(models: Vec<Model>, e0: Encoder, pieces: Vec<&[u8]>, rou
     for m in &mut models {
         m.shared_hist = Some(one_hist.clone());
     }
+    let abort = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|sc| {
         let all_pieces = &all_pieces;
+        let abort = &abort;
         let hs: Vec<_> = models
             .into_iter()
             .zip(pieces)
@@ -646,14 +728,24 @@ pub(super) fn merge_enc(models: Vec<Model>, e0: Encoder, pieces: Vec<&[u8]>, rou
                     bar.wait();
                     let l = part.len();
                     for r in 0..rounds {
+                        if abort.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
                         let c = &part[l * r / rounds..l * (r + 1) / rounds];
                         for s in c.chunks(1 << 16) {
+                            if crate::knobs::profile_changed() {
+                                abort.store(true, std::sync::atomic::Ordering::Release);
+                                break;
+                            }
                             let o = e.out.len();
                             enc_loop(&mut m, &mut e, s);
                             tick(s.len(), e.out.len() - o);
                         }
                         m.settle();
                         bar.wait();
+                        if abort.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
                         if r + 1 < rounds {
                             m.cow_collect(n);
                         }
@@ -760,7 +852,7 @@ pub(super) fn merge_dec(models: Vec<Model>, d0: (Decoder<'_>, Vec<u8>), srcs: Ve
 pub fn stag_compress(data: &[u8], lvl: u8, kind: u8, n: usize, shape: f64) -> (Vec<u8>, Vec<u8>) {
     let crate::knobs::Cruise { length: crl, held: crk, certainty: crp } = crate::knobs::cfg().cruise;
     let len = data.len();
-    let cow = cow_plan(len, n);
+    let cow = cow_plan_for(len, n, kind == 0x57);
     // plain staggered forks (non-COW) fork earlier (shape >= 2.0) to shorten the warm-up tail; COW keeps `shape`
     let (forks, lens) = if cow.is_none() && len >= 1 << 20 && n > 1 {
         stag_plan_cost(data, n, shape.max(2.0))
@@ -786,18 +878,20 @@ pub fn stag_compress(data: &[u8], lvl: u8, kind: u8, n: usize, shape: f64) -> (V
     let img = if kind > 0 { Some((0usize, kind as usize)) } else { None };
     let mut m = stag_model(lvl, tb, img, len, (crl, crk, crp));
     // exp 184: copy-on-write members all run at once; those whose helper gets no thread of its own (at most physical / 2
-    // helper threads, `helper::helper_cap`) code slower, so they get shorter pieces (70 % of the others')
-    if cow.is_some() && m.ens.as_ref().is_some_and(|h| h.th) {
-        let cap = super::helper::helper_cap();
-        let thr = 1 + cap.saturating_sub(HELPERS.load(std::sync::atomic::Ordering::Acquire)).min(n - 1);
-        let w: Vec<usize> = (0..n).map(|k| if k < thr { 100 } else { 70 }).collect();
-        let sw: usize = w.iter().sum();
+    // helper threads, `helper::helper_cap`) code slower, so they get shorter pieces (70 % of the others'). Split
+    // `data[t..]` by estimated coding cost (`split_by_cost`) so a slow high-entropy region (e.g. an image inside a
+    // mixed file) is balanced across all members instead of straggling on one thread at the end.
+    if cow.is_some() {
+        let w: Vec<usize> = if m.ens.as_ref().is_some_and(|h| h.th) {
+            let cap = super::helper::helper_cap();
+            let thr = 1 + cap.saturating_sub(HELPERS.load(std::sync::atomic::Ordering::Acquire)).min(n - 1);
+            (0..n).map(|k| if k < thr { 100 } else { 70 }).collect()
+        } else {
+            vec![100; n]
+        };
         let t = forks[1];
-        let rest = len - t;
-        lens = w.iter().map(|&x| rest * x / sw).collect();
+        lens = split_by_cost(&data[t..], &w);
         lens[0] += t;
-        let tot: usize = lens.iter().sum();
-        *lens.last_mut().unwrap() += len - tot;
     }
     let starts: Vec<usize> = lens.iter().scan(0, |a, &l| { let s = *a; *a += l; Some(s) }).collect();
     let pg = crate::progress::task(format!("text {}", crate::progress::short(len as u64)), len as u64);
@@ -815,6 +909,9 @@ pub fn stag_compress(data: &[u8], lvl: u8, kind: u8, n: usize, shape: f64) -> (V
         let mut e = Encoder::new();
         pg.warm(n as u32);
         for c in data[..t].chunks(1 << 16) {
+            if crate::knobs::profile_changed() {
+                return (Vec::new(), Vec::new());
+            }
             let o = e.out.len();
             enc_loop(&mut m, &mut e, c);
             tick(c.len(), e.out.len() - o);
@@ -839,11 +936,17 @@ pub fn stag_compress(data: &[u8], lvl: u8, kind: u8, n: usize, shape: f64) -> (V
             }
             let to = if k < n { forks[k] } else { lens[0] };
             while pos < to {
+                if crate::knobs::profile_changed() {
+                    break;
+                }
                 let b = (to - pos).min(1 << 16);
                 let o = e.out.len();
                 enc_loop(&mut m, &mut e, &data[pos..pos + b]);
                 pos += b;
                 tick(b, e.out.len() - o);
+            }
+            if crate::knobs::profile_changed() {
+                break;
             }
             if k < n {
                 let mut mk = m.clone();
@@ -852,6 +955,9 @@ pub fn stag_compress(data: &[u8], lvl: u8, kind: u8, n: usize, shape: f64) -> (V
                 hs.push(sc.spawn(crate::progress::carry(move || {
                     let mut e = Encoder::new();
                     for c in part.chunks(1 << 16) {
+                        if crate::knobs::profile_changed() {
+                            break;
+                        }
                         let o = e.out.len();
                         enc_loop(&mut mk, &mut e, c);
                         tick(c.len(), e.out.len() - o);

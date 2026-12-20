@@ -428,6 +428,19 @@ fn code_res_v2<I: Io>(io: &mut I, cls_nodes: &mut [Node], sign_node: &mut Node, 
     if neg != 0 { -(dmag as i32) as i8 } else { dmag as i8 }
 }
 
+struct Scratch2 {
+    cls_t: Vec<Node>,
+    res: Vec<i8>,
+    table: Vec<u32>,
+    hit: Vec<Node>,
+}
+
+thread_local! {
+    static PIX2_SCRATCH: std::cell::RefCell<Scratch2> = const {
+        std::cell::RefCell::new(Scratch2 { cls_t: Vec::new(), res: Vec::new(), table: Vec::new(), hit: Vec::new() })
+    };
+}
+
 /// Rev 2 image coder: compact L2-resident magnitude-class/sign/mantissa trees (50 KB vs 2 MB) + smooth adaptive
 /// cross-channel weights (`w1`, `w20`, `w21`) + JPEG-LS bias cancellation + 3-pixel match model.
 fn image_v2<I: Io>(io: &mut I, st: usize, bpp: usize, mode: u8, buf: &mut [u8]) {
@@ -435,94 +448,134 @@ fn image_v2<I: Io>(io: &mut I, st: usize, bpp: usize, mode: u8, buf: &mut [u8]) 
     let matching = mode & 2 != 0;
     let cross = mode & 1 != 0 && bpp >= 3;
     // 4 channels x 12 error levels x 8 gradient levels x 4 e0 levels = 1536 contexts x 8 nodes = 48 KB
-    let mut cls_t = vec![NEW; bpp * 12 * 8 * 4 * 8];
-    let mut sign_t = [NEW; 4 * 9];
-    let mut mant_t = [[[[NEW; 3]; 8]; 6]; 4];
-    let mut res = vec![0i8; buf.len()];
-    let mut table = if matching { vec![0u32; 1 << MATCH_BITS] } else { Vec::new() };
-    let mut hit = if matching { vec![NEW; 4 * 16 * 16] } else { Vec::new() };
-    let mut e0 = 0i32;
-    let mut e1 = 0i32;
-    let mut w1 = 224i32; // smooth 8-bit adaptive cross-channel weight for channel 1 (0..=256)
-    let mut w20 = 112i32; // smooth 8-bit adaptive cross-channel weights for channel 2 (0..=256)
-    let mut w21 = 112i32;
-    let mut mp = 0usize;
-    let mut ml = 0usize;
-    let span = MATCH_PIXELS * bpp;
-    let (mut x, mut c) = (usize::MAX, 0usize);
-    for i in 0..buf.len() {
-        step(&mut x, &mut c, st, bpp);
-        if matching && c == 0 && x + bpp <= st {
-            match_probe(buf, i, span, &mut table, &mut mp, ml);
+    let need_cls = bpp * 12 * 8 * 4 * 8;
+    let need_table = if matching { 1 << MATCH_BITS } else { 0 };
+    let need_hit = if matching { 4 * 16 * 16 } else { 0 };
+    PIX2_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.cls_t.resize(need_cls, NEW);
+        sc.cls_t[..need_cls].fill(NEW);
+        sc.res.resize(buf.len(), 0);
+        if matching {
+            sc.table.resize(need_table, 0);
+            sc.table[..need_table].fill(0);
+            sc.hit.resize(need_hit, NEW);
+            sc.hit[..need_hit].fill(NEW);
         }
-        let (w, n, nw, ne) = neighbours(buf, i, x, st, bpp);
-        let (has_w, has_n) = (x >= bpp, i >= st);
-        let med = median_edge(w, n, nw);
-        let qg = lg(grad(w, n, nw, ne)).min(7);
-        let qe = if c == 0 { 0 } else { lg(e0.unsigned_abs()).min(3) };
-        let mut pred = med;
-        if cross && c > 0 && c < 3 {
-            let off = if c == 1 {
-                (w1 * e0 + 128) >> 8
-            } else if wide {
-                (w20 * e0 + w21 * e1 + 128) >> 8
+        let Scratch2 { cls_t, res, table, hit } = &mut *sc;
+        let cls_t = &mut cls_t[..need_cls];
+        let res = &mut res[..buf.len()];
+        let table = &mut table[..need_table];
+        let hit = &mut hit[..need_hit];
+        let mut sign_t = [NEW; 4 * 9];
+        let mut mant_t = [[[[NEW; 3]; 8]; 6]; 4];
+        let mut e0 = 0i32;
+        let mut e1 = 0i32;
+        let mut w1 = 224i32; // smooth 8-bit adaptive cross-channel weight for channel 1 (0..=256)
+        let mut w20 = 112i32; // smooth 8-bit adaptive cross-channel weights for channel 2 (0..=256)
+        let mut w21 = 112i32;
+        let mut mp = 0usize;
+        let mut ml = 0usize;
+        let span = MATCH_PIXELS * bpp;
+        let (mut x, mut c) = (usize::MAX, 0usize);
+        for i in 0..buf.len() {
+            step(&mut x, &mut c, st, bpp);
+            if matching && c == 0 && x + bpp <= st {
+                match_probe(buf, i, span, table, &mut mp, ml);
+            }
+            let (w, n, nw, ne, rw_s, rn_s, rne_s) = if i >= st && x >= bpp && x + bpp < st {
+                // SAFETY: i >= st, x >= bpp, x + bpp < st => i - bpp, i - st, i - st - bpp, i - st + bpp are all in 0..i
+                unsafe {
+                    (
+                        *buf.get_unchecked(i - bpp) as i32,
+                        *buf.get_unchecked(i - st) as i32,
+                        *buf.get_unchecked(i - st - bpp) as i32,
+                        *buf.get_unchecked(i - st + bpp) as i32,
+                        *res.get_unchecked(i - bpp),
+                        *res.get_unchecked(i - st),
+                        if wide { *res.get_unchecked(i - st + bpp) } else { 0 },
+                    )
+                }
             } else {
-                (w1 * e0 + 128) >> 8
+                let (w, n, nw, ne) = neighbours(buf, i, x, st, bpp);
+                let (has_w, has_n) = (x >= bpp, i >= st);
+                (
+                    w,
+                    n,
+                    nw,
+                    ne,
+                    if has_w { res[i - bpp] } else { 0 },
+                    if has_n { res[i - st] } else { 0 },
+                    if wide && has_n && x + bpp < st { res[i - st + bpp] } else { 0 },
+                )
             };
-            pred = (pred + off).clamp(0, 255);
-        }
-        let rw_s = if has_w { res[i - bpp] } else { 0 };
-        let rn_s = if has_n { res[i - st] } else { 0 };
-        let rne_s = if wide && has_n && x + bpp < st { res[i - st + bpp] } else { 0 };
-        let qx = lg(rw_s.unsigned_abs() as u32 + rn_s.unsigned_abs() as u32 + rne_s.unsigned_abs() as u32).min(11);
-        let mq = (qx >> 1).min(5);
-        let ctx = ((((c * 12 + qx) * 8 + qg) * 4 + qe) as usize) * 8;
-        let sw = if rw_s > 0 { 1 } else if rw_s < 0 { 2 } else { 0 };
-        let sn = if rn_s > 0 { 1 } else if rn_s < 0 { 2 } else { 0 };
-        let sctx = c * 9 + sw * 3 + sn;
-        let r_in = buf[i].wrapping_sub(pred as u8) as i8;
-        let rm = if mp != 0 { buf[mp + c].wrapping_sub(pred as u8) as i8 } else { 0 };
-        let r = if mp != 0 && rm == 0 {
-            let r = code_res_v2(io, &mut cls_t[ctx..ctx + 8], &mut sign_t[sctx], &mut mant_t[c][mq], r_in);
-            ml = if r == 0 { ml + 1 } else { 0 };
-            r
-        } else if mp != 0 {
-            let zm_mag = (rm as i32).unsigned_abs();
-            let hidx = ((c * 16 + ml.min(15)) * 4 + qx.min(3)) * 4 + lg(zm_mag).min(4) - 1;
-            let yes = code_bit(io, &mut hit[hidx], u32::from(r_in == rm));
-            if yes == 1 {
-                ml += 1;
-                rm
+            let med = median_edge(w, n, nw);
+            let qg = lg(grad(w, n, nw, ne)).min(7);
+            let qe = if c == 0 { 0 } else { lg(e0.unsigned_abs()).min(3) };
+            let mut pred = med;
+            if cross && c > 0 && c < 3 {
+                let off = if c == 1 {
+                    (w1 * e0 + 128) >> 8
+                } else if wide {
+                    (w20 * e0 + w21 * e1 + 128) >> 8
+                } else {
+                    (w1 * e0 + 128) >> 8
+                };
+                pred = (pred + off).clamp(0, 255);
+            }
+            let qx = lg(rw_s.unsigned_abs() as u32 + rn_s.unsigned_abs() as u32 + rne_s.unsigned_abs() as u32).min(11);
+            let mq = (qx >> 1).min(5);
+            let ctx = ((((c * 12 + qx) * 8 + qg) * 4 + qe) as usize) * 8;
+            let sw = if rw_s > 0 { 1 } else if rw_s < 0 { 2 } else { 0 };
+            let sn = if rn_s > 0 { 1 } else if rn_s < 0 { 2 } else { 0 };
+            let sctx = c * 9 + sw * 3 + sn;
+            let r_in = buf[i].wrapping_sub(pred as u8) as i8;
+            let rm = if mp != 0 { buf[mp + c].wrapping_sub(pred as u8) as i8 } else { 0 };
+            let r = if mp != 0 && rm == 0 {
+                let r = code_res_v2(io, &mut cls_t[ctx..ctx + 8], &mut sign_t[sctx], &mut mant_t[c][mq], r_in);
+                ml = if r == 0 { ml + 1 } else { 0 };
+                r
+            } else if mp != 0 {
+                let zm_mag = (rm as i32).unsigned_abs();
+                let hidx = ((c * 16 + ml.min(15)) * 4 + qx.min(3)) * 4 + lg(zm_mag).min(4) - 1;
+                let yes = code_bit(io, &mut hit[hidx], u32::from(r_in == rm));
+                if yes == 1 {
+                    ml += 1;
+                    rm
+                } else {
+                    ml = 0;
+                    code_res_v2(io, &mut cls_t[ctx..ctx + 8], &mut sign_t[sctx], &mut mant_t[c][mq], r_in)
+                }
             } else {
-                ml = 0;
                 code_res_v2(io, &mut cls_t[ctx..ctx + 8], &mut sign_t[sctx], &mut mant_t[c][mq], r_in)
+            };
+            let v = (pred as u8).wrapping_add(r as u8);
+            buf[i] = v;
+            res[i] = r;
+            let err = v as i32 - pred;
+            if c == 0 {
+                e0 = v as i32 - med;
+            } else if c == 1 {
+                e1 = v as i32 - med;
+                if cross && e0 != 0 && err != 0 {
+                    w1 = (w1 + if (err > 0) == (e0 > 0) { 4 } else { -4 }).clamp(0, 256);
+                }
+            } else if c == 2 && cross && wide && err != 0 {
+                if e0 != 0 {
+                    w20 = (w20 + if (err > 0) == (e0 > 0) { 4 } else { -4 }).clamp(0, 256);
+                }
+                if e1 != 0 {
+                    w21 = (w21 + if (err > 0) == (e1 > 0) { 4 } else { -4 }).clamp(0, 256);
+                }
             }
-        } else {
-            code_res_v2(io, &mut cls_t[ctx..ctx + 8], &mut sign_t[sctx], &mut mant_t[c][mq], r_in)
-        };
-        let v = (pred as u8).wrapping_add(r as u8);
-        buf[i] = v;
-        res[i] = r;
-        let err = v as i32 - pred;
-        if c == 0 {
-            e0 = v as i32 - med;
-        } else if c == 1 {
-            e1 = v as i32 - med;
-            if cross && e0 != 0 && err != 0 {
-                w1 = (w1 + if (err > 0) == (e0 > 0) { 4 } else { -4 }).clamp(0, 256);
-            }
-        } else if c == 2 && cross && wide && err != 0 {
-            if e0 != 0 {
-                w20 = (w20 + if (err > 0) == (e0 > 0) { 4 } else { -4 }).clamp(0, 256);
-            }
-            if e1 != 0 {
-                w21 = (w21 + if (err > 0) == (e1 > 0) { 4 } else { -4 }).clamp(0, 256);
+            if mp != 0 && c + 1 == bpp {
+                mp = if ml > 0 { mp + bpp } else { 0 };
             }
         }
-        if mp != 0 && c + 1 == bpp {
-            mp = if ml > 0 { mp + bpp } else { 0 };
+        if sc.res.capacity() > (2 << 20) {
+            sc.res = Vec::new();
         }
-    }
+    });
 }
 
 /// Contexts of an audio residual byte (zigzag, most significant first): channel x byte position x the channel's

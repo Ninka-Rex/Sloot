@@ -75,9 +75,8 @@ impl WorkSlot {
         if in_unslotted() {
             return keep_waiting().then_some(WorkSlot(false));
         }
-        let cap = work_cap();
         let mut g = WORK_USED.lock().unwrap();
-        while *g >= cap {
+        while *g >= work_cap() {
             if !keep_waiting() {
                 return None;
             }
@@ -115,16 +114,16 @@ impl WorkSlot {
     fn acquire_ranked(mut rank: impl FnMut() -> Option<u64>) -> Option<Self> {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let cap = work_cap();
         let mut g = WORK_USED.lock().unwrap();
         let leave = |granted: bool, used: usize| {
             BLOCKS_WAITING.lock().unwrap().retain(|w| w.0 != id);
             // the next waiter in rank may take a slot still free
-            if used < cap || !granted {
+            if used < work_cap() || !granted {
                 WORK_FREED.notify_all();
             }
         };
         loop {
+            let cap = work_cap();
             let Some(r) = rank() else {
                 leave(false, *g);
                 return None;
@@ -227,10 +226,9 @@ impl WorkLend {
 impl Drop for WorkLend {
     fn drop(&mut self) {
         if self.0 {
-            // (the same cap the slot was taken under)
-            let cap = work_cap();
             let mut g = WORK_USED.lock().unwrap();
-            while *g >= cap {
+            // re-read live cap on every wakeup (live ultra -> fastest switches raise work_cap())
+            while *g >= work_cap() {
                 g = WORK_FREED.wait(g).unwrap();
             }
             *g += 1;
@@ -328,9 +326,14 @@ fn work_ranked<T: Send>(n: usize, jobs: usize, rank: Option<&(dyn Fn(usize) -> u
 /// `par_map_work` inside `unslotted`: this thread works through the items, helped by threads on worker slots free
 /// right now (none is waited for).
 fn work_unslotted<T: Send>(n: usize, jobs: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let free = work_cap().saturating_sub(*WORK_USED.lock().unwrap());
+    let helpers = free.min(jobs.min(n).saturating_sub(1));
+    if helpers == 0 {
+        return (0..n).map(f).collect();
+    }
     let q = Queue::new(n);
     std::thread::scope(|sc| {
-        for _ in 1..jobs.min(n) {
+        for _ in 0..helpers {
             sc.spawn(crate::progress::carry(|| {
                 let Some(_slot) = WorkSlot::try_acquire() else { return };
                 unslotted(|| q.drain(&f));
@@ -529,18 +532,19 @@ pub(crate) fn gang_members(len: u64, want: usize) -> usize {
 /// The part of a gang member that is neither side tables nor word predictor (measured, exp 184).
 const MEMBER_REST: u64 = 400 << 20;
 
-/// Memory reserved right now by main-model tasks of this process, plus FIFO waiter queue to prevent heavy
-/// waiters (such as image gangs) from starving behind smaller concurrent requests.
+/// Memory reserved right now by main-model tasks of this process, plus priority-FIFO waiter queue to prevent heavy
+/// waiters (such as gangs) from starving behind smaller concurrent requests or landing behind unstarted blocks when
+/// upgrading their reservation.
 pub(super) struct MemPool {
     used: u64,
     next_ticket: u64,
-    waiters: std::collections::VecDeque<(u64, u64)>,
+    waiters: Vec<(u8, u64, u64)>, // (priority, ticket, bytes), sorted by (Reverse(priority), ticket)
 }
 
 pub(super) static POOL: std::sync::Mutex<MemPool> = std::sync::Mutex::new(MemPool {
     used: 0,
     next_ticket: 0,
-    waiters: std::collections::VecDeque::new(),
+    waiters: Vec::new(),
 });
 pub(super) static FREED: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -556,20 +560,56 @@ pub(super) static FREED: std::sync::Condvar = std::sync::Condvar::new();
 /// model was still filling, and the pool let new work into that memory: Ultra on a Minecraft world held 22.5 GB
 /// with 7.5 GB reserved (`memory=8000`). A pinned model never waits for memory, so whoever waits behind it is woken
 /// when it ends.
-pub(crate) struct LeaseCell {
-    w: u64,
-    st: std::sync::Mutex<(bool, u32, u32, u64)>, // (reservation held, lenders, models pinning it, bytes they pin)
+struct LeaseState {
+    held: bool,
+    lenders: u32,
+    pins: u32,
+    pinned: u64,
     /// Bytes of it kept for the largest of the parts coded side by side (`hold_for`): the other parts' models may
     /// not pin them. 0 = none.
-    hold: std::sync::atomic::AtomicU64,
+    hold: u64,
+}
+
+pub(crate) struct LeaseCell {
+    w: u64,
+    st: std::sync::Mutex<LeaseState>,
+    hold_cv: std::sync::Condvar,
 }
 
 impl LeaseCell {
+    fn new(w: u64) -> Self {
+        LeaseCell { w, st: std::sync::Mutex::new(LeaseState { held: true, lenders: 0, pins: 0, pinned: 0, hold: 0 }), hold_cv: std::sync::Condvar::new() }
+    }
+
+    fn clear_hold(&self) {
+        let mut g = self.st.lock().unwrap();
+        if g.hold > 0 {
+            g.hold = 0;
+            self.hold_cv.notify_all();
+        }
+    }
+
+    fn wait_hold(&self) {
+        let _lent = WorkLend::lend_if_held();
+        let deadline = std::time::Instant::now() + HOLD_WAIT;
+        let mut g = self.st.lock().unwrap();
+        while g.hold > 0 {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
+            g = self.hold_cv.wait_timeout(g, rem).unwrap().0;
+        }
+    }
+
     fn lend(&self) {
         let mut g = self.st.lock().unwrap();
-        g.1 += 1;
-        if g.0 && g.2 == 0 {
-            g.0 = false;
+        g.lenders += 1;
+        // if the held part lends the reservation (gang, piece split, extra memory), it will not pin it: wake siblings
+        if HELD_PART.with(|b| b.get()) && g.hold > 0 {
+            g.hold = 0;
+            HELD_PART.with(|b| b.set(false));
+            self.hold_cv.notify_all();
+        }
+        if g.held && g.pins == 0 {
+            g.held = false;
             pool_give(self.w);
         }
     }
@@ -579,17 +619,17 @@ impl LeaseCell {
     fn pin(&self, need: u64) -> bool {
         let mut g = self.st.lock().unwrap();
         // (the part the hold is for: the first model it starts takes the hold)
-        let hold = self.hold.load(std::sync::atomic::Ordering::Relaxed);
         let held_part = HELD_PART.with(|b| b.get());
-        let kept = if held_part { 0 } else { hold };
-        let ok = g.0 && g.3.saturating_add(need).saturating_add(kept) <= self.w;
+        let kept = if held_part { 0 } else { g.hold };
+        let ok = g.held && g.pinned.saturating_add(need).saturating_add(kept) <= self.w;
         if ok {
-            g.2 += 1;
-            g.3 += need;
+            g.pins += 1;
+            g.pinned += need;
             // (a small model of that part, a segment table say, does not end the hold)
-            if held_part && need >= hold / 2 {
-                self.hold.store(0, std::sync::atomic::Ordering::Relaxed);
+            if held_part && g.hold > 0 && need >= g.hold / 2 {
+                g.hold = 0;
                 HELD_PART.with(|b| b.set(false));
+                self.hold_cv.notify_all();
             }
         }
         ok
@@ -598,10 +638,10 @@ impl LeaseCell {
     /// The model ended: a reservation lent meanwhile goes back to the pool now.
     fn unpin(&self, need: u64) {
         let mut g = self.st.lock().unwrap();
-        g.2 -= 1;
-        g.3 -= need;
-        if g.2 == 0 && g.1 > 0 && g.0 {
-            g.0 = false;
+        g.pins -= 1;
+        g.pinned -= need;
+        if g.pins == 0 && g.lenders > 0 && g.held {
+            g.held = false;
             pool_give(self.w);
         }
     }
@@ -609,15 +649,15 @@ impl LeaseCell {
     fn unlend(&self) {
         let retake = {
             let mut g = self.st.lock().unwrap();
-            g.1 -= 1;
-            g.1 == 0 && !g.0
+            g.lenders -= 1;
+            g.lenders == 0 && !g.held
         };
         if retake {
             // waiting for memory without the lock: a sibling may lend again meanwhile
             pool_take(self.w);
             let mut g = self.st.lock().unwrap();
-            if g.1 == 0 && !g.0 {
-                g.0 = true;
+            if g.lenders == 0 && !g.held {
+                g.held = true;
             } else {
                 pool_give(self.w);
             }
@@ -626,8 +666,8 @@ impl LeaseCell {
 
     fn release(&self) {
         let mut g = self.st.lock().unwrap();
-        if g.0 {
-            g.0 = false;
+        if g.held {
+            g.held = false;
             pool_give(self.w);
         }
     }
@@ -651,9 +691,15 @@ pub(crate) struct Hold(Option<(std::sync::Arc<LeaseCell>, u64)>);
 /// Hold back `need` bytes of the reservation (none if there is no reservation, it is smaller than `need`, or a hold
 /// is already set on it, e.g. by an enclosing stream).
 pub(crate) fn hold_for(need: u64) -> Hold {
-    use std::sync::atomic::Ordering::Relaxed;
     match lease() {
-        Some(l) if need > 0 && need <= l.w && l.hold.compare_exchange(0, need, Relaxed, Relaxed).is_ok() => Hold(Some((l, need))),
+        Some(l) if need > 0 && need <= l.w => {
+            let mut g = l.st.lock().unwrap();
+            if g.hold == 0 {
+                g.hold = need;
+                return Hold(Some((l.clone(), need)));
+            }
+            Hold(None)
+        }
         _ => Hold(None),
     }
 }
@@ -669,7 +715,21 @@ impl Drop for Hold {
     fn drop(&mut self) {
         if let Some((l, need)) = &self.0 {
             // (only our own hold, if its part has not taken it)
-            let _ = l.hold.compare_exchange(*need, 0, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed);
+            let mut g = l.st.lock().unwrap();
+            if g.hold == *need {
+                g.hold = 0;
+                l.hold_cv.notify_all();
+            }
+        }
+    }
+}
+
+/// If this thread is the held part and is about to unwrap into sub-parts, release the outer hold so a nested
+/// `hold_for` can take over (or siblings proceed if no sub-part is large enough).
+pub(crate) fn release_held_part() {
+    if HELD_PART.with(|b| b.replace(false)) {
+        if let Some(l) = lease() {
+            l.clear_hold();
         }
     }
 }
@@ -684,7 +744,7 @@ pub(crate) fn as_held_part<T>(on: bool, f: impl FnOnce() -> T) -> T {
     HELD_PART.with(|b| b.set(false));
     // the part ended without a model that took the hold (coded otherwise): the others need not wait for it
     if let Some(l) = lease() {
-        l.hold.store(0, std::sync::atomic::Ordering::Relaxed);
+        l.clear_hold();
     }
     v
 }
@@ -707,6 +767,33 @@ pub(crate) fn set_lease(l: Lease) {
     HELD.with(|h| *h.borrow_mut() = l);
 }
 
+fn pool_insert_waiter(p: &mut MemPool, pri: u8, w: u64) -> u64 {
+    let ticket = p.next_ticket;
+    p.next_ticket += 1;
+    let pos = p.waiters.partition_point(|&(ep, et, _)| (std::cmp::Reverse(ep), et) < (std::cmp::Reverse(pri), ticket));
+    p.waiters.insert(pos, (pri, ticket, w));
+    ticket
+}
+
+fn pool_remove_waiter(p: &mut MemPool, ticket: u64) {
+    let was_front = p.waiters.first().is_some_and(|&(_, t, _)| t == ticket);
+    p.waiters.retain(|&(_, t, _)| t != ticket);
+    if was_front {
+        FREED.notify_all();
+    }
+}
+
+struct QueuedTicket(Option<u64>);
+
+impl Drop for QueuedTicket {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.0.take() {
+            let mut p = POOL.lock().unwrap();
+            pool_remove_waiter(&mut p, ticket);
+        }
+    }
+}
+
 /// Take `w` bytes from the pool, waiting while they do not fit into the budget (`mem_budget`, read afresh: memory
 /// other programs free meanwhile lets more run, memory they take lets less), and while the pool and the fast
 /// engine's models together would pass the light engines' budget (the fast engine counts the pool the same way,
@@ -714,41 +801,65 @@ pub(crate) fn set_lease(l: Lease) {
 /// this process wakes it when another program frees memory or a fast model ends. With nothing in the pool a task
 /// always runs, so nothing waits for ever.
 pub(super) fn pool_take(w: u64) {
+    pool_take_pri(w, 0, None, false);
+}
+
+fn pool_take_pri(w: u64, pri: u8, mut queued: Option<QueuedTicket>, abort_on_profile: bool) -> bool {
+    let both = || mem_budget().min(light_budget().saturating_sub(crate::fast::held()));
     // the memory free now: taken without letting go of this thread's worker slot (lending it to wait for nothing
     // let another block take it in between, and this one then waited for a slot holding its memory)
     {
         let mut p = POOL.lock().unwrap();
-        let budget = mem_budget().min(light_budget().saturating_sub(crate::fast::held()));
-        let front = p.waiters.front().map(|&(_, fw)| fw);
-        if p.used == 0 || (p.used + w <= budget && front.is_none_or(|fw| p.used + w + fw <= budget)) {
+        if abort_on_profile && crate::knobs::profile_changed() {
+            if let Some(mut q) = queued.take() {
+                if let Some(ticket) = q.0.take() {
+                    pool_remove_waiter(&mut p, ticket);
+                }
+            }
+            return false;
+        }
+        let budget = both();
+        let can = match (queued.as_ref().and_then(|q| q.0), p.waiters.first()) {
+            (Some(ticket), Some(&(_, t, _))) if t == ticket => p.used == 0 || p.used + w <= budget,
+            (_, Some(&(fp, _, fw))) => p.used + w <= budget && (pri > fp || p.used + w + fw <= budget),
+            (_, None) => p.used == 0 || p.used + w <= budget,
+        };
+        if can {
+            if let Some(mut q) = queued.take() {
+                if let Some(ticket) = q.0.take() {
+                    pool_remove_waiter(&mut p, ticket);
+                }
+            }
             p.used += w;
-            return;
+            return true;
         }
     }
     let _lent = WorkLend::lend_if_held();
     let mut p = POOL.lock().unwrap();
-    let both = || mem_budget().min(light_budget().saturating_sub(crate::fast::held()));
     let mut budget = both();
-    let blocked_by_front = |p: &MemPool, budget: u64| -> bool { p.waiters.front().is_some_and(|&(_, fw)| p.used + w + fw > budget) };
-    if p.used > 0 && (p.used + w > budget || blocked_by_front(&p, budget)) {
-        let ticket = p.next_ticket;
-        p.next_ticket += 1;
-        p.waiters.push_back((ticket, w));
-        loop {
-            let can = match p.waiters.front() {
-                Some(&(t, _)) if t == ticket => p.used == 0 || p.used + w <= budget,
-                Some(&(_, fw)) => p.used + w + fw <= budget,
-                None => p.used == 0 || p.used + w <= budget,
-            };
-            if can {
-                break;
-            }
-            p = FREED.wait_timeout(p, std::time::Duration::from_millis(500)).unwrap().0;
-            budget = both();
+    let ticket = match queued.as_mut().and_then(|q| q.0.take()) {
+        Some(t) => t,
+        None => pool_insert_waiter(&mut p, pri, w),
+    };
+    loop {
+        if abort_on_profile && crate::knobs::profile_changed() {
+            pool_remove_waiter(&mut p, ticket);
+            return false;
         }
-        p.waiters.retain(|&(t, _)| t != ticket);
+        let can = match p.waiters.first() {
+            Some(&(_, t, _)) if t == ticket => p.used == 0 || p.used + w <= budget,
+            Some(&(fp, _, fw)) => p.used + w <= budget && (pri > fp || p.used + w + fw <= budget),
+            None => p.used == 0 || p.used + w <= budget,
+        };
+        if can {
+            break;
+        }
+        p = FREED.wait_timeout(p, std::time::Duration::from_millis(500)).unwrap().0;
+        budget = both();
     }
+    pool_remove_waiter(&mut p, ticket);
     p.used += w;
+    true
 }
 
 pub(super) fn pool_give(w: u64) {
@@ -757,38 +868,93 @@ pub(super) fn pool_give(w: u64) {
     FREED.notify_all();
 }
 
+/// Wake all memory-pool waiters (e.g. after a live profile switch lowers upcoming blocks' memory needs).
+pub(crate) fn wake_pool() {
+    {
+        let _p = POOL.lock().unwrap();
+        FREED.notify_all();
+    }
+    {
+        let _w = WORK_USED.lock().unwrap();
+        WORK_FREED.notify_all();
+    }
+}
+
+/// Like `pool_take`, but recomputes the needed weight on every wakeup (for blocks whose live compression profile
+/// changed while they were waiting in the memory queue). Returns the actual weight reserved.
+fn pool_take_dyn(weight: &dyn Fn() -> u64) -> u64 {
+    let both = || mem_budget().min(light_budget().saturating_sub(crate::fast::held()));
+    {
+        let mut p = POOL.lock().unwrap();
+        let w = weight();
+        let budget = both();
+        let can = match p.waiters.first() {
+            Some(&(_, _, fw)) => p.used + w <= budget && p.used + w + fw <= budget,
+            None => p.used == 0 || p.used + w <= budget,
+        };
+        if can {
+            p.used += w;
+            return w;
+        }
+    }
+    let _lent = WorkLend::lend_if_held();
+    let mut p = POOL.lock().unwrap();
+    let mut w = weight();
+    let ticket = pool_insert_waiter(&mut p, 0, w);
+    loop {
+        w = weight();
+        if let Some(entry) = p.waiters.iter_mut().find(|&&mut (_, t, _)| t == ticket) {
+            entry.2 = w;
+        }
+        let budget = both();
+        let can = match p.waiters.first() {
+            Some(&(_, t, _)) if t == ticket => p.used == 0 || p.used + w <= budget,
+            Some(&(_, _, fw)) => p.used + w <= budget && p.used + w + fw <= budget,
+            None => p.used == 0 || p.used + w <= budget,
+        };
+        if can {
+            break;
+        }
+        p = FREED.wait_timeout(p, std::time::Duration::from_millis(500)).unwrap().0;
+    }
+    pool_remove_waiter(&mut p, ticket);
+    p.used += w;
+    w
+}
+
 /// Run `f` on 0..n with every allowed thread, but only while the running tasks' weights fit into the budget
 /// (`mem_budget`; a task heavier than the budget runs alone). Results in order. All calls share one pool, so a nested call (a block
 /// whose stream is cut into pieces, exp 050: Silesia under ultra ran out of memory with two separate budgets)
 /// cannot overshoot: a task that starts nested work hands its own reservation back while the pieces run (it only
 /// waits for them) and takes it again afterwards. A waiting task never holds a reservation, so nothing deadlocks.
 pub(crate) fn par_map_mem<T: Send>(weights: &[u64], f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    mem_ranked(weights, None, f)
+    mem_ranked(weights.len(), &|k| weights[k], None, f)
 }
 
 /// `par_map_mem`; with `ranks` (of each item), each start waits its turn among the archive blocks of every batch.
-fn mem_ranked<T: Send>(weights: &[u64], ranks: Option<&[u64]>, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+/// `weight(k)` is evaluated dynamically so a live profile switch immediately lowers queued blocks' reservations.
+fn mem_ranked<T: Send>(n: usize, weight: &(dyn Fn(usize) -> u64 + Sync), ranks: Option<&[u64]>, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let _lent = WorkLend::lend_if_held();
     let outer = lease();
     if let Some(l) = &outer {
         l.lend();
     }
-    let out = par_map(weights.len(), work_cap(), |k| {
-        let w = weights[k].min(mem_budget());
+    let out = par_map(n, work_cap(), |k| {
+        let w_fn = || weight(k).min(mem_budget());
         // blocks of several batches wait their turn (ranked): the slot first, so the ones waiting hold no memory;
-        // `pool_take` lends the slot while it waits for memory
-        let _slot = match ranks {
+        // `pool_take_dyn` lends the slot while it waits for memory
+        let (w, _slot) = match ranks {
             Some(r) => {
                 let s = WorkSlot::acquire_ranked(|| Some(r[k])).unwrap();
-                pool_take(w);
-                s
+                let w = pool_take_dyn(&w_fn);
+                (w, s)
             }
             None => {
-                pool_take(w);
-                WorkSlot::acquire()
+                let w = pool_take_dyn(&w_fn);
+                (w, WorkSlot::acquire())
             }
         };
-        let mine = std::sync::Arc::new(LeaseCell { w, st: std::sync::Mutex::new((true, 0, 0, 0)), hold: std::sync::atomic::AtomicU64::new(0) });
+        let mine = std::sync::Arc::new(LeaseCell::new(w));
         set_lease(Some(mine.clone()));
         let v = f(k);
         set_lease(None);
@@ -816,9 +982,35 @@ fn holding<T>(need: impl FnOnce(u64) -> u64, f: impl FnOnce() -> T) -> T {
         l.lend();
     }
     let w = need(outer.as_ref().map_or(0, |l| l.w)).min(mem_budget());
-    pool_take(w);
+    pool_take_pri(w, 0, None, false);
     let v = f();
     pool_give(w);
+    if let Some(l) = &outer {
+        l.unlend();
+    }
+    v
+}
+
+fn holding_gang<T: Default>(need: impl FnOnce(u64) -> u64, f: impl FnOnce() -> T) -> T {
+    let outer = lease();
+    let w = need(outer.as_ref().map_or(0, |l| l.w)).min(mem_budget());
+    // Enqueue at priority 1 before lending the outer reservation so lower-priority waiters cannot steal it.
+    let queued = if outer.is_some() {
+        let mut p = POOL.lock().unwrap();
+        Some(QueuedTicket(Some(pool_insert_waiter(&mut p, 1, w))))
+    } else {
+        None
+    };
+    if let Some(l) = &outer {
+        l.lend();
+    }
+    let v = if pool_take_pri(w, 1, queued, true) {
+        let out = f();
+        pool_give(w);
+        out
+    } else {
+        T::default()
+    };
     if let Some(l) = &outer {
         l.unlend();
     }
@@ -840,11 +1032,8 @@ pub(crate) fn with_model_mem<T>(len: u64, more: u64, f: impl FnOnce() -> T) -> T
         // the reservation is kept for a sibling part's model (`hold_for`): wait for that model to start on it rather
         // than lend the reservation, still unpinned, to the pool through `with_extra` (exp 269). Once it is pinned,
         // `with_extra` lends nothing until that model ends, and this model's memory comes from the pool as before.
-        if !pinned && l.hold.load(std::sync::atomic::Ordering::Relaxed) > 0 && !HELD_PART.with(|b| b.get()) {
-            let t = std::time::Instant::now();
-            while l.hold.load(std::sync::atomic::Ordering::Relaxed) > 0 && t.elapsed() < HOLD_WAIT {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+        if !pinned && !HELD_PART.with(|b| b.get()) && l.st.lock().unwrap().hold > 0 {
+            l.wait_hold();
             pinned = try_pin();
         }
         if pinned {
@@ -853,18 +1042,18 @@ pub(crate) fn with_model_mem<T>(len: u64, more: u64, f: impl FnOnce() -> T) -> T
             return v;
         }
     }
-    // short, lent out (`with_extra` then takes the whole need afresh) or a gang: wait for the rest
-    with_extra(need.saturating_sub(have) + more, f)
+    // short, lent out, or another model already pinned the reservation: take what this model needs
+    holding(|_| need + more, f)
 }
 
 /// Run a gang of `n` members on a `len`-byte stream, reserving its actual estimated memory
 /// (`gang_stream_mem(len) + n * member_mem(len / n)`) instead of `block_mem(len) + (n - 1) * member_mem(...)`
 /// (a gang has no thin tier, no per-stream side tables, and no `ppmx`, so `block_mem` over-reserved ~2-3 GB).
-pub(crate) fn with_gang_mem<T>(len: u64, n: usize, f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_gang_mem<T: Default>(len: u64, n: usize, f: impl FnOnce() -> T) -> T {
     if n < 2 {
         return with_model_mem(len, 0, f);
     }
-    holding(|_| gang_stream_mem(len) + (n as u64) * member_mem(len / n as u64), f)
+    holding_gang(|_| gang_stream_mem(len) + (n as u64) * member_mem(len / n as u64), f)
 }
 
 /// Half of the machine's memory (8 GB if unknown): a fixed per-machine bound, for choices that change the output
@@ -988,14 +1177,30 @@ pub(super) fn par_blocks_by<T: Send>(light: bool, lens: &[u64], keys: &[u64], dr
     };
     // the fast engine's coders count their own memory (`fast::coder_slot`); LZ blocks go by memory like the main
     // model's (before, any number of them ran: with 1 GB blocks, ~2 GB each, whatever the budget or memory_limit)
-    let lz = crate::knobs::cfg().lz;
+    let lz = crate::knobs::live_cfg().lz;
     // (each start waits its turn by expected time among the blocks of all batches being coded, exp 331)
     let ranks: Vec<u64> = order.iter().map(|&i| keys[i]).collect();
     let out = if light && lz.is_none() {
         work_ranked(lens.len(), light_jobs(), Some(&|k| ranks[k]), g)
     } else {
-        let weights: Vec<u64> = order.iter().map(|&i| if light { lz_block_mem(lens[i]) } else { block_mem(lens[i]) }).collect();
-        mem_ranked(&weights, Some(&ranks), g)
+        let weight = |k: usize| {
+            let len = lens[order[k]];
+            if crate::knobs::live_overridden() {
+                let s = crate::knobs::live_cfg();
+                if s.lz.is_some() {
+                    lz_block_mem_for(s, len)
+                } else if s.light_coders() {
+                    0
+                } else {
+                    block_mem_for(s, len)
+                }
+            } else if light {
+                lz_block_mem(len)
+            } else {
+                block_mem(len)
+            }
+        };
+        mem_ranked(lens.len(), &weight, Some(&ranks), g)
     };
     let mut slots: Vec<Option<T>> = (0..lens.len()).map(|_| None).collect();
     for (k, v) in out.into_iter().enumerate() {
@@ -1029,9 +1234,13 @@ pub(crate) fn set_wide_block(w: bool) {
 
 /// Memory of an LZ profile's block of `len` bytes: its output and a working copy, the far-match table (`long_range`)
 /// and the coders of its pieces (match finders, PPMd: ~256 MB).
-pub(crate) fn lz_block_mem(len: u64) -> u64 {
-    let far = if crate::knobs::cfg().lz.is_some_and(|l| l.long_range) { crate::lz::far_mem(len as usize) } else { 0 };
+fn lz_block_mem_for(s: &crate::knobs::Settings, len: u64) -> u64 {
+    let far = if s.lz.is_some_and(|l| l.long_range) { crate::lz::far_mem(len as usize) } else { 0 };
     2 * len + far + (256 << 20)
+}
+
+pub(crate) fn lz_block_mem(len: u64) -> u64 {
+    lz_block_mem_for(crate::knobs::cfg(), len)
 }
 
 /// Coders of the light engines (fast, LZ, PPMd) at once: every thread allowed (at most 64), and for the fast engine
@@ -1039,7 +1248,7 @@ pub(crate) fn lz_block_mem(len: u64) -> u64 {
 /// worker count, so its archives would change.) The main model's blocks run by memory instead (`par_blocks`).
 pub(crate) fn light_jobs() -> usize {
     let n = crate::knobs::threads().min(64);
-    let s = crate::knobs::cfg();
+    let s = if crate::knobs::pinned().0.is_some() { crate::knobs::cfg() } else { crate::knobs::live_cfg() };
     if s.threads == 0 && s.lz.is_none() {
         if let Some(p) = crate::cpu::physical() {
             return n.min(p.max(1));
@@ -1051,6 +1260,9 @@ pub(crate) fn light_jobs() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serialize tests that inspect or saturate the process-wide `POOL`.
+    static TEST_POOL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A forked part codes on a worker slot of its own (exp 349: an unwrapped file's streams ran beside the coders
     /// the slots cap, 43 at once on 20 threads); preparing a batch, it does not wait for one.
@@ -1065,7 +1277,7 @@ mod tests {
     /// Models side by side pin no more of a reservation than it holds; once they end, it can be lent again.
     #[test]
     fn models_share_a_reservation_only_as_far_as_it_goes() {
-        let c = LeaseCell { w: 100, st: std::sync::Mutex::new((true, 0, 0, 0)), hold: std::sync::atomic::AtomicU64::new(0) };
+        let c = LeaseCell::new(100);
         assert!(c.pin(60));
         assert!(!c.pin(60), "two 60-byte models on 100 bytes");
         assert!(c.pin(40));
@@ -1073,26 +1285,27 @@ mod tests {
         assert!(c.pin(60));
         c.unpin(60);
         c.unpin(40);
-        assert_eq!(*c.st.lock().unwrap(), (true, 0, 0, 0));
+        let g = c.st.lock().unwrap();
+        assert_eq!((g.held, g.lenders, g.pins, g.pinned, g.hold), (true, 0, 0, 0, 0));
     }
 
     /// A hold keeps the reservation for its part: the other parts' models cannot pin into it, the part's own small
     /// models can without ending it, and its big model takes it (exp 269).
     #[test]
     fn a_hold_keeps_the_reservation_for_its_part() {
-        let l = std::sync::Arc::new(LeaseCell { w: 100, st: std::sync::Mutex::new((true, 0, 0, 0)), hold: std::sync::atomic::AtomicU64::new(0) });
+        let l = std::sync::Arc::new(LeaseCell::new(100));
         set_lease(Some(l.clone()));
         let h = hold_for(90);
-        assert_eq!(l.hold.load(std::sync::atomic::Ordering::Relaxed), 90);
+        assert_eq!(l.st.lock().unwrap().hold, 90);
         assert!(h.is_set() && !hold_for(50).is_set(), "one hold at a time");
         assert!(!l.pin(30), "a sibling cannot pin into the hold");
         assert!(l.pin(10), "outside it, it can");
         l.unpin(10);
         as_held_part(true, || {
             assert!(l.pin(5), "the part's own small model");
-            assert_eq!(l.hold.load(std::sync::atomic::Ordering::Relaxed), 90, "does not end the hold");
+            assert_eq!(l.st.lock().unwrap().hold, 90, "does not end the hold");
             assert!(l.pin(90));
-            assert_eq!(l.hold.load(std::sync::atomic::Ordering::Relaxed), 0, "its big model takes it");
+            assert_eq!(l.st.lock().unwrap().hold, 0, "its big model takes it");
             l.unpin(90);
             l.unpin(5);
         });
@@ -1100,9 +1313,166 @@ mod tests {
         // a part that ends without such a model lets the others go
         let h = hold_for(90);
         as_held_part(true, || ());
-        assert_eq!(l.hold.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(l.st.lock().unwrap().hold, 0);
         drop(h);
         set_lease(None);
-        assert_eq!(*l.st.lock().unwrap(), (true, 0, 0, 0));
+        let g = l.st.lock().unwrap();
+        assert_eq!((g.held, g.lenders, g.pins, g.pinned, g.hold), (true, 0, 0, 0, 0));
+    }
+
+    /// A sibling waiting for a hold lends its worker slot so the held part can take one and clear the hold.
+    #[test]
+    fn hold_wait_lends_worker_slot() {
+        struct FillAllButOne(usize);
+        impl FillAllButOne {
+            fn new() -> Self {
+                let cap = work_cap();
+                let take = cap.saturating_sub(1);
+                let mut g = WORK_USED.lock().unwrap();
+                while *g + take > cap {
+                    g = WORK_FREED.wait(g).unwrap();
+                }
+                *g += take;
+                FillAllButOne(take)
+            }
+        }
+        impl Drop for FillAllButOne {
+            fn drop(&mut self) {
+                if self.0 > 0 {
+                    let mut g = WORK_USED.lock().unwrap();
+                    *g -= self.0;
+                    WORK_FREED.notify_all();
+                }
+            }
+        }
+
+        let _fill = FillAllButOne::new();
+        let len = 1u64 << 20;
+        let w = block_mem(len).min(mem_budget());
+        let l = std::sync::Arc::new(LeaseCell::new(w));
+        set_lease(Some(l.clone()));
+        let h = hold_for(w);
+        assert!(h.is_set());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::time::Instant::now();
+        std::thread::scope(|sc| {
+            let l1 = l.clone();
+            let sib = sc.spawn(part(move || {
+                set_lease(Some(l1));
+                tx.send(()).unwrap();
+                with_model_mem(len, 0, || ());
+                set_lease(None);
+            }));
+            let l2 = l.clone();
+            let held = sc.spawn(move || {
+                rx.recv().unwrap();
+                part(move || {
+                    set_lease(Some(l2));
+                    as_held_part(true, || with_model_mem(len, 0, || ()));
+                    set_lease(None);
+                })()
+            });
+            sib.join().unwrap();
+            held.join().unwrap();
+        });
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "hold wait starved held part: {:?}", t.elapsed());
+        drop(h);
+        set_lease(None);
+        let g = l.st.lock().unwrap();
+        assert_eq!((g.held, g.lenders, g.pins, g.pinned, g.hold), (true, 0, 0, 0, 0));
+    }
+
+    /// When the held part lends the reservation (e.g. a gang) instead of pinning it, the hold clears immediately
+    /// and a small sibling asks the pool only for its own `need`, not the whole block reservation.
+    #[test]
+    fn held_part_lend_clears_hold_and_sibling_takes_only_need() {
+        let _guard = TEST_POOL.lock().unwrap();
+        let big_len = 32u64 << 20;
+        let small_len = 4096u64;
+        let w = block_mem(big_len).min(mem_budget());
+        let small_need = block_mem(small_len).min(mem_budget());
+        assert!(small_need < w);
+
+        // account for the lease in POOL so lend/unlend balance cleanly
+        pool_take(w);
+        let l = std::sync::Arc::new(LeaseCell::new(w));
+        set_lease(Some(l.clone()));
+        let h = hold_for(w);
+        assert!(h.is_set());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::time::Instant::now();
+        std::thread::scope(|sc| {
+            let l1 = l.clone();
+            let sib = sc.spawn(move || {
+                set_lease(Some(l1));
+                tx.send(()).unwrap();
+                with_model_mem(small_len, 0, || {
+                    // while the held part lent out `w`, only `small_need` (+ any concurrent test) should be taken
+                    assert!(pool_used() < w, "sibling over-asked: pool_used={} w={}", pool_used(), w);
+                });
+                set_lease(None);
+            });
+            let l2 = l.clone();
+            let held = sc.spawn(move || {
+                rx.recv().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                set_lease(Some(l2.clone()));
+                as_held_part(true, || {
+                    l2.lend();
+                    assert_eq!(l2.st.lock().unwrap().hold, 0, "lend by held part must clear hold");
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    l2.unlend();
+                });
+                set_lease(None);
+            });
+            sib.join().unwrap();
+            held.join().unwrap();
+        });
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "sibling timed out on hold: {:?}", t.elapsed());
+        drop(h);
+        set_lease(None);
+        l.release();
+    }
+
+    /// Higher-priority waiters (`pool_take_pri(..., 1)`, used by gangs) start ahead of queued lower-priority blocks.
+    #[test]
+    fn high_priority_waiter_runs_before_queued_normal_waiter() {
+        let _guard = TEST_POOL.lock().unwrap();
+        let b = mem_budget();
+        let half = b / 2 + 1;
+        // Fill pool so both waiters must block
+        pool_take(b);
+        let order = std::sync::Mutex::new(Vec::new());
+        let (tx0, rx0) = std::sync::mpsc::channel();
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        std::thread::scope(|sc| {
+            let h0 = sc.spawn(|| {
+                tx0.send(()).unwrap();
+                pool_take_pri(half, 0, None, false);
+                order.lock().unwrap().push(0);
+                pool_give(half);
+            });
+            rx0.recv().unwrap();
+            // wait until h0 is queued
+            while POOL.lock().unwrap().waiters.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let h1 = sc.spawn(|| {
+                tx1.send(()).unwrap();
+                pool_take_pri(half, 1, None, false);
+                order.lock().unwrap().push(1);
+                pool_give(half);
+            });
+            rx1.recv().unwrap();
+            while POOL.lock().unwrap().waiters.len() < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            pool_give(b);
+            h0.join().unwrap();
+            h1.join().unwrap();
+        });
+        assert_eq!(*order.lock().unwrap(), vec![1, 0]);
     }
 }

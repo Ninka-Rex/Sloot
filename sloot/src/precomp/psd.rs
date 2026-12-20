@@ -100,16 +100,65 @@ fn unpack_row(r: &[u8], out: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-/// `k` planes one after another <-> one pixel of `k` samples after another.
+/// `k` planes one after another <-> one pixel of `k` samples after another (pixel-major for sequential memory access).
 fn interleave(d: &[u8], k: usize, fwd: bool) -> Vec<u8> {
     let n = d.len() / k;
     let mut o = vec![0u8; d.len()];
-    for c in 0..k {
-        for i in 0..n {
-            if fwd {
-                o[i * k + c] = d[c * n + i];
-            } else {
-                o[c * n + i] = d[i * k + c];
+    match (k, fwd) {
+        (4, true) => {
+            let (p0, rest) = d.split_at(n);
+            let (p1, rest) = rest.split_at(n);
+            let (p2, p3) = rest.split_at(n);
+            for (i, dst) in o.chunks_exact_mut(4).enumerate() {
+                dst[0] = p0[i];
+                dst[1] = p1[i];
+                dst[2] = p2[i];
+                dst[3] = p3[i];
+            }
+        }
+        (4, false) => {
+            let (p0, rest) = o.split_at_mut(n);
+            let (p1, rest) = rest.split_at_mut(n);
+            let (p2, p3) = rest.split_at_mut(n);
+            for (i, src) in d.chunks_exact(4).enumerate() {
+                p0[i] = src[0];
+                p1[i] = src[1];
+                p2[i] = src[2];
+                p3[i] = src[3];
+            }
+        }
+        (3, true) => {
+            let (p0, rest) = d.split_at(n);
+            let (p1, p2) = rest.split_at(n);
+            for (i, dst) in o.chunks_exact_mut(3).enumerate() {
+                dst[0] = p0[i];
+                dst[1] = p1[i];
+                dst[2] = p2[i];
+            }
+        }
+        (3, false) => {
+            let (p0, rest) = o.split_at_mut(n);
+            let (p1, p2) = rest.split_at_mut(n);
+            for (i, src) in d.chunks_exact(3).enumerate() {
+                p0[i] = src[0];
+                p1[i] = src[1];
+                p2[i] = src[2];
+            }
+        }
+        (_, true) => {
+            for i in 0..n {
+                let base = i * k;
+                for c in 0..k {
+                    o[base + c] = d[c * n + i];
+                }
+            }
+        }
+        (_, false) => {
+            for i in 0..n {
+                let base = i * k;
+                for c in 0..k {
+                    o[c * n + i] = d[base + c];
+                }
             }
         }
     }
@@ -144,7 +193,7 @@ fn block(d: &[u8], p: usize, rows: usize, cw: usize, left: usize, end: usize, pl
     if q > end {
         return None;
     }
-    let mut plain = Vec::new();
+    let mut plain = Vec::with_capacity(crate::container::cap((q - p - table) as u64));
     let mut width = None;
     for &(a, b) in &spans {
         let before = plain.len();
@@ -229,7 +278,11 @@ fn walk(d: &[u8]) -> Option<Vec<Seg>> {
     let lm_len = be(d, p, lw)?;
     let lm0 = p + lw;
     let img = lm0.checked_add(lm_len)?;
-    let mut out = Vec::new();
+    enum Job {
+        Rle { p: usize, rows: usize, left: usize, end: usize, planes: usize, exact_end: bool },
+        Raw { pos: usize, len: usize, cols: u32 },
+    }
+    let mut jobs: Vec<Job> = Vec::new();
     // layers
     let li_len = be(d, lm0, lw)?;
     let mut q = lm0 + lw;
@@ -272,23 +325,13 @@ fn walk(d: &[u8]) -> Option<Vec<Seg>> {
                     let (tt, ll, bb, rr) = if id <= -2 { mrect.unwrap_or((t, l, b, rt)) } else { (t, l, b, rt) };
                     let rows = (bb - tt).max(0) as usize;
                     if comp == 1 {
-                        if let Some(s) = block(d, q + 2, rows, cw, ll.rem_euclid(TILE as i32) as usize, end, 1, depth == 8) {
-                            if s.pos + s.clen == end {
-                                out.push(s);
-                            }
-                        }
+                        jobs.push(Job::Rle { p: q + 2, rows, left: ll.rem_euclid(TILE as i32) as usize, end, planes: 1, exact_end: true });
                     } else if comp == 0 && depth == 8 {
                         let cols = (rr - ll).max(0) as usize;
                         if rows >= 2 && cols >= 2 && cols <= u32::MAX as usize {
                             if let Some(raw_len) = rows.checked_mul(cols) {
                                 if raw_len >= 4096 && q + 2 + raw_len == end {
-                                    out.push(Seg {
-                                        pos: q + 2,
-                                        clen: raw_len,
-                                        plain: d[q + 2..end].to_vec(),
-                                        recon: vec![3],
-                                        hint: Some((cols as u32, 1)),
-                                    });
+                                    jobs.push(Job::Raw { pos: q + 2, len: raw_len, cols: cols as u32 });
                                 }
                             }
                         }
@@ -301,26 +344,39 @@ fn walk(d: &[u8]) -> Option<Vec<Seg>> {
     // merged image: one block for all channels
     let mcomp = be(d, img, 2)?;
     if mcomp == 1 {
-        if let Some(s) = block(d, img + 2, ch.checked_mul(h)?, cw, 0, d.len(), if depth == 8 { ch } else { 1 }, depth == 8) {
-            out.push(s);
-        }
+        jobs.push(Job::Rle { p: img + 2, rows: ch.checked_mul(h)?, left: 0, end: d.len(), planes: if depth == 8 { ch } else { 1 }, exact_end: false });
     } else if mcomp == 0 && depth == 8 && w_doc >= 2 && h >= 2 && ch >= 1 && w_doc <= u32::MAX as usize {
         if let Some(plane_len) = w_doc.checked_mul(h) {
             if plane_len >= 4096 && ch.checked_mul(plane_len).is_some_and(|tot| img + 2 + tot <= d.len()) {
                 for c in 0..ch {
-                    let pos = img + 2 + c * plane_len;
-                    out.push(Seg {
-                        pos,
-                        clen: plane_len,
-                        plain: d[pos..pos + plane_len].to_vec(),
-                        recon: vec![3],
-                        hint: Some((w_doc as u32, 1)),
-                    });
+                    jobs.push(Job::Raw { pos: img + 2 + c * plane_len, len: plane_len, cols: w_doc as u32 });
                 }
             }
         }
     }
-    Some(out)
+    let is_8bit = depth == 8;
+    let run = |j: &Job| -> Option<Seg> {
+        match *j {
+            Job::Rle { p, rows, left, end, planes, exact_end } => {
+                let s = block(d, p, rows, cw, left, end, planes, is_8bit)?;
+                (!exact_end || s.pos + s.clen == end).then_some(s)
+            }
+            Job::Raw { pos, len, cols } => Some(Seg {
+                pos,
+                clen: len,
+                plain: d[pos..pos + len].to_vec(),
+                recon: vec![3],
+                hint: Some((cols, 1)),
+            }),
+        }
+    };
+    let n_rle = jobs.iter().filter(|j| matches!(j, Job::Rle { .. })).count();
+    let results: Vec<Option<Seg>> = if n_rle > 1 && crate::knobs::threads() > 1 {
+        crate::archive::par_map_work(jobs.len(), crate::archive::light_jobs().min(jobs.len()).max(1), |k| run(&jobs[k]))
+    } else {
+        jobs.iter().map(run).collect()
+    };
+    Some(results.into_iter().flatten().collect())
 }
 
 pub fn rebuild(plain: &[u8], recon: &[u8]) -> Option<Vec<u8>> {
@@ -405,5 +461,10 @@ mod tests {
         let s = block(&d, 0, 3, 2, 0, d.len(), 3, true).unwrap();
         assert_eq!(s.clen, d.len());
         assert_eq!(rebuild(&s.plain, &s.recon).unwrap(), d);
+        for k in [2usize, 3, 4] {
+            let src: Vec<u8> = (0..(k * 19)).map(|i| (i * 37 + 11) as u8).collect();
+            let fwd = interleave(&src, k, true);
+            assert_eq!(interleave(&fwd, k, false), src);
+        }
     }
 }

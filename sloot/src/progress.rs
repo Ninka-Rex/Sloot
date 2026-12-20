@@ -32,6 +32,12 @@ struct State {
     phase: String,
     /// per archive block (id - 1): (bytes of the user's files it holds, its bytes as coded)
     blocks: Vec<(u64, u64)>,
+    /// per archive block (id - 1): cumulative `resized()` delta so an aborted attempt rolls back cleanly
+    block_deltas: Vec<i64>,
+    /// cumulative block counts across overlapping pipelined batches (so the status line stays monotonic)
+    blocks_queued: usize,
+    blocks_done: usize,
+    blocks_more: bool,
 }
 
 static ON: OnceLock<bool> = OnceLock::new();
@@ -42,7 +48,17 @@ static PARTS: AtomicU64 = AtomicU64::new(0);
 static EXP_LOCK: Mutex<()> = Mutex::new(());
 /// Cumulative `resized(from, to)` byte delta across active/finished parts.
 static RESIZE: AtomicI64 = AtomicI64::new(0);
-static ST: Mutex<State> = Mutex::new(State { tasks: Vec::new(), phase: String::new(), blocks: Vec::new() });
+/// Bumped when an aborted block attempt rolls back its progress tasks/deltas so the reporter resets `done_max`.
+static RESET_GEN: AtomicU64 = AtomicU64::new(0);
+static ST: Mutex<State> = Mutex::new(State {
+    tasks: Vec::new(),
+    phase: String::new(),
+    blocks: Vec::new(),
+    block_deltas: Vec::new(),
+    blocks_queued: 0,
+    blocks_done: 0,
+    blocks_more: false,
+});
 
 pub fn enabled() -> bool {
     *ON.get_or_init(|| match std::env::var("SLOOT_PROGRESS") {
@@ -69,7 +85,7 @@ fn activity(act: &[(String, u64)]) -> String {
     let lo = act.iter().map(|a| a.1).min().unwrap_or(0);
     let hi = act.iter().map(|a| a.1).max().unwrap_or(0);
     let k: Vec<String> = kinds.iter().map(|(k, n)| format!("{n} {k}")).collect();
-    format!("{} blocks: {}, {lo}-{hi}%", act.len(), k.join(", "))
+    format!("{} active: {}, {lo}-{hi}%", act.len(), k.join(", "))
 }
 
 /// `SLOOT_STATUS=<file>`: the status line is also written to that file (overwritten every second), so a job running
@@ -189,9 +205,43 @@ pub fn begin_block(user: u64, raw: u64) {
     if enabled() {
         let mut st = ST.lock().unwrap();
         st.blocks.push((user, raw));
+        st.block_deltas.push(0);
         let id = st.blocks.len() as u32;
         BLOCK.with(|b| b.set(id));
     }
+}
+
+/// Discard the tasks and `resized` deltas recorded by the current thread's aborted archive block attempt
+/// (on a live profile restart), so its aborted bytes are neither double-counted as finished nor double-shrunk.
+pub fn abort_block() {
+    if !enabled() {
+        return;
+    }
+    let b = BLOCK.with(|b| b.get());
+    if b == 0 {
+        return;
+    }
+    let _g = EXP_LOCK.lock().unwrap();
+    let mut st = ST.lock().unwrap();
+    for t in &mut st.tasks {
+        if t.block == b {
+            t.counted = false;
+            t.outb.store(0, Relaxed);
+            t.inb.store(0, Relaxed);
+        }
+    }
+    let idx = b as usize - 1;
+    let dz = st.block_deltas.get_mut(idx).map_or(0, |d| std::mem::replace(d, 0));
+    if dz != 0 {
+        RESIZE.fetch_sub(dz, Relaxed);
+        EXPECT.store((EXPECT.load(Relaxed) as i128 - dz as i128).max(0) as u64, Relaxed);
+    }
+    if let Some(blk) = st.blocks.get_mut(idx) {
+        *blk = (0, 0);
+    }
+    drop(st);
+    BLOCK.with(|x| x.set(0));
+    RESET_GEN.fetch_add(1, Relaxed);
 }
 
 /// `f` to run on another thread, carrying this thread's archive block, quiet flag, pool lease, batch share and
@@ -204,17 +254,21 @@ pub fn carry<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
     let share = crate::archive::batch_share();
     let wide = crate::archive::wide_block();
     let unslotted = crate::archive::in_unslotted();
+    let prof = crate::knobs::pinned();
     move || {
         crate::archive::set_wide_block(wide);
+        crate::knobs::set_pinned(prof);
         BLOCK.with(|x| x.set(b));
         QUIET.with(|x| x.set(q));
         crate::archive::set_lease(l);
         crate::archive::set_batch_share(share);
-        if unslotted {
+        let v = if unslotted {
             crate::archive::unslotted(f)
         } else {
             f()
-        }
+        };
+        crate::knobs::set_pinned((None, 0));
+        v
     }
 }
 
@@ -230,8 +284,12 @@ pub fn resized(from: u64, to: u64) {
         EXPECT.store((EXPECT.load(Relaxed) as i128 + delta as i128).max(0) as u64, Relaxed);
         let b = BLOCK.with(|b| b.get());
         if b > 0 {
-            if let Some(blk) = ST.lock().unwrap().blocks.get_mut(b as usize - 1) {
+            let mut st = ST.lock().unwrap();
+            if let Some(blk) = st.blocks.get_mut(b as usize - 1) {
                 blk.1 = (blk.1 as i128 + delta as i128).max(0) as u64;
+            }
+            if let Some(bd) = st.block_deltas.get_mut(b as usize - 1) {
+                *bd += delta;
             }
         }
     }
@@ -281,6 +339,47 @@ fn add(label: String, total: u64, counted: bool) -> Handle {
     Handle { done: Some(done), live: Some(live), io: Some((inb, outb)), warm: Some(warm) }
 }
 
+fn set_coding_phase(st: &mut State) {
+    st.phase = if st.blocks_more {
+        format!("coding: {} blocks done", st.blocks_done)
+    } else if st.blocks_queued <= 1 {
+        "coding".to_string()
+    } else {
+        format!("coding: {} of {} blocks done", st.blocks_done, st.blocks_queued)
+    };
+}
+
+/// A batch of `n` archive blocks entered coding (`more`: more unprepared batches follow later).
+pub fn batch_queued(n: usize, more: bool) {
+    if enabled() {
+        let mut st = ST.lock().unwrap();
+        st.blocks_queued += n;
+        st.blocks_more = more;
+        set_coding_phase(&mut st);
+        drop(st);
+        PH_TOT.store(0, Relaxed);
+        PH_DONE.store(0, Relaxed);
+        ITEM.lock().unwrap().clear();
+    }
+}
+
+/// One archive block finished coding.
+pub fn block_finished() {
+    if enabled() {
+        let mut st = ST.lock().unwrap();
+        st.blocks_done += 1;
+        // Do not clobber an active background batch-prep phase ("unwrapping formats", "finding duplicates")
+        // while all previously queued blocks are already finishing.
+        if st.phase.is_empty() || st.phase.starts_with("coding") {
+            set_coding_phase(&mut st);
+            drop(st);
+            PH_TOT.store(0, Relaxed);
+            PH_DONE.store(0, Relaxed);
+            ITEM.lock().unwrap().clear();
+        }
+    }
+}
+
 pub fn phase(p: &str) {
     if enabled() {
         ST.lock().unwrap().phase = p.to_string();
@@ -290,10 +389,12 @@ pub fn phase(p: &str) {
     }
 }
 
-/// A stream-level phase ("scanning formats", "3 embedded streams"): shown only outside an archive block, where it
-/// flickered against the block count while 20 blocks were coded at once.
+/// A stream-level phase ("scanning formats", "3 embedded streams"): shown outside an archive block or when there is
+/// only a single block (so single-block jobs like enwik9 do not sit silently on "coding 1 blocks"), and suppressed when
+/// several blocks are coded at once so it does not flicker against the block count.
 pub fn phase_stream(p: &str) {
-    if BLOCK.with(|b| b.get()) == 0 {
+    let single = BLOCK.with(|b| b.get()) == 0 || ST.lock().unwrap().blocks.len() <= 1;
+    if single {
         phase(p);
     }
 }
@@ -563,9 +664,22 @@ pub fn start(verb: &'static str, name: String) -> Reporter {
         let mut eta_s: Option<f64> = None;
         let mut last_el = 0f64;
         let mut done_max = 0u64;
+        let mut last_rg = RESET_GEN.load(Relaxed);
         let mut overall = Overall::default();
         let mut emit = |k: usize| {
             let st = ST.lock().unwrap();
+            let rg = RESET_GEN.load(Relaxed);
+            if rg != last_rg {
+                last_rg = rg;
+                done_max = 0;
+                overall.bar = 0.0;
+                overall.at_code = None;
+                code_t0 = None;
+                eta_s = None;
+                hist.clear();
+                hist30.clear();
+                task_rate.clear();
+            }
             let el = t0.elapsed().as_secs_f64();
             let dt = el - last_el;
             last_el = el;
@@ -717,7 +831,7 @@ pub fn start(verb: &'static str, name: String) -> Reporter {
                 "{} {verb} {name}  {}  {pct:5.1}%  {}/{}  {}/s  {avg_s}{bpb}{ratio}{} elapsed, ETA {eta}  | {}",
                 spin[k % 4],
                 match st.phase.as_str() {
-                    p if warm_n > 0 && !other_live && (p.is_empty() || p.starts_with("coding")) => format!("warming up (1 thread, then {warm_n})"),
+                    _ if warm_n > 0 && !other_live => format!("warming up (1 thread, then {warm_n})"),
                     "" => "coding".to_string(),
                     p => phase_text(p),
                 },

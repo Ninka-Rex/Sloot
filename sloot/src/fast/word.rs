@@ -25,7 +25,7 @@ const LR: i32 = 24;
 /// range, since every rate in `DT` is below 1.)
 /// Fused AVX2 dot product for WordModel's 3x16 mixers (bit-identical to 3 calls of `Mixer::<16>::mix`).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[inline(always)]
 unsafe fn word_dot3_16_avx2(x: &[i32; NI], w1: *const i32, w2: *const i32, w3: *const i32) -> (i32, i32, i32) {
     use std::arch::x86_64::*;
     let xv0 = _mm256_loadu_si256(x.as_ptr() as *const __m256i);
@@ -53,7 +53,7 @@ unsafe fn word_dot3_16_avx2(x: &[i32; NI], w1: *const i32, w2: *const i32, w3: *
 
 /// Fused AVX2 weight update for WordModel's 3x16 mixers (bit-identical to 3 calls of `Mixer::<16>::up`).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[inline(always)]
 unsafe fn word_upd3_16_avx2(x: &[i32; NI], w1: *mut i32, e1: i32, w2: *mut i32, e2: i32, w3: *mut i32, e3: i32) {
     use std::arch::x86_64::*;
     let xv0 = _mm256_loadu_si256(x.as_ptr() as *const __m256i);
@@ -127,6 +127,7 @@ pub(super) struct WordModel {
     mptr: usize,
     mlen: usize,
     mexp: u32,
+    msel: usize,
     mm: Sm,
     x: [i32; NI],
     m1: Mixer<NI>,
@@ -175,6 +176,7 @@ impl WordModel {
             mptr: 0,
             mlen: 0,
             mexp: 0,
+            msel: 0,
             mm: Sm::flat(64 * 2, 1023),
             x: [0; NI],
             m1: Mixer::new(4 * 4 * 256, LR, w0),
@@ -384,30 +386,43 @@ impl WordModel {
             hs[i] = hash(self.cx[i], self.c0 as u64);
             crate::cm::prefetch(self.t.as_ptr().wrapping_add((hs[i] as usize) & self.tmask & !3) as *const u8);
         }
+        let tmask = self.tmask;
+        debug_assert!(tmask < self.t.len() && tmask >= 3);
+        let t = &mut self.t;
         for (i, &h) in hs.iter().enumerate() {
             let chk = (h >> 56) as u8 | 1;
-            let base = (h as usize) & self.tmask;
-            let mut best = base;
-            let mut bp = u32::MAX;
-            let mut hit = false;
-            for k in 0..3 {
-                let j = (base ^ k) & self.tmask;
-                let s = &self.t[j];
-                if s[0] == chk {
-                    self.slot[i] = j;
-                    hit = true;
-                    break;
+            let base = (h as usize) & tmask;
+            let j1 = base ^ 1;
+            let j2 = base ^ 2;
+            // SAFETY: tmask is (1 << tb) - 1 < t.len() and >= 3, so base, base^1, base^2 are all <= tmask
+            unsafe {
+                if t.get_unchecked(base)[0] == chk {
+                    *self.slot.get_unchecked_mut(i) = base;
+                    continue;
                 }
-                let pr = priority(s[1]);
-                if pr < bp {
-                    bp = pr;
-                    best = j;
+                if t.get_unchecked(j1)[0] == chk {
+                    *self.slot.get_unchecked_mut(i) = j1;
+                    continue;
                 }
-            }
-            if !hit {
-                self.t[best] = [0u8; 16];
-                self.t[best][0] = chk;
-                self.slot[i] = best;
+                if t.get_unchecked(j2)[0] == chk {
+                    *self.slot.get_unchecked_mut(i) = j2;
+                    continue;
+                }
+                let p0 = priority(t.get_unchecked(base)[1]);
+                let p1 = priority(t.get_unchecked(j1)[1]);
+                let p2 = priority(t.get_unchecked(j2)[1]);
+                let (mut best, mut bp) = (base, p0);
+                if p1 < bp {
+                    bp = p1;
+                    best = j1;
+                }
+                if p2 < bp {
+                    best = j2;
+                }
+                let dst = t.get_unchecked_mut(best);
+                *dst = [0u8; 16];
+                dst[0] = chk;
+                *self.slot.get_unchecked_mut(i) = best;
             }
         }
     }
@@ -421,45 +436,58 @@ impl WordModel {
 
     #[inline(always)]
     pub(super) fn p(&mut self) -> u32 {
+        self.p_k::<false>()
+    }
+
+    #[inline(always)]
+    pub(super) fn p_k<const V: bool>(&mut self) -> u32 {
         let ni = self.node();
         let c1 = (self.c4 & 0xFF) as usize;
         let c0 = self.c0 as usize;
         let sel2 = ((self.brk as usize) << 4 | (self.bpos as usize) << 1 | self.in_code as usize) << 8 | c1;
-        // Prefetch L3-resident m2 weight row and a2 row before NC state lookups and mixer dot products
+        let c2 = (self.c4 >> 8 & 0xFF) as usize;
+        let sel3 = (c2 >> 4) * 256 + c0;
+        // Prefetch L3-resident m2/m3 weight rows and a2 row before NC state lookups and mixer dot products
         crate::cm::prefetch(self.m2.w.as_ptr().wrapping_add(sel2 * NI) as *const u8);
+        crate::cm::prefetch(self.m3.w.as_ptr().wrapping_add(sel3 * NI) as *const u8);
         self.a2.prefetch(c1 << 8 | c0);
+        let mut ml = 0usize;
+        let mut a1c = c0;
+        let mut m_hit = false;
+        let mut m_x0 = 0i32;
+        let mut m_x1 = 0i32;
+        if self.mlen > 0 {
+            let pb = (self.mexp | 0x100) >> (7 - self.bpos);
+            if pb >> 1 == self.c0 {
+                let e = (pb & 1) as usize;
+                let lq = self.mlen.min(31);
+                let msel = lq * 2 + e;
+                self.msel = msel;
+                m_hit = true;
+                m_x0 = stretch(self.mm.p(msel));
+                m_x1 = if e == 1 { (lq as i32) << 6 } else { -((lq as i32) << 6) };
+                ml = if lq < 12 { 1 } else if lq < 24 { 2 } else { 3 };
+                a1c = 256 + (msel << 8 | c0);
+            } else {
+                self.mlen = 0;
+            }
+        }
+        let st = (self.in_code as usize) << 1 | self.in_raw as usize;
+        let sel1 = (ml * 4 + st) * 256 + c0;
+        crate::cm::prefetch(self.m1.w.as_ptr().wrapping_add(sel1 * NI) as *const u8);
+        self.a1.prefetch(a1c);
         for i in 0..NC {
             // SAFETY: slot[i] <= tmask < t.len(), ni in 1..=15; sm[i*256+0] stays 1<<31 (stretch(2048)==0)
             let s = unsafe { *self.t.get_unchecked(*self.slot.get_unchecked(i)).get_unchecked(ni) };
             self.x[i] = stretch(self.sm.p(i * 256 + s as usize));
         }
         self.x[I_O1] = stretch(self.o1.p(c1 << 8 | c0));
-        let mut ml = 0usize;
-        let mut a1c = c0;
-        self.x[I_MATCH] = 0;
-        self.x[I_MATCH + 1] = 0;
-        if self.mlen > 0 {
-            let pb = (self.mexp | 0x100) >> (7 - self.bpos);
-            if pb >> 1 == self.c0 {
-                let e = (pb & 1) as usize;
-                let lq = self.mlen.min(31);
-                self.x[I_MATCH] = stretch(self.mm.p(lq * 2 + e));
-                self.x[I_MATCH + 1] = if e == 1 { (lq as i32) << 6 } else { -((lq as i32) << 6) };
-                ml = if lq < 12 { 1 } else if lq < 24 { 2 } else { 3 };
-                a1c = 256 + ((lq * 2 + e) << 8 | c0);
-            } else {
-                self.mlen = 0;
-            }
-        }
-        self.a1.prefetch(a1c);
+        self.x[I_MATCH] = if m_hit { m_x0 } else { 0 };
+        self.x[I_MATCH + 1] = if m_hit { m_x1 } else { 0 };
         self.x[I_BIAS] = 256;
-        let st = (self.in_code as usize) << 1 | self.in_raw as usize;
-        let sel1 = (ml * 4 + st) * 256 + c0;
-        let c2 = (self.c4 >> 8 & 0xFF) as usize;
-        let sel3 = (c2 >> 4) * 256 + c0;
         let (s1, s2, s3) = {
             #[cfg(target_arch = "x86_64")]
-            if crate::isa::v3() {
+            if V {
                 self.m1.sel = sel1 * NI;
                 self.m2.sel = sel2 * NI;
                 self.m3.sel = sel3 * NI;
@@ -479,15 +507,16 @@ impl WordModel {
         };
         self.sx = [s1, s2, s3, 256];
         let p16 = squash16(self.fm.mix(&self.sx, c0));
-        let st16 = stretch(p16 >> 4);
-        let pa = self.a1.p(st16, a1c);
-        let pb = self.a2.p(st16, c1 << 8 | c0);
+        let st16 = stretch(p16 >> 4).clamp(-2047, 2047) + 2048;
+        let (lo, w) = ((st16 >> 7) as usize, st16 & 127);
+        let pa = self.a1.p_lw(lo, w, a1c);
+        let pb = self.a2.p_lw(lo, w, c1 << 8 | c0);
         let p = (p16 + pa + 2 * pb) >> 2;
         p.clamp(32, 65535 - 32) as u32
     }
 
     #[inline(always)]
-    pub(super) fn update(&mut self, y: u32) {
+    pub(super) fn update_k<const V: bool>(&mut self, y: u32) {
         let ni = self.node();
         for i in 0..NC {
             let cell = unsafe { self.t.get_unchecked_mut(*self.slot.get_unchecked(i)).get_unchecked_mut(ni) };
@@ -500,12 +529,10 @@ impl WordModel {
         let c1 = (self.c4 & 0xFF) as usize;
         self.o1.up(c1 << 8 | self.c0 as usize, y);
         if self.mlen > 0 {
-            let pb = (self.mexp | 0x100) >> (7 - self.bpos);
-            let e = (pb & 1) as usize;
-            self.mm.up(self.mlen.min(31) * 2 + e, y);
+            self.mm.up(self.msel, y);
         }
         #[cfg(target_arch = "x86_64")]
-        if crate::isa::v3() {
+        if V {
             let yi = (y as i32) << 12;
             let e1 = (yi - self.m1.pr) * self.m1.lr;
             let e2 = (yi - self.m2.pr) * self.m2.lr;

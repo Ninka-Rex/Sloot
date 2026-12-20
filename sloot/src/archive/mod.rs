@@ -81,7 +81,7 @@ mod unwrap;
 pub(crate) mod unreadable;
 mod read;
 use pool::*;
-pub(crate) use pool::{as_held_part, hold_for, batch_share, block_mem, block_mem_for, set_batch_share, set_wide_block, wide_block, lend_work_slot, light_jobs, in_unslotted, unslotted, in_work_slot, part, GangSlots, lease, light_budget, mem_budget, mem_cap, mem_cap_for, mem_half, pool_used, gang_members, par_map, par_map_mem, par_map_work, set_lease, with_extra, with_gang_mem, with_model_mem, BASE_MEM};
+pub(crate) use pool::{as_held_part, hold_for, release_held_part, wake_pool, batch_share, block_mem, block_mem_for, set_batch_share, set_wide_block, wide_block, lend_work_slot, light_jobs, in_unslotted, unslotted, in_work_slot, part, GangSlots, lease, light_budget, mem_budget, mem_cap, mem_cap_for, mem_half, pool_used, gang_members, par_map, par_map_mem, par_map_work, set_lease, with_extra, with_gang_mem, with_model_mem, BASE_MEM};
 use unwrap::*;
 use read::*;
 pub(crate) use read::record_check;
@@ -1396,6 +1396,8 @@ pub fn prepare(list: &[Item], prior: Option<&Prior>, opt: &Options) -> Result<Pr
             "png" | "pdf" | "docx" | "xlsx" | "pptx" | "odt" | "zip" | "jar" | "apk" | "epub" | "gz" | "tgz" => 4,
             // decoded to coefficients, re-encoded and compared: ~0.25 s per MB (exp 253)
             "jpg" | "jpeg" | "jfif" | "mp3" => 16,
+            // multi-frame zstd / nested textures / slow decompressors: start early so they do not straggle last
+            "blend" | "spp" | "sppr" | "psd" | "7z" | "xz" | "lzma" | "bz2" => 8,
             _ => 1,
         };
         data[i].len() as u64 * w
@@ -1426,7 +1428,7 @@ pub fn prepare(list: &[Item], prior: Option<&Prior>, opt: &Options) -> Result<Pr
             // file as it is
             // (once: a file that passes is not rebuilt a second time, which for a disk image took as long again)
             let mut ok = check(&recipe, &units, &blank);
-            if !ok {
+            if !ok && unwrap::has_zip_fields(&recipe) {
                 (recipe, units, blank) = explode_b(&data[i], &exts[i], false);
                 ok = check(&recipe, &units, &blank);
             }
@@ -1521,16 +1523,40 @@ pub fn prepare(list: &[Item], prior: Option<&Prior>, opt: &Options) -> Result<Pr
         }
     });
     let hashes: Vec<Vec<[u8; 16]>> = par_map(units.len(), wide, |u| {
-        crate::progress::phase_add(units[u].data.len() as u64);
-        let mut s = 0;
-        all_cuts[u]
-            .iter()
-            .map(|&e| {
-                let h = hash128(&units[u].data[s..e]);
-                s = e;
-                h
-            })
-            .collect()
+        let d = &units[u].data;
+        let cs = &all_cuts[u];
+        let out = if wide > 1 && d.len() >= 16 << 20 && cs.len() >= 256 {
+            let target = (wide * 2).max(2);
+            let csz = cs.len().div_ceil(target);
+            let nc = cs.len().div_ceil(csz);
+            let parts: Vec<Vec<[u8; 16]>> = par_map_work(nc, wide.min(nc), |ci| {
+                let lo = ci * csz;
+                let hi = (lo + csz).min(cs.len());
+                let mut s = if lo == 0 { 0 } else { cs[lo - 1] };
+                let mut local = Vec::with_capacity(hi - lo);
+                for &e in &cs[lo..hi] {
+                    local.push(hash128(&d[s..e]));
+                    s = e;
+                }
+                local
+            });
+            let mut v = Vec::with_capacity(cs.len());
+            for mut p in parts {
+                v.append(&mut p);
+            }
+            v
+        } else {
+            let mut s = 0;
+            cs.iter()
+                .map(|&e| {
+                    let h = hash128(&d[s..e]);
+                    s = e;
+                    h
+                })
+                .collect()
+        };
+        crate::progress::phase_add(d.len() as u64);
+        out
     });
     let mut seen: HashMap<[u8; 16], (usize, usize, usize)> = HashMap::new(); // hash -> unit, offset, residual offset
     let mut pieces: Vec<Vec<Piece>> = Vec::with_capacity(units.len());
@@ -1741,22 +1767,30 @@ pub fn code(p: &Prep, drained: &(dyn Fn() + Sync)) -> Vec<Stream> {
     let time = |b: usize| raws[b].0.len() as u64 * if matches!(raws[b].2, Some((_, crate::bilevel::JBIG2))) { 6 } else { 1 };
     let mut big: Vec<usize> = (0..raws.len()).collect();
     big.sort_by_key(|&b| std::cmp::Reverse(time(b)));
-    let done = AtomicUsize::new(0);
     let raws_sum: u64 = raws.iter().map(|r| r.0.len() as u64).sum();
     match p.next_rest {
         Some(rest_bytes) => crate::progress::expect_part_rest(raws_sum, rest_bytes),
         None => crate::progress::expect_part(raws_sum),
     }
-    crate::progress::phase(&format!("coding {} blocks", raws.len()));
+    crate::progress::batch_queued(raws.len(), p.next_rest.is_some_and(|r| r > 0));
     let lens: Vec<u64> = big.iter().map(|&b| raws[b].0.len() as u64).collect();
     let times: Vec<u64> = big.iter().map(|&b| time(b)).collect();
-    let coded = par_blocks_by(crate::knobs::cfg().light_coders(), &lens, &times, drained, |k| {
-        let (d, depth, hint) = &raws[big[k]];
-        crate::progress::begin_block(buser[big[k]] as u64, d.len() as u64);
-        set_wide_block(p.wide[big[k]]);
-        let s = encode_stream_h(d, *depth, *hint);
-        set_wide_block(false);
-        crate::progress::phase(&format!("coding block {} of {}", done.fetch_add(1, Relaxed) + 1, raws.len()));
+    let coded = par_blocks_by(crate::knobs::live_cfg().light_coders(), &lens, &times, drained, |k| {
+        let s = loop {
+            let (s, restarted) = crate::knobs::with_live_profile(|| {
+                let (d, depth, hint) = &raws[big[k]];
+                crate::progress::begin_block(buser[big[k]] as u64, d.len() as u64);
+                set_wide_block(p.wide[big[k]]);
+                let s = encode_stream_h(d, *depth, *hint);
+                set_wide_block(false);
+                (s, crate::knobs::profile_changed())
+            });
+            if !restarted {
+                break s;
+            }
+            crate::progress::abort_block();
+        };
+        crate::progress::block_finished();
         s
     });
     let mut streams: Vec<Option<Stream>> = (0..raws.len()).map(|_| None).collect();
